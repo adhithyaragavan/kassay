@@ -6,6 +6,7 @@ import argparse
 import importlib.util
 import json
 import sys
+import traceback
 from pathlib import Path
 
 import torch
@@ -39,11 +40,19 @@ def cmd_run(args) -> int:
 
     override = [getattr(torch, d.strip()) for d in args.dtypes.split(",")] if args.dtypes else None
     reports = []
+    internal_errors = 0
     for e in entries:
         opts = {k: v for k, v in e.options.items() if v is not None}
         if override:
             opts["dtypes"] = [d for d in opts.get("dtypes", override) if d in override]
-        r = check(e.fn, e.reference, e.inputs, device=args.device, budget=args.budget, seed=args.seed, bench=args.bench, grad=args.grad, name=e.name, **opts)
+        try:
+            r = check(e.fn, e.reference, e.inputs, device=args.device, budget=args.budget, seed=args.seed, bench=args.bench, grad=args.grad, name=e.name, **opts)
+        except Exception:
+            # A bug in kassay itself (not in the kernel): report it and keep checking the other kernels.
+            print(f"ERROR {e.name}: kassay crashed, please report this at https://github.com/adhithyaragavan/kassay/issues", file=sys.stderr)
+            traceback.print_exc()
+            internal_errors += 1
+            continue
         reports.append(r)
         if not args.json:
             print(r.summary(), end="\n\n")
@@ -54,8 +63,8 @@ def cmd_run(args) -> int:
         Path(args.json_out).write_text(json.dumps([r.to_dict() for r in reports], indent=2))
     failed = [r for r in reports if not r.passed]
     if not args.json:
-        print(f"{len(reports) - len(failed)}/{len(reports)} kernels passed")
-    return 1 if failed else 0
+        print(f"{len(reports) - len(failed)}/{len(entries)} kernels passed" + (f", {internal_errors} could not be checked (kassay error)" if internal_errors else ""))
+    return 1 if failed or internal_errors else 0
 
 
 def cmd_gen(args) -> int:

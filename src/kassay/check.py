@@ -108,9 +108,15 @@ def _snapshot(args):
     return [a.clone() if isinstance(a, torch.Tensor) else None for a in args]
 
 
+def _bytes(t: torch.Tensor) -> torch.Tensor:
+    # A fresh dense copy: .contiguous() is not enough, because PyTorch calls a tensor with a
+    # size-1 dim "contiguous" even when that dim's stride is not 1, and the byte view needs stride 1.
+    return torch.empty(t.shape, dtype=t.dtype, device=t.device).copy_(t).reshape(-1).view(torch.uint8)
+
+
 def _mutated(before, after) -> bool:
     for b, a in zip(before, after):
-        if b is not None and not torch.equal(b.contiguous().view(torch.uint8), a.contiguous().view(torch.uint8)):
+        if b is not None and not torch.equal(_bytes(b), _bytes(a)):
             return True
     return False
 
@@ -124,7 +130,7 @@ def _bitwise_equal(x, y) -> bool:
     if isinstance(x, (tuple, list)):
         return all(_bitwise_equal(a, b) for a, b in zip(x, y))
     if isinstance(x, torch.Tensor):
-        return torch.equal(x.contiguous().view(torch.uint8), y.contiguous().view(torch.uint8))
+        return x.shape == y.shape and torch.equal(_bytes(x), _bytes(y))
     return x == y
 
 

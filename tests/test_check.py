@@ -147,3 +147,18 @@ def test_grad_bug_caught(rms):
     r = run(rms, lambda x, w, eps=1e-6: _BadBackward.apply(x, w, eps), grad=True, dtypes=[torch.float32])
     assert not r.passed
     assert all(f.kind.startswith("grad/") for f in r.failures), r.summary()
+
+
+def test_size_one_strided_tensor_byte_compare():
+    """Regression: a (1,)-shaped tensor with stride 2 is 'contiguous' but cannot be byte-viewed."""
+    from kassay.check import _bitwise_equal, _mutated
+
+    a = torch.randn(2)[::2]
+    assert a.is_contiguous() and a.stride() == (2,)
+    assert not _mutated([a.clone()], [a])
+    assert _bitwise_equal(a, a.clone())
+
+
+def test_size_one_strided_inputs_end_to_end(rms):
+    r = run(rms, rms.rmsnorm_correct, dims={"B": [1], "N": [1]}, dtypes=[torch.float32])
+    assert r.passed, r.summary()
