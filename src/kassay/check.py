@@ -128,6 +128,28 @@ def _bitwise_equal(x, y) -> bool:
     return x == y
 
 
+def _is_float(a) -> bool:
+    return isinstance(a, torch.Tensor) and a.dtype.is_floating_point
+
+
+def _flat(x) -> list:
+    if isinstance(x, (tuple, list)):
+        return [t for item in x for t in _flat(item)]
+    return [x]
+
+
+def _forward_backward(fn, args, kwargs, grad_outputs):
+    """Run fn and backprop grad_outputs; returns (output, gradients of every float input)."""
+    leaves = [a.detach().requires_grad_(True) if _is_float(a) else a for a in args]
+    out = fn(*leaves, **kwargs)
+    pairs = [(o, g) for o, g in zip(_flat(out), grad_outputs) if _is_float(o) and o.requires_grad]
+    ins = [l for l in leaves if _is_float(l)]
+    if not pairs:
+        raise RuntimeError("output does not require grad (does the kernel define a backward?)")
+    grads = torch.autograd.grad([o for o, _ in pairs], ins, [g for _, g in pairs], allow_unused=True)
+    return out, [torch.zeros_like(i) if g is None else g for g, i in zip(grads, ins)]
+
+
 def check(
     candidate: Callable,
     reference: Callable,
@@ -142,12 +164,15 @@ def check(
     slack: float = DEFAULT_SLACK,
     determinism_runs: int = 3,
     bench: bool = False,
+    grad: bool = False,
     name: str | None = None,
 ) -> Report:
     """Fuzz `candidate` against `reference` and return a Report.
 
     The reference is run three ways per case: in float64 on CPU (the "golden" answer), and in the
     case dtype on `device` (to measure how accurate a trusted implementation is in that dtype).
+    With grad=True, gradients of every floating-point input are checked the same way, using a
+    random upstream gradient (cases with injected NaN/inf are skipped for gradients).
     """
     kwargs = kwargs or {}
     device = device or default_device()
@@ -179,6 +204,9 @@ def check(
         cmp = compare_outputs(out, ref_out, gold, slack)
         report.results.append(CaseResult(label, case.kind, str(case.dtype), cmp.ok, cmp.reason, cmp.cand_error, cmp.ref_error))
 
+        if grad and case.kind != "special_values" and cmp.ok:
+            _check_grad(candidate, reference, case, kwargs, ref_out, device, slack, seed, label, report)
+
     # Determinism: same inputs, repeated runs, bitwise identical outputs.
     if determinism_runs > 1:
         random_cases = [c for c in cases if c.kind == "random"]
@@ -208,6 +236,27 @@ def check(
             report.bench.append(BenchResult(str(dtype).replace("torch.", ""), shape, c_ms, r_ms))
 
     return report
+
+
+def _check_grad(candidate, reference, case, kwargs, ref_out, device, slack, seed, label, report):
+    kind = f"grad/{case.kind}"
+    gen = torch.Generator().manual_seed(seed)
+    gouts_cpu = [torch.randn(o.shape, generator=gen, dtype=torch.float64) if _is_float(o) else None for o in _flat(ref_out)]
+    try:
+        args64 = [a.double() if _is_float(a) else a for a in case.args]
+        _, gold = _forward_backward(reference, args64, kwargs, gouts_cpu)
+        typed = [g.to(device=device, dtype=o.dtype) if g is not None else None for g, o in zip(gouts_cpu, _flat(ref_out))]
+        _, ref = _forward_backward(reference, _to(case.args, device), kwargs, typed)
+    except Exception:
+        return  # reference not differentiable for this case
+    try:
+        # Fresh copies of the upstream gradient: some kernels reuse its memory for dX.
+        _, cand = _forward_backward(candidate, _to(case.args, device), kwargs, [g.clone() if g is not None else None for g in typed])
+    except Exception as e:
+        report.results.append(CaseResult(label, kind, str(case.dtype), False, f"backward crashed: {type(e).__name__}: {e}"[:300]))
+        return
+    cmp = compare_outputs(cand, ref, gold, slack)
+    report.results.append(CaseResult(label, kind, str(case.dtype), cmp.ok, ("grad " + cmp.reason) if cmp.reason else "", cmp.cand_error, cmp.ref_error))
 
 
 def assert_correct(candidate: Callable, reference: Callable, inputs: Sequence[TensorSpec], **kw) -> Report:

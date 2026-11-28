@@ -117,3 +117,33 @@ def test_strided_inputs_survive_device_move():
     a = torch.randn(4, 8)[:, ::2]
     b = _move(a, "meta")
     assert b.stride() == a.stride() and not b.is_contiguous()
+
+
+class _BadBackward(torch.autograd.Function):
+    """Correct forward, wrong backward: forgets the derivative of the rsqrt term."""
+
+    @staticmethod
+    def forward(ctx, x, w, eps):
+        xf = x.float()
+        rstd = torch.rsqrt(xf.pow(2).mean(-1, keepdim=True) + eps)
+        ctx.save_for_backward(xf, w, rstd)
+        return (xf * rstd * w.float()).to(x.dtype)
+
+    @staticmethod
+    def backward(ctx, dy):
+        xf, w, rstd = ctx.saved_tensors
+        dyf = dy.float()
+        dx = dyf * w.float() * rstd
+        dw = (dyf * xf * rstd).sum(0)
+        return dx.to(dy.dtype), dw.to(w.dtype), None
+
+
+def test_grad_correct_passes(rms):
+    r = run(rms, rms.rmsnorm_correct, grad=True, dtypes=[torch.float32])
+    assert r.passed and any(x.kind.startswith("grad/") for x in r.results), r.summary()
+
+
+def test_grad_bug_caught(rms):
+    r = run(rms, lambda x, w, eps=1e-6: _BadBackward.apply(x, w, eps), grad=True, dtypes=[torch.float32])
+    assert not r.passed
+    assert all(f.kind.startswith("grad/") for f in r.failures), r.summary()

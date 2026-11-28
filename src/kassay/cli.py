@@ -8,6 +8,8 @@ import json
 import sys
 from pathlib import Path
 
+import torch
+
 from .check import check
 from .registry import REGISTRY
 
@@ -35,16 +37,21 @@ def cmd_run(args) -> int:
         print("no @verify-decorated kernels found", file=sys.stderr)
         return 2
 
+    override = [getattr(torch, d.strip()) for d in args.dtypes.split(",")] if args.dtypes else None
     reports = []
     for e in entries:
         opts = {k: v for k, v in e.options.items() if v is not None}
-        r = check(e.fn, e.reference, e.inputs, device=args.device, budget=args.budget, seed=args.seed, bench=args.bench, name=e.name, **opts)
+        if override:
+            opts["dtypes"] = [d for d in opts.get("dtypes", override) if d in override]
+        r = check(e.fn, e.reference, e.inputs, device=args.device, budget=args.budget, seed=args.seed, bench=args.bench, grad=args.grad, name=e.name, **opts)
         reports.append(r)
         if not args.json:
             print(r.summary(), end="\n\n")
 
     if args.json:
         print(json.dumps([r.to_dict() for r in reports], indent=2))
+    if args.json_out:
+        Path(args.json_out).write_text(json.dumps([r.to_dict() for r in reports], indent=2))
     failed = [r for r in reports if not r.passed]
     if not args.json:
         print(f"{len(reports) - len(failed)}/{len(reports)} kernels passed")
@@ -76,8 +83,11 @@ def main(argv=None) -> int:
     r.add_argument("--budget", type=int, default=64, help="approximate number of test cases per kernel")
     r.add_argument("--seed", type=int, default=0)
     r.add_argument("--bench", action="store_true", help="also time candidate vs reference")
+    r.add_argument("--grad", action="store_true", help="also check gradients (backward pass)")
     r.add_argument("--only", default=None, help="only kernels whose name contains this string")
     r.add_argument("--json", action="store_true", help="machine-readable output")
+    r.add_argument("--json-out", default=None, help="also write the JSON report to this file")
+    r.add_argument("--dtypes", default=None, help="comma-separated subset to test, e.g. float32,float16 (bf16 is not native on T4/V100)")
     r.set_defaults(func=cmd_run)
 
     g = sub.add_parser("gen", help="ask an LLM to write a kernel for a problem file; keep only verified ones")

@@ -30,7 +30,7 @@ FAIL  rmsnorm.rmsnorm_low_precision_accumulate  (...)
 
 | Check | How |
 |---|---|
-| **Accuracy** | The reference is run in float64 on CPU (the true answer) and in the test dtype (how accurate a trusted implementation is). The candidate passes if its error is within `slack` (default 4x) of the reference's own error, with a small floor per dtype. No hand-tuned `atol`/`rtol`. |
+| **Accuracy** | The reference is run in float64 on CPU (the true answer) and in the test dtype (how accurate a trusted implementation is). The candidate passes if its normwise error (max abs error / max abs value) is within `slack` (default 4x) of the reference's own error, with a small floor per dtype. No hand-tuned `atol`/`rtol`. |
 | **Edge sizes** | Every symbolic dim is tried at 1, primes, powers of two and their neighbours (tile boundaries). |
 | **Layouts** | Strided (non-contiguous) inputs. |
 | **NaN / inf** | Injected into inputs; the candidate must propagate them like the reference does, and must not produce them where the true answer is finite. |
@@ -38,14 +38,21 @@ FAIL  rmsnorm.rmsnorm_low_precision_accumulate  (...)
 | **Zeros** | Catches division-by-zero and misplaced epsilons. |
 | **In-place writes** | Fails if the candidate modifies its inputs. |
 | **Determinism** | Identical inputs must give bitwise-identical outputs across runs (catches races and unordered atomics). |
+| **Gradients** (`--grad`) | Backward pass checked the same way, for every floating-point input, with a random upstream gradient. |
 | **Speed** (`--bench`) | Median time against the reference on the largest case per dtype. |
+
+## Run on a free GPU
+
+[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/adhithyaragavan/kassay/blob/main/notebooks/gpu_session.ipynb)
+
+`notebooks/gpu_session.ipynb` runs the Triton example, the Liger-Kernel audit (`audit/liger.py`) and kernel generation on a free Colab or Kaggle T4.
 
 ## Use
 
 ```bash
 pip install -e '.[dev]'           # add [triton] on NVIDIA machines, [gen] for generation
 kassay run examples/*.py     # exit code 1 if anything fails, so it drops straight into CI
-kassay run my_kernels.py --bench --json
+kassay run my_kernels.py --bench --grad --dtypes float32,float16 --json-out report.json
 ```
 
 Inside pytest:
@@ -70,11 +77,11 @@ Each round the model writes a kernel, kassay checks it in a separate process, an
 - [x] Core checker: differential fuzzing against a float64 golden result, dtype-aware tolerance, NaN/inf, layout, mutation and determinism checks
 - [x] CLI and pytest integration
 - [x] LLM generation loop that rejects incorrect kernels
+- [x] Backward-pass (gradient) checking
 - [ ] Run it on kernels from popular open-source repos and publish what it finds
 - [ ] Public leaderboard: how often generated kernels are fast but silently wrong, per model and op
 - [ ] GitHub Action for CI
 - [ ] Harder ops: attention decode, quantized (fp8 / int4) matmul, fused MoE routing
-- [ ] Backward-pass (gradient) checking
 - [ ] Shrinking: reduce a failing case to the smallest input that still fails
 - [ ] CUDA C++ / inline-extension examples
 

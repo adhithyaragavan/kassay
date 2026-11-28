@@ -1,8 +1,9 @@
 """Compare a candidate output against a float64 "golden" output and the reference's own output.
 
 The idea: PyTorch's reference in low precision is itself inexact. A candidate is accepted if its
-error against the float64 golden result is not much worse than the reference's own error in the
-same dtype (`slack` times), with a small per-dtype floor so exact references don't demand bit-exactness.
+normwise error against the float64 golden result is not much worse than the reference's own error
+in the same dtype (`slack` times), with a small per-dtype floor so exact references don't demand
+bit-exactness.
 """
 
 from __future__ import annotations
@@ -31,12 +32,20 @@ class Comparison:
 
 
 def _normalized_error(out: torch.Tensor, gold: torch.Tensor, mask: torch.Tensor, dtype: torch.dtype) -> float:
+    """Normwise relative error: max |out - gold| / max |gold| over the finite elements.
+
+    Normwise (not elementwise) on purpose: outputs that come from cancellation, like softmax
+    gradients, have elements near zero whose elementwise relative error is large for every
+    correct implementation, PyTorch's included.
+    """
     if mask.sum() == 0:
         return 0.0
     o, g = out[mask], gold[mask]
-    eps = torch.finfo(dtype).eps if dtype.is_floating_point else 0.0
-    scale = g.abs().max().item() * eps + torch.finfo(torch.float64).tiny
-    return ((o - g).abs() / (g.abs() + scale)).max().item()
+    scale = g.abs().max().item()
+    err = (o - g).abs().max().item()
+    if scale == 0.0:
+        return err  # all-zero answer: any nonzero output is absolute error
+    return err / scale
 
 
 def _flatten(x) -> list:
