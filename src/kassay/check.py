@@ -1,0 +1,218 @@
+"""The main entry point: check a candidate kernel against a reference implementation."""
+
+from __future__ import annotations
+
+import json
+from dataclasses import asdict, dataclass, field
+from typing import Callable, Sequence
+
+import torch
+
+from .bench import time_fn
+from .compare import DEFAULT_SLACK, compare_outputs
+from .fuzz import Case, generate_cases
+from .spec import Problem, TensorSpec
+
+
+def default_device() -> str:
+    if torch.cuda.is_available():
+        return "cuda"
+    if torch.backends.mps.is_available():
+        return "mps"
+    return "cpu"
+
+
+@dataclass
+class CaseResult:
+    case: str
+    kind: str
+    dtype: str
+    passed: bool
+    reason: str = ""
+    error: float = 0.0
+    ref_error: float = 0.0
+
+
+@dataclass
+class BenchResult:
+    dtype: str
+    shape: str
+    candidate_ms: float
+    reference_ms: float
+
+    @property
+    def speedup(self) -> float:
+        return self.reference_ms / self.candidate_ms if self.candidate_ms > 0 else float("inf")
+
+
+@dataclass
+class Report:
+    name: str
+    device: str
+    results: list[CaseResult] = field(default_factory=list)
+    skipped: int = 0
+    determinism: str = "not checked"
+    bench: list[BenchResult] = field(default_factory=list)
+
+    @property
+    def failures(self) -> list[CaseResult]:
+        return [r for r in self.results if not r.passed]
+
+    @property
+    def passed(self) -> bool:
+        return bool(self.results) and not self.failures and not self.determinism.startswith("FAIL")
+
+    def to_dict(self) -> dict:
+        d = asdict(self)
+        d["passed"] = self.passed
+        for b, bd in zip(self.bench, d["bench"]):
+            bd["speedup"] = b.speedup
+        return d
+
+    def to_json(self) -> str:
+        return json.dumps(self.to_dict(), indent=2)
+
+    def summary(self, max_failures: int = 10) -> str:
+        n, nf = len(self.results), len(self.failures)
+        lines = [f"{'PASS' if self.passed else 'FAIL'}  {self.name}  ({n - nf}/{n} cases passed on {self.device}, {self.skipped} skipped)"]
+        by_kind: dict[str, list[CaseResult]] = {}
+        for r in self.failures:
+            by_kind.setdefault(r.kind, []).append(r)
+        for kind, rs in sorted(by_kind.items()):
+            lines.append(f"  x {kind}: {len(rs)} failing")
+            for r in rs[: max(1, max_failures // max(1, len(by_kind)))]:
+                lines.append(f"      {r.case}: {r.reason}")
+        lines.append(f"  determinism: {self.determinism}")
+        for b in self.bench:
+            lines.append(f"  bench {b.dtype} {b.shape}: {b.candidate_ms:.3f} ms vs reference {b.reference_ms:.3f} ms ({b.speedup:.2f}x)")
+        return "\n".join(lines)
+
+    def __str__(self) -> str:
+        return self.summary()
+
+
+def _move(a: torch.Tensor, device: str) -> torch.Tensor:
+    # Tensor.to() makes cross-device copies contiguous, which would silently erase the layout under test.
+    if a.is_contiguous() or a.device.type == torch.device(device).type:
+        return a.to(device)
+    out = torch.empty_strided(a.shape, a.stride(), dtype=a.dtype, device=device)
+    out.copy_(a)
+    return out
+
+
+def _to(args, device):
+    return [_move(a, device) if isinstance(a, torch.Tensor) else a for a in args]
+
+
+def _snapshot(args):
+    return [a.clone() if isinstance(a, torch.Tensor) else None for a in args]
+
+
+def _mutated(before, after) -> bool:
+    for b, a in zip(before, after):
+        if b is not None and not torch.equal(b.contiguous().view(torch.uint8), a.contiguous().view(torch.uint8)):
+            return True
+    return False
+
+
+def _golden(reference, case: Case, kwargs):
+    args64 = [a.double() if isinstance(a, torch.Tensor) and a.dtype.is_floating_point else a for a in case.args]
+    return reference(*args64, **kwargs)
+
+
+def _bitwise_equal(x, y) -> bool:
+    if isinstance(x, (tuple, list)):
+        return all(_bitwise_equal(a, b) for a, b in zip(x, y))
+    if isinstance(x, torch.Tensor):
+        return torch.equal(x.contiguous().view(torch.uint8), y.contiguous().view(torch.uint8))
+    return x == y
+
+
+def check(
+    candidate: Callable,
+    reference: Callable,
+    inputs: Sequence[TensorSpec],
+    kwargs: dict | None = None,
+    dtypes: Sequence[torch.dtype] = (torch.float32, torch.float16, torch.bfloat16),
+    dims: dict[str, Sequence[int]] | None = None,
+    *,
+    device: str | None = None,
+    budget: int = 64,
+    seed: int = 0,
+    slack: float = DEFAULT_SLACK,
+    determinism_runs: int = 3,
+    bench: bool = False,
+    name: str | None = None,
+) -> Report:
+    """Fuzz `candidate` against `reference` and return a Report.
+
+    The reference is run three ways per case: in float64 on CPU (the "golden" answer), and in the
+    case dtype on `device` (to measure how accurate a trusted implementation is in that dtype).
+    """
+    kwargs = kwargs or {}
+    device = device or default_device()
+    problem = Problem(reference, inputs, kwargs, dtypes, dims or {}, name or getattr(candidate, "__name__", "kernel"))
+    report = Report(problem.name, device)
+    cases = generate_cases(problem, budget=budget, seed=seed)
+
+    for case in cases:
+        label = case.describe()
+        try:
+            gold = _golden(reference, case, kwargs)
+            ref_args = _to(case.args, device)
+            ref_out = reference(*ref_args, **kwargs)
+        except Exception:  # reference can't handle this case (e.g. dtype unsupported on device)
+            report.skipped += 1
+            continue
+
+        args = _to(case.args, device)
+        before = _snapshot(args)
+        try:
+            out = candidate(*args, **kwargs)
+        except Exception as e:
+            report.results.append(CaseResult(label, case.kind, str(case.dtype), False, f"crashed: {type(e).__name__}: {e}"[:300]))
+            continue
+        if _mutated(before, args):
+            report.results.append(CaseResult(label, case.kind, str(case.dtype), False, "modified its input tensors in place"))
+            continue
+
+        cmp = compare_outputs(out, ref_out, gold, slack)
+        report.results.append(CaseResult(label, case.kind, str(case.dtype), cmp.ok, cmp.reason, cmp.cand_error, cmp.ref_error))
+
+    # Determinism: same inputs, repeated runs, bitwise identical outputs.
+    if determinism_runs > 1:
+        random_cases = [c for c in cases if c.kind == "random"]
+        if random_cases:
+            case = max(random_cases, key=lambda c: sum(a.numel() for a in c.args if isinstance(a, torch.Tensor)))
+            args = _to(case.args, device)
+            try:
+                first = candidate(*args, **kwargs)
+                same = all(_bitwise_equal(first, candidate(*args, **kwargs)) for _ in range(determinism_runs - 1))
+                report.determinism = "ok" if same else f"FAIL: outputs differ across {determinism_runs} identical runs ({case.describe()})"
+            except Exception as e:
+                report.determinism = f"FAIL: crashed: {e}"[:200]
+
+    if bench:
+        for dtype in dtypes:
+            cs = [c for c in cases if c.dtype == dtype and c.kind == "random"]
+            if not cs:
+                continue
+            case = max(cs, key=lambda c: sum(a.numel() for a in c.args if isinstance(a, torch.Tensor)))
+            args = [a.contiguous() if isinstance(a, torch.Tensor) else a for a in _to(case.args, device)]
+            try:
+                c_ms = time_fn(candidate, args, kwargs, device)
+                r_ms = time_fn(reference, args, kwargs, device)
+            except Exception:
+                continue
+            shape = ", ".join(str(tuple(a.shape)) for a in args if isinstance(a, torch.Tensor))
+            report.bench.append(BenchResult(str(dtype).replace("torch.", ""), shape, c_ms, r_ms))
+
+    return report
+
+
+def assert_correct(candidate: Callable, reference: Callable, inputs: Sequence[TensorSpec], **kw) -> Report:
+    """pytest-friendly: raise AssertionError with the full report if the candidate fails."""
+    report = check(candidate, reference, inputs, **kw)
+    if not report.passed:
+        raise AssertionError("\n" + report.summary())
+    return report

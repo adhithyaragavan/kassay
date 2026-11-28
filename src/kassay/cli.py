@@ -1,0 +1,97 @@
+"""Command line: `kassay run FILE...` and `kassay gen PROBLEM`."""
+
+from __future__ import annotations
+
+import argparse
+import importlib.util
+import json
+import sys
+from pathlib import Path
+
+from .check import check
+from .registry import REGISTRY
+
+
+def load_module(path: str):
+    p = Path(path).resolve()
+    spec = importlib.util.spec_from_file_location(p.stem, p)
+    if spec is None or spec.loader is None:
+        raise SystemExit(f"cannot import {path}")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[p.stem] = mod
+    sys.path.insert(0, str(p.parent))
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def cmd_run(args) -> int:
+    start = len(REGISTRY)
+    for f in args.files:
+        load_module(f)
+    entries = REGISTRY[start:]
+    if args.only:
+        entries = [e for e in entries if args.only in e.name]
+    if not entries:
+        print("no @verify-decorated kernels found", file=sys.stderr)
+        return 2
+
+    reports = []
+    for e in entries:
+        opts = {k: v for k, v in e.options.items() if v is not None}
+        r = check(e.fn, e.reference, e.inputs, device=args.device, budget=args.budget, seed=args.seed, bench=args.bench, name=e.name, **opts)
+        reports.append(r)
+        if not args.json:
+            print(r.summary(), end="\n\n")
+
+    if args.json:
+        print(json.dumps([r.to_dict() for r in reports], indent=2))
+    failed = [r for r in reports if not r.passed]
+    if not args.json:
+        print(f"{len(reports) - len(failed)}/{len(reports)} kernels passed")
+    return 1 if failed else 0
+
+
+def cmd_gen(args) -> int:
+    from .gen import generate
+
+    result = generate(
+        args.problem,
+        backend=args.backend,
+        rounds=args.rounds,
+        model=args.model,
+        out_dir=args.out,
+        device=args.device,
+    )
+    print(json.dumps(result, indent=2))
+    return 0 if result.get("best") else 1
+
+
+def main(argv=None) -> int:
+    p = argparse.ArgumentParser(prog="kassay", description="Check GPU kernels for correctness, and generate verified ones.")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    r = sub.add_parser("run", help="check every @verify-decorated kernel in the given files")
+    r.add_argument("files", nargs="+")
+    r.add_argument("--device", default=None, help="cuda | mps | cpu (default: best available)")
+    r.add_argument("--budget", type=int, default=64, help="approximate number of test cases per kernel")
+    r.add_argument("--seed", type=int, default=0)
+    r.add_argument("--bench", action="store_true", help="also time candidate vs reference")
+    r.add_argument("--only", default=None, help="only kernels whose name contains this string")
+    r.add_argument("--json", action="store_true", help="machine-readable output")
+    r.set_defaults(func=cmd_run)
+
+    g = sub.add_parser("gen", help="ask an LLM to write a kernel for a problem file; keep only verified ones")
+    g.add_argument("problem", help="python file defining `reference`, `inputs`, and optionally `kwargs`, `dtypes`, `dims`")
+    g.add_argument("--backend", default="triton", choices=["triton", "torch"])
+    g.add_argument("--rounds", type=int, default=5)
+    g.add_argument("--model", default="claude-opus-5-5")
+    g.add_argument("--out", default="kassay_out")
+    g.add_argument("--device", default=None)
+    g.set_defaults(func=cmd_gen)
+
+    args = p.parse_args(argv)
+    return args.func(args)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

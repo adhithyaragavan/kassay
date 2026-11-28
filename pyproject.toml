@@ -1,0 +1,27 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "kassay"
+version = "0.1.0"
+description = "Fuzz-test GPU kernels against a reference, and generate kernels that are verified before they are trusted."
+readme = "README.md"
+license = "Apache-2.0"
+requires-python = ">=3.10"
+dependencies = ["torch>=2.1"]
+keywords = ["gpu", "cuda", "triton", "kernels", "testing", "verification", "llm", "inference"]
+
+[project.optional-dependencies]
+gen = ["anthropic"]
+triton = ["triton"]
+dev = ["pytest"]
+
+[project.scripts]
+kassay = "kassay.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/kassay"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

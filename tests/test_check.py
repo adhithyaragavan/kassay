@@ -1,0 +1,119 @@
+import importlib.util
+from pathlib import Path
+
+import pytest
+import torch
+
+from kassay import T, assert_correct, check
+from kassay.compare import compare_outputs
+
+EXAMPLES = Path(__file__).parent.parent / "examples"
+
+
+def load(name):
+    spec = importlib.util.spec_from_file_location(name, EXAMPLES / f"{name}.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+@pytest.fixture(scope="module")
+def rms():
+    return load("rmsnorm")
+
+
+def run(mod, fn, **kw):
+    return check(fn, mod.reference, [T("B", "N"), T("N")], kwargs={"eps": 1e-6}, device="cpu", **kw)
+
+
+def test_correct_kernel_passes(rms):
+    r = run(rms, rms.rmsnorm_correct)
+    assert r.passed, r.summary()
+
+
+def test_naive_allclose_misses_all_bugs(rms):
+    """The motivating claim: a typical quick check passes every buggy kernel."""
+    x, w = torch.randn(128, 1024), torch.randn(1024)
+    ref = rms.reference(x, w)
+    for fn in (rms.rmsnorm_low_precision_accumulate, rms.rmsnorm_assumes_contiguous, rms.rmsnorm_eps_outside_sqrt):
+        assert torch.allclose(fn(x, w), ref, atol=1e-4, rtol=1e-3), fn.__name__
+
+
+@pytest.mark.parametrize(
+    "fn_name, kind",
+    [
+        ("rmsnorm_low_precision_accumulate", "large_magnitude"),
+        ("rmsnorm_assumes_contiguous", "noncontiguous"),
+        ("rmsnorm_eps_outside_sqrt", "zeros"),
+    ],
+)
+def test_buggy_kernels_caught(rms, fn_name, kind):
+    r = run(rms, getattr(rms, fn_name))
+    assert not r.passed
+    assert kind in {f.kind for f in r.failures}, r.summary()
+
+
+def test_softmax_overflow_caught():
+    sm = load("softmax")
+    ok = check(sm.softmax_stable, sm.reference, [T("B", "N")], device="cpu")
+    bad = check(sm.softmax_naive, sm.reference, [T("B", "N")], device="cpu")
+    assert ok.passed, ok.summary()
+    assert not bad.passed and "large_magnitude" in {f.kind for f in bad.failures}
+
+
+def test_inplace_mutation_caught(rms):
+    def really_mutating(x, w, eps=1e-6):
+        out = rms.reference(x, w, eps)
+        x.zero_()
+        return out
+
+    r = run(rms, really_mutating)
+    assert not r.passed and any("in place" in f.reason for f in r.failures)
+
+
+def test_nondeterminism_caught(rms):
+    state = {"n": 0}
+
+    def flaky(x, w, eps=1e-6):
+        state["n"] += 1
+        out = rms.reference(x, w, eps)
+        return out + (state["n"] % 2) * torch.finfo(out.dtype).eps * out
+
+    r = run(rms, flaky, dtypes=[torch.float32])
+    assert r.determinism.startswith("FAIL")
+
+
+def test_crash_reported(rms):
+    def crashes_on_odd(x, w, eps=1e-6):
+        if x.shape[-1] % 2:
+            raise ValueError("odd N unsupported")
+        return rms.reference(x, w, eps)
+
+    r = run(rms, crashes_on_odd)
+    assert not r.passed and any("crashed" in f.reason for f in r.failures)
+
+
+def test_compare_shape_and_dtype():
+    a = torch.zeros(2, 3)
+    assert not compare_outputs(torch.zeros(3, 2), a, a.double()).ok
+    assert not compare_outputs(a.half(), a, a.double()).ok
+
+
+def test_assert_correct_raises(rms):
+    with pytest.raises(AssertionError, match="FAIL"):
+        assert_correct(rms.rmsnorm_eps_outside_sqrt, rms.reference, [T("B", "N"), T("N")], kwargs={"eps": 1e-6}, device="cpu")
+
+
+def test_cli_exit_code(capsys):
+    from kassay.cli import main
+
+    assert main(["run", str(EXAMPLES / "softmax.py"), "--device", "cpu", "--only", "stable"]) == 0
+    assert main(["run", str(EXAMPLES / "softmax.py"), "--device", "cpu", "--only", "naive"]) == 1
+
+
+def test_strided_inputs_survive_device_move():
+    from kassay.check import _move
+
+    a = torch.randn(4, 8)[:, ::2]
+    b = _move(a, "meta")
+    assert b.stride() == a.stride() and not b.is_contiguous()
