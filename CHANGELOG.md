@@ -8,6 +8,7 @@
 - Fix: crash comparing size-1 tensors with non-unit stride
 - Liger-Kernel audit (`audit/liger.py`) and Colab/Kaggle GPU notebook
 - Project process: ROADMAP.md, CONTRIBUTING.md, findings/
+- `docs/tolerance.md`: the error model and pass rule, with measured softmax-gradient numbers
 
 ## 0.1.0
 
