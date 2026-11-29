@@ -28,13 +28,13 @@ The core checker exists and is tested on CPU and Apple MPS.
 
 **Done when:** "Run all" on a fresh T4 finishes, and every failure it reports is in a kernel, not in kassay.
 
-## G2. Trustworthy: no false alarms, every failure is reproducible
+## G2. Trustworthy: no false alarms, every failure is reproducible `[~]`
 
 A tool that cries wolf gets ignored, and a false bug report upstream costs reputation. Trust comes before features.
 
 - [ ] **False-positive suite:** `tests/known_good/` holds correct implementations (PyTorch eager, `torch.compile`, hand-written) of every op kassay ships references for. All must pass on CPU, MPS and CUDA.
-- [ ] **Repro export:** every failing case can be written out as a standalone script (`kassay run ... --repro-dir`) that needs only torch and the kernel's package.
-- [ ] **Shrinking:** a failing case is reduced to the smallest shape that still fails.
+- [x] **Repro export:** every failing case can be written out as a standalone script (`kassay run ... --repro-dir`) that needs only torch and the kernel's package. (One shrunk script per failure kind; determinism failures are not exported.)
+- [x] **Shrinking:** a failing case is reduced to the smallest shape that still fails.
 - [ ] **Tolerance doc:** `docs/tolerance.md` explains the error model, with the softmax-gradient example.
 
 **Done when:** the known-good suite has 0 failures over 10 seeds on CPU and CUDA, and every failure in the Liger audit comes with a standalone repro script.

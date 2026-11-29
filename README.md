@@ -39,6 +39,8 @@ FAIL  rmsnorm.rmsnorm_low_precision_accumulate  (...)
 | **In-place writes** | Fails if the candidate modifies its inputs. |
 | **Determinism** | Identical inputs must give bitwise-identical outputs across runs (catches races and unordered atomics). |
 | **Gradients** (`--grad`) | Backward pass checked the same way, for every floating-point input, with a random upstream gradient. |
+| **Shrinking** | The first failure of each kind is reduced to the smallest sizes (from the dim's pool) that still fail the same way. |
+| **Repro scripts** (`--repro-dir`) | Each shrunk failure is written out as a standalone script plus its inputs; it needs only torch and your kernel's code, not kassay. |
 | **Speed** (`--bench`) | Median time against the reference on the largest case per dtype. |
 
 ## Run on a free GPU
@@ -53,6 +55,7 @@ FAIL  rmsnorm.rmsnorm_low_precision_accumulate  (...)
 pip install -e '.[dev]'           # add [triton] on NVIDIA machines, [gen] for generation
 kassay run examples/*.py     # exit code 1 if anything fails, so it drops straight into CI
 kassay run my_kernels.py --bench --grad --dtypes float32,float16 --json-out report.json
+kassay run my_kernels.py --repro-dir repros/   # then: python repros/<kernel>__<kind>_<dtype>.py [device]
 ```
 
 Inside pytest:
