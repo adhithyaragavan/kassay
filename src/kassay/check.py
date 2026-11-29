@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Callable, Sequence
 from dataclasses import asdict, dataclass, field
-from typing import Callable, Sequence
 
 import torch
 
@@ -262,7 +262,9 @@ def _check_grad(candidate, reference, case, kwargs, ref_out, device, slack, seed
         report.results.append(CaseResult(label, kind, str(case.dtype), False, f"backward crashed: {type(e).__name__}: {e}"[:300]))
         return
     cmp = compare_outputs(cand, ref, gold, slack)
-    report.results.append(CaseResult(label, kind, str(case.dtype), cmp.ok, ("grad " + cmp.reason) if cmp.reason else "", cmp.cand_error, cmp.ref_error))
+    report.results.append(
+        CaseResult(label, kind, str(case.dtype), cmp.ok, ("grad " + cmp.reason) if cmp.reason else "", cmp.cand_error, cmp.ref_error)
+    )
 
 
 def assert_correct(candidate: Callable, reference: Callable, inputs: Sequence[TensorSpec], **kw) -> Report:

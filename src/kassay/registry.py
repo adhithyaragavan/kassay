@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
-from typing import Callable, Sequence
 
 import torch
 
@@ -35,8 +35,8 @@ def verify(
 ):
     """Mark a function for checking. The function itself is returned unchanged.
 
-        @verify(reference=torch_rmsnorm, inputs=[T("B", "N"), T("N")], kwargs={"eps": 1e-6})
-        def my_rmsnorm(x, w, eps): ...
+    @verify(reference=torch_rmsnorm, inputs=[T("B", "N"), T("N")], kwargs={"eps": 1e-6})
+    def my_rmsnorm(x, w, eps): ...
     """
 
     def deco(fn):

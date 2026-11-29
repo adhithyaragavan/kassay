@@ -2,12 +2,12 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass, field
-from typing import Sequence, Union
 
 import torch
 
-Dim = Union[int, str]
+Dim = int | str
 
 # Sizes that tend to break kernels: 1, primes, powers of two and their neighbours
 # (tile boundaries), and sizes that are not a multiple of common block sizes.

@@ -1,0 +1,48 @@
+# Contributing
+
+## The loop for every change
+
+1. **Pick** the lowest unfinished item in [ROADMAP.md](ROADMAP.md), or an open issue.
+2. **Branch:** `git switch -c <short-name>`.
+3. **Test first.** Write the test that fails without your change:
+   - new check: a planted-bug kernel it must catch **and** a correct kernel it must pass
+   - bug fix: a regression test that reproduces the bug
+4. **Implement** the smallest change that makes the test pass.
+5. **`make check`** (lint + tests). It must pass locally before you push.
+6. **GPU-only change?** Run `notebooks/gpu_session.ipynb` on a T4 and paste the relevant output into the PR.
+7. **Update** ROADMAP.md checkboxes and CHANGELOG.md in the same PR.
+8. **Open a PR** and wait for green CI. One logical change per PR.
+
+## Rules that keep the checker trustworthy
+
+- **Every new check ships with both directions:** a kernel it catches and a correct kernel it passes. A check without a known-good test is not merged.
+- **Never loosen a tolerance to make a test pass** without writing down why in `docs/tolerance.md`. Loosening hides bugs.
+- **A false positive is a P0 bug.** Fix it before adding features.
+- **References must use `kassay.upcast`**, not `.float()`, so the float64 golden run stays float64.
+
+## Layout
+
+```
+src/kassay/
+  spec.py      TensorSpec / T(): symbolic input descriptions
+  fuzz.py      test-case generation (edge sizes, layouts, special values)
+  compare.py   error model: normwise error vs float64 golden, slack vs reference
+  check.py     check(): runs cases, mutation, determinism, gradients, bench
+  bench.py     timing
+  registry.py  @verify
+  cli.py       kassay run / kassay gen
+  gen.py       LLM generation loop; _worker.py runs candidates in a subprocess
+examples/      kernels with planted bugs (the demo, and the test suite's targets)
+problems/      problem files for kassay gen
+audit/         checks of third-party kernel libraries
+findings/      triaged results of audits
+tests/         pytest suite (CPU)
+```
+
+## Commands
+
+```bash
+make dev      # venv + editable install with dev deps
+make check    # ruff + pytest
+make examples # run the planted-bug examples on the best local device
+```

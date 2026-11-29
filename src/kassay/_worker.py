@@ -26,7 +26,7 @@ def main() -> int:
     try:
         prob = load_module(a.problem)
         cand = load_module(a.candidate)
-        kernel = getattr(cand, "kernel")
+        kernel = cand.kernel
     except Exception:
         print(json.dumps({"passed": False, "load_error": traceback.format_exc(limit=3)}))
         return 1

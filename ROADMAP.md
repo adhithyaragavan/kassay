@@ -1,0 +1,88 @@
+# Roadmap
+
+Goals in order. Each goal has a **done when** test. A goal is finished only when that test passes, not when the code is written. Work on the lowest unfinished goal unless something above it breaks.
+
+Status: `[x]` done, `[~]` in progress, `[ ]` not started.
+
+---
+
+## G0. Foundation `[x]`
+
+The core checker exists and is tested on CPU and Apple MPS.
+
+- [x] Differential fuzzing against a float64 reference, normwise error, per-dtype floor
+- [x] Edge sizes, strided layouts, NaN/inf, magnitude, zeros, in-place writes, determinism
+- [x] Gradient checking (`--grad`)
+- [x] CLI, `@verify`, `assert_correct`
+- [x] LLM generation loop (`kassay gen`)
+- [x] CI on CPU
+
+**Done when:** `make check` passes and every planted bug in `examples/` is caught. ✔
+
+## G1. Works on a real NVIDIA GPU `[~]`
+
+- [ ] `notebooks/gpu_session.ipynb` runs top to bottom on a Colab/Kaggle T4 with no kassay errors
+- [ ] `examples/triton_rmsnorm.py` passes
+- [ ] `kassay gen problems/rmsnorm.py` produces at least one kernel that passes
+- [ ] Every kassay bug found on GPU has a regression test
+
+**Done when:** "Run all" on a fresh T4 finishes, and every failure it reports is in a kernel, not in kassay.
+
+## G2. Trustworthy: no false alarms, every failure is reproducible
+
+A tool that cries wolf gets ignored, and a false bug report upstream costs reputation. Trust comes before features.
+
+- [ ] **False-positive suite:** `tests/known_good/` holds correct implementations (PyTorch eager, `torch.compile`, hand-written) of every op kassay ships references for. All must pass on CPU, MPS and CUDA.
+- [ ] **Repro export:** every failing case can be written out as a standalone script (`kassay run ... --repro-dir`) that needs only torch and the kernel's package.
+- [ ] **Shrinking:** a failing case is reduced to the smallest shape that still fails.
+- [ ] **Tolerance doc:** `docs/tolerance.md` explains the error model, with the softmax-gradient example.
+
+**Done when:** the known-good suite has 0 failures over 10 seeds on CPU and CUDA, and every failure in the Liger audit comes with a standalone repro script.
+
+## G3. First real findings
+
+- [ ] Audit Liger-Kernel (`audit/liger.py`, already written)
+- [ ] Audit one more library: Unsloth, FlagGems, or the kernels in vLLM/SGLang
+- [ ] Every lead triaged with the process in `findings/README.md`
+- [ ] At least one confirmed bug reported upstream with a minimal repro (drafted by Claude, posted by you)
+
+**Done when:** a maintainer has confirmed at least one bug kassay found, or every lead is triaged and the audit honestly found nothing (that's a valid outcome too, worth a short write-up).
+
+## G4. Generated-kernel benchmark
+
+The headline result: how often are LLM-written kernels fast but silently wrong?
+
+- [ ] `problems/` grows to about 10 ops: RMSNorm, LayerNorm, softmax, SwiGLU, GeGLU, RoPE, cross-entropy, attention decode, int8 matmul, top-k
+- [ ] `kassay bench-gen` runs every problem for N attempts per model and writes `results/<date>/results.json`
+- [ ] Report: pass rate, the share that pass `torch.allclose` but fail kassay, and speedups of verified kernels, broken down by failure kind
+- [ ] Results reproducible from the committed problem files and seeds
+- [ ] Blog post / write-up
+
+**Done when:** someone else can rerun the benchmark from the README and get the same table, within run-to-run variation.
+
+## G5. Easy to adopt
+
+- [ ] Published on PyPI (`pip install kassay`)
+- [ ] GitHub Action: `uses: adhithyaragavan/kassay-action@v1`
+- [ ] pytest plugin: `pytest --kassay` collects `@verify` kernels
+- [ ] Docs: quickstart, writing a reference, reading a report
+
+**Done when:** an external project uses kassay in its CI.
+
+## G6. Depth
+
+- [ ] Attention (prefill and decode, with masks and GQA)
+- [ ] Quantized matmul (fp8, int4) with tolerances that account for quantization
+- [ ] Fused MoE routing
+- [ ] CUDA C++ / `load_inline` example
+- [ ] Multi-GPU / tensor-parallel ops (stretch)
+
+**Done when:** each op has a reference, a known-good implementation and at least one planted-bug example that kassay catches.
+
+---
+
+## Rules for changing this file
+
+- Add a goal only together with its "done when" test.
+- Check a box only after its test passes, in the same commit as the change.
+- If a goal turns out wrong, rewrite it rather than leaving it stale.

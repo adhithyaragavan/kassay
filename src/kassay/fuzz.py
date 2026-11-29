@@ -21,9 +21,7 @@ class Case:
     args: list  # CPU tensors (possibly non-contiguous views)
 
     def describe(self) -> str:
-        shapes = ", ".join(
-            f"{tuple(a.shape)}{'' if a.is_contiguous() else ' strided'}" for a in self.args if isinstance(a, torch.Tensor)
-        )
+        shapes = ", ".join(f"{tuple(a.shape)}{'' if a.is_contiguous() else ' strided'}" for a in self.args if isinstance(a, torch.Tensor))
         return f"{self.kind} {str(self.dtype).replace('torch.', '')} [{shapes}]"
 
 

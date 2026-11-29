@@ -15,7 +15,7 @@ keywords = ["gpu", "cuda", "triton", "kernels", "testing", "verification", "llm"
 [project.optional-dependencies]
 gen = ["anthropic"]
 triton = ["triton"]
-dev = ["pytest"]
+dev = ["pytest", "ruff"]
 
 [project.scripts]
 kassay = "kassay.cli:main"
@@ -25,3 +25,11 @@ packages = ["src/kassay"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 140
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP"]
+ignore = ["E741", "B905", "E501"]  # formatter owns line length

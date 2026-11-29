@@ -1,0 +1,14 @@
+name: New check or op
+description: Propose a new kind of check, or a new op reference
+labels: [enhancement]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What bug class does it catch?
+    validations: {required: true}
+  - type: textarea
+    id: tests
+    attributes:
+      label: Planted-bug kernel it must catch, and correct kernel it must pass
+    validations: {required: true}
