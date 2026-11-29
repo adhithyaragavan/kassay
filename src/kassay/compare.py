@@ -8,7 +8,7 @@ bit-exactness.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import torch
 
@@ -21,6 +21,15 @@ ERROR_FLOOR = {
 }
 DEFAULT_SLACK = 4.0
 
+# An output is "not judged" when the golden itself is float64 rounding noise (typically the true
+# answer is exactly 0). Two conditions, see docs/tolerance.md:
+#  - the reference's own error is >= NOT_JUDGED_REF_ERROR (it has no correct digits), and
+#  - the golden moves by more than GOLDEN_UNSTABLE when the inputs are nudged by ~1e-10 relative
+#    (a meaningful golden moves by ~1e-10; noise moves by ~100%).
+# A reference that is merely broken (e.g. overflows) fails only the first test and is still judged.
+NOT_JUDGED_REF_ERROR = 0.25
+GOLDEN_UNSTABLE = 1e-4
+
 
 @dataclass
 class Comparison:
@@ -29,6 +38,7 @@ class Comparison:
     cand_error: float = 0.0
     ref_error: float = 0.0
     threshold: float = 0.0
+    not_judged: list[int] = field(default_factory=list)  # indices of outputs kassay could not judge
 
 
 def _normalized_error(out: torch.Tensor, gold: torch.Tensor, mask: torch.Tensor, dtype: torch.dtype) -> float:
@@ -54,12 +64,25 @@ def _flatten(x) -> list:
     return [x]
 
 
-def compare_outputs(cand, ref, gold, slack: float = DEFAULT_SLACK) -> Comparison:
+def _golden_unstable(g64: torch.Tensor, p64: torch.Tensor, mask: torch.Tensor) -> bool:
+    m = mask & torch.isfinite(p64)
+    if m.sum() == 0:
+        return False
+    scale = g64[m].abs().max().item()
+    diff = (p64[m] - g64[m]).abs().max().item()
+    return diff > GOLDEN_UNSTABLE * scale if scale > 0 else diff > 0
+
+
+def compare_outputs(cand, ref, gold, slack: float = DEFAULT_SLACK, perturbed_gold=None) -> Comparison:
+    """perturbed_gold: optional zero-argument callable returning the golden output for slightly
+    nudged inputs. Called only when the reference has no correct digits for some output."""
     cands, refs, golds = _flatten(cand), _flatten(ref), _flatten(gold)
+    perturbed: list | None = None
     if len(cands) != len(refs):
         return Comparison(False, f"returned {len(cands)} outputs, reference returns {len(refs)}")
 
     worst = Comparison(True)
+    not_judged: list[int] = []
     for i, (c, r, g) in enumerate(zip(cands, refs, golds)):
         tag = f"output[{i}] " if len(cands) > 1 else ""
         if not isinstance(r, torch.Tensor):
@@ -101,9 +124,19 @@ def compare_outputs(cand, ref, gold, slack: float = DEFAULT_SLACK) -> Comparison
         mask = gf & rf & cf
         ce = _normalized_error(c64, g64, mask, r.dtype)
         re = _normalized_error(r64, g64, mask, r.dtype)
+        if re >= NOT_JUDGED_REF_ERROR and perturbed_gold is not None:
+            if perturbed is None:
+                try:
+                    perturbed = _flatten(perturbed_gold())
+                except Exception:
+                    perturbed = []
+            if i < len(perturbed) and _golden_unstable(g64, perturbed[i].detach().cpu().double(), mask):
+                not_judged.append(i)
+                continue
         thr = max(slack * re, ERROR_FLOOR.get(r.dtype, 1e-5))
         if ce > thr:
             return Comparison(False, f"{tag}error {ce:.3g} > allowed {thr:.3g} (reference's own error {re:.3g})", ce, re, thr)
         if ce >= worst.cand_error:
             worst = Comparison(True, "", ce, re, thr)
+    worst.not_judged = not_judged
     return worst

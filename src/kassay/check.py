@@ -31,6 +31,7 @@ class CaseResult:
     reason: str = ""
     error: float = 0.0
     ref_error: float = 0.0
+    not_judged: list[int] = field(default_factory=list)  # outputs the reference has no correct digits for
 
 
 @dataclass
@@ -82,6 +83,9 @@ class Report:
             lines.append(f"  x {kind}: {len(rs)} failing")
             for r in rs[: max(1, max_failures // max(1, len(by_kind)))]:
                 lines.append(f"      {r.case}: {r.reason}")
+        nj = [r for r in self.results if r.not_judged]
+        if nj:
+            lines.append(f"  not judged: {len(nj)} cases had outputs the reference itself gets wrong in that dtype (see docs/tolerance.md)")
         lines.append(f"  determinism: {self.determinism}")
         for b in self.bench:
             lines.append(f"  bench {b.dtype} {b.shape}: {b.candidate_ms:.3f} ms vs reference {b.reference_ms:.3f} ms ({b.speedup:.2f}x)")
@@ -124,6 +128,12 @@ def _mutated(before, after) -> bool:
 def _golden(reference, case: Case, kwargs):
     args64 = [a.double() if isinstance(a, torch.Tensor) and a.dtype.is_floating_point else a for a in case.args]
     return reference(*args64, **kwargs)
+
+
+def _nudged(args, seed: int):
+    """float64 copies of args with every float element scaled by (1 + ~1e-10 noise)."""
+    gen = torch.Generator().manual_seed(seed + 1)
+    return [a.double() * (1 + 1e-10 * torch.randn(a.shape, generator=gen, dtype=torch.float64)) if _is_float(a) else a for a in args]
 
 
 def _bitwise_equal(x, y) -> bool:
@@ -207,8 +217,10 @@ def check(
             report.results.append(CaseResult(label, case.kind, str(case.dtype), False, "modified its input tensors in place"))
             continue
 
-        cmp = compare_outputs(out, ref_out, gold, slack)
-        report.results.append(CaseResult(label, case.kind, str(case.dtype), cmp.ok, cmp.reason, cmp.cand_error, cmp.ref_error))
+        cmp = compare_outputs(out, ref_out, gold, slack, perturbed_gold=lambda c=case: reference(*_nudged(c.args, seed), **kwargs))
+        report.results.append(
+            CaseResult(label, case.kind, str(case.dtype), cmp.ok, cmp.reason, cmp.cand_error, cmp.ref_error, cmp.not_judged)
+        )
 
         if grad and case.kind != "special_values" and cmp.ok:
             _check_grad(candidate, reference, case, kwargs, ref_out, device, slack, seed, label, report)
@@ -261,9 +273,20 @@ def _check_grad(candidate, reference, case, kwargs, ref_out, device, slack, seed
     except Exception as e:
         report.results.append(CaseResult(label, kind, str(case.dtype), False, f"backward crashed: {type(e).__name__}: {e}"[:300]))
         return
-    cmp = compare_outputs(cand, ref, gold, slack)
+    cmp = compare_outputs(
+        cand, ref, gold, slack, perturbed_gold=lambda: _forward_backward(reference, _nudged(case.args, seed), kwargs, gouts_cpu)[1]
+    )
     report.results.append(
-        CaseResult(label, kind, str(case.dtype), cmp.ok, ("grad " + cmp.reason) if cmp.reason else "", cmp.cand_error, cmp.ref_error)
+        CaseResult(
+            label,
+            kind,
+            str(case.dtype),
+            cmp.ok,
+            ("grad " + cmp.reason) if cmp.reason else "",
+            cmp.cand_error,
+            cmp.ref_error,
+            cmp.not_judged,
+        )
     )
 
 

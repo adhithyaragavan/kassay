@@ -86,6 +86,38 @@ for dt in (torch.float32, torch.float16, torch.bfloat16):
 
 </details>
 
+## Outputs kassay can't judge
+
+Sometimes the true answer is exactly 0, but a finite-precision computation can't land on 0. Then the float64 golden is just float64 rounding noise, and dividing by `max |gold|` divides by that noise.
+
+### Example: LayerNorm gradient with a normalized dim of 1
+
+With N = 1, `x - mean(x)` is identically 0, so the output is `b` and dx is exactly 0. Measured with `F.layer_norm`, eps = 1e-6:
+
+| B    | float64 golden max \|dx\| | PyTorch fp32 (CPU) max \|dx\| |
+|------|---------------------------|-------------------------------|
+| 64   | 4.5e-13                   | 2.4e-4                        |
+| 4097 | 2.3e-13                   | 1.2e-4                        |
+
+On a T4, PyTorch's CUDA kernel returned exactly 0 (reference error 1). Liger-Kernel returned ordinary fp32 noise, about 1e-4. kassay reported "error 2e8" and failed a correct kernel (`findings/liger-layer_norm-grad-n1.md`).
+
+### The rule
+
+An output is **not judged** (neither passes nor fails; the report counts such cases on a `not judged:` line) only when both are true:
+
+1. **The reference has no correct digits:** its own normwise error is ≥ 0.25.
+2. **The golden is noise:** rerunning the float64 reference with every float input nudged by about 1e-10 (relative) moves the golden by more than 1e-4 of its size. A meaningful golden moves by about 1e-10. Noise moves by about 100%. Measured: LayerNorm dx at N=1 moved by 1 or more, while softmax and RMSNorm (including the large-input cases) moved by 2e-10 to 5e-10, so the threshold has about a million times margin on either side.
+
+The nudged run happens only when (1) is true, so it costs almost nothing.
+
+Both conditions are needed. A first version used only (1). That hid real failures: with large inputs, the RMSNorm reference overflows (x² is inf in fp32), so its own error is 1. The golden is still meaningful there, and the planted `rmsnorm_eps_outside_sqrt` bug returns 3.7e13 where the answer is about 1. Condition (2) keeps such cases judged. Across seeds 0-2 with `--grad`, every verdict on `examples/` is identical before and after this change.
+
+Other outputs of the same case (here dw and db) are still checked. Shape, dtype, NaN/inf and in-place checks apply to every output.
+
+What it gives up: a kernel returning garbage where the true answer is exactly 0 *and* the trusted reference has no correct digits either.
+
+Known gap: when the golden is exactly 0 everywhere (not noise) and the reference is also exactly 0, the error is absolute, so a correct kernel with rounding noise above the floor would fail. This hasn't been seen in practice: Liger's LayerNorm passed those cases on the T4.
+
 ## Why compare against the reference's own error
 
 A fixed tolerance per dtype is either too loose for easy ops (elementwise ops are accurate to ~1 ulp) or too tight for hard ones (long reductions, cancellation). The reference's own error adapts to the op, the shape and the input values automatically. The float64 golden keeps the comparison honest: the candidate is measured against the true answer, not against a reference that might share its rounding.
@@ -103,3 +135,4 @@ Don't, unless you can explain here why the current value rejects a correct imple
 ### Change log
 
 - Elementwise to normwise metric: fixed false failures on softmax gradients (example above).
+- Outputs where the reference's own error is ≥ 0.25 and the golden is unstable under a 1e-10 input nudge are not judged: fixed a false failure on Liger's LayerNorm gradient at N = 1, found on a T4 on 2026-11-29 (example above). Regression tests: `test_exact_zero_output_with_noisy_golden_is_not_a_failure`, `test_broken_reference_with_meaningful_golden_is_still_judged`, `test_eps_outside_sqrt_large_magnitude_still_caught`, `test_not_judged_does_not_hide_well_conditioned_outputs` and `test_layer_norm_grad_n1_noise_vs_lucky_reference_passes` in `tests/test_check.py`.

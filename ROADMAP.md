@@ -21,10 +21,10 @@ The core checker exists and is tested on CPU and Apple MPS.
 
 ## G1. Works on a real NVIDIA GPU `[~]`
 
-- [ ] `notebooks/gpu_session.ipynb` runs top to bottom on a Colab/Kaggle T4 with no kassay errors (2026-11-29: ran through; Liger layer_norm grad at N=1 is a kassay false positive, see findings/liger-layer_norm-grad-n1.md; gen blocked on API credit)
+- [ ] `notebooks/gpu_session.ipynb` runs top to bottom on a Colab/Kaggle T4 with no kassay errors (2026-11-29: ran through; the one kassay false positive found (Liger layer_norm grad, N=1) is fixed, rerun pending; gen blocked on API credit)
 - [x] `examples/triton_rmsnorm.py` passes (T4, 2026-11-29: 96/96, 1.9x fp32 / 2.6x fp16)
 - [ ] `kassay gen problems/rmsnorm.py` produces at least one kernel that passes
-- [ ] Every kassay bug found on GPU has a regression test (open: normwise error is meaningless when the true output is exactly 0)
+- [x] Every kassay bug found on GPU has a regression test (LayerNorm N=1 false positive: `test_layer_norm_grad_n1_noise_vs_lucky_reference_passes`; reconfirm on T4 by rerunning the Liger audit)
 
 **Done when:** "Run all" on a fresh T4 finishes, and every failure it reports is in a kernel, not in kassay.
 

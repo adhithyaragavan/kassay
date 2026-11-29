@@ -39,4 +39,4 @@ Note: when the reference's own normwise error is ≥ 0.25, the pass threshold is
 
 ## Fix
 
-See ROADMAP G2. Needs a change to the error model in `compare.py`, documented in `docs/tolerance.md`, with a known-good regression test.
+Fixed in kassay: outputs whose golden is rounding noise are now "not judged" (docs/tolerance.md, "Outputs kassay can't judge"). Verified on CPU with a regression test that reproduces the T4 failure (error 9e9 before the fix). The Liger audit still needs a rerun on a T4 to confirm.
