@@ -21,10 +21,10 @@ The core checker exists and is tested on CPU and Apple MPS.
 
 ## G1. Works on a real NVIDIA GPU `[~]`
 
-- [ ] `notebooks/gpu_session.ipynb` runs top to bottom on a Colab/Kaggle T4 with no kassay errors (2026-11-29: ran through; the one kassay false positive found (Liger layer_norm grad, N=1) is fixed, rerun pending; gen blocked on API credit)
+- [ ] `notebooks/gpu_session.ipynb` runs top to bottom on a Colab/Kaggle T4 with no kassay errors (2026-11-30 rerun: ran through; one Liger layer_norm case was still a kassay false positive, now fixed, needs one more T4 run; gen blocked on API credit)
 - [x] `examples/triton_rmsnorm.py` passes (T4, 2026-11-29: 96/96, 1.9x fp32 / 2.6x fp16)
 - [ ] `kassay gen problems/rmsnorm.py` produces at least one kernel that passes
-- [x] Every kassay bug found on GPU has a regression test (LayerNorm N=1 false positive: `test_layer_norm_grad_n1_noise_vs_lucky_reference_passes`; reconfirm on T4 by rerunning the Liger audit)
+- [x] Every kassay bug found on GPU has a regression test (LayerNorm N=1 false positive: `test_layer_norm_grad_n1_noise_vs_lucky_reference_passes`, `test_golden_noise_that_ignores_the_nudge_is_not_judged`)
 
 **Done when:** "Run all" on a fresh T4 finishes, and every failure it reports is in a kernel, not in kassay.
 
@@ -33,7 +33,7 @@ The core checker exists and is tested on CPU and Apple MPS.
 A tool that cries wolf gets ignored, and a false bug report upstream costs reputation. Trust comes before features.
 
 - [~] **False-positive suite:** `tests/known_good/` holds correct implementations (PyTorch eager, `torch.compile`, hand-written) of every op kassay ships references for. All must pass on CPU, MPS and CUDA.
-  Suite written; false positives it found are fixed (docs/tolerance.md) except one: NaN vs a finite reference with no correct digits (compiled LayerNorm, xfail). Eager and hand-written pass 10 seeds on CPU and MPS; `torch.compile` 1 seed on CPU; CUDA not run yet.
+  Suite written; false positives it found are fixed (docs/tolerance.md) except one: NaN vs a finite reference with no correct digits (compiled LayerNorm, xfail). Eager and hand-written pass 10 seeds on CPU, MPS (440/440) and CUDA T4 (220/220, 2026-11-30); `torch.compile` 1 seed on CPU, not run on CUDA.
 - [x] **Repro export:** every failing case can be written out as a standalone script (`kassay run ... --repro-dir`) that needs only torch and the kernel's package. (One shrunk script per failure kind; determinism failures are not exported.)
 - [x] **Shrinking:** a failing case is reduced to the smallest shape that still fails.
 - [x] **Tolerance doc:** `docs/tolerance.md` explains the error model, with the softmax-gradient example.
@@ -42,9 +42,9 @@ A tool that cries wolf gets ignored, and a false bug report upstream costs reput
 
 ## G3. First real findings
 
-- [ ] Audit Liger-Kernel (`audit/liger.py`, already written)
+- [x] Audit Liger-Kernel (`audit/liger.py`; T4, liger-kernel 0.8.5, 2026-11-30)
 - [ ] Audit one more library: Unsloth, FlagGems, or the kernels in vLLM/SGLang
-- [ ] Every lead triaged with the process in `findings/README.md`
+- [~] Every lead triaged with the process in `findings/README.md` (relu_squared and dyt reproduced without kassay; next: docs check, upstream search)
 - [ ] At least one confirmed bug reported upstream with a minimal repro (drafted by Claude, posted by you)
 
 **Done when:** a maintainer has confirmed at least one bug kassay found, or every lead is triaged and the audit honestly found nothing (that's a valid outcome too, worth a short write-up).

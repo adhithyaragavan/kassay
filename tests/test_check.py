@@ -320,3 +320,15 @@ def test_subnormal_output_several_steps_off_fails():
     ref = torch.tensor([-3.159046173095703e-06], dtype=torch.float16)
     cand = torch.tensor([-3.4e-06], dtype=torch.float16)  # ~4 steps off
     assert not compare_outputs(cand, ref, gold).ok
+
+
+# Regression (T4 rerun 2026-11-30, Liger layer_norm (3, 1), seed 0): the float64 golden dx is
+# [0, -2**-45, 0], a single rounding step that a 1e-10 nudge leaves bit-for-bit unchanged.
+# A meaningful golden always moves a little; one that doesn't move at all is noise too.
+def test_golden_noise_that_ignores_the_nudge_is_not_judged():
+    gold = torch.tensor([[0.0], [-(2.0**-45)], [0.0]], dtype=torch.float64)
+    ref = torch.zeros(3, 1)  # PyTorch on CUDA returned exactly 0 (reference error 1)
+    cand = torch.tensor([[0.0], [-5e-5], [0.0]])  # fp32 noise, error 1.8e9 relative to the golden
+    cmp = compare_outputs(cand, ref, gold, perturbed_gold=lambda: gold.clone())
+    assert cmp.ok, cmp.reason
+    assert cmp.not_judged == [0]

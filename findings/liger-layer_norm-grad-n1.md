@@ -1,8 +1,8 @@
 # liger: layer_norm dx "error 1e8" when the normalized dim is 1
 
 - **Status:** kassay-bug
-- **Library / version:** liger-kernel (Colab pip, 2026-11-29; exact version not recorded)
-- **Environment:** Colab T4 (sm 7.5), torch/triton versions not recorded
+- **Library / version:** liger-kernel 0.8.5
+- **Environment:** Colab T4 (sm 7.5), torch 2.14.1+cu130, triton 3.8.0, liger-kernel 0.8.5
 - **kassay command:** `kassay run audit/liger.py --grad --dtypes float32,float16`
 - **Failure kind:** grad/edge_size, grad/random
 
@@ -39,4 +39,8 @@ Note: when the reference's own normwise error is ≥ 0.25, the pass threshold is
 
 ## Fix
 
-Fixed in kassay: outputs whose golden is rounding noise are now "not judged" (docs/tolerance.md, "Outputs kassay can't judge"). Verified on CPU with a regression test that reproduces the T4 failure (error 9e9 before the fix). The Liger audit still needs a rerun on a T4 to confirm.
+Fixed in kassay: outputs whose golden is rounding noise are "not judged" (docs/tolerance.md, "Outputs kassay can't judge").
+
+- T4 rerun on 2026-11-30: 5 such cases were not judged as intended. One, (3, 1) on seed 0, still failed. Its golden was `[0, -2**-45, 0]`, a single rounding step that the 1e-10 nudge left unchanged, so it looked stable.
+- Now a golden that doesn't move at all also counts as noise (`test_golden_noise_that_ignores_the_nudge_is_not_judged`, built from that case's exact values).
+- Needs one more T4 run of the Liger audit to confirm.

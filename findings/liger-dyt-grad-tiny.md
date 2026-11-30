@@ -1,8 +1,8 @@
 # liger: dyt dgamma ~2-7% off for inputs near the fp32 denormal range
 
-- **Status:** lead
-- **Library / version:** liger-kernel (Colab pip, 2026-11-29; exact version not recorded)
-- **Environment:** Colab T4 (sm 7.5)
+- **Status:** reproduced
+- **Library / version:** liger-kernel 0.8.5
+- **Environment:** Colab T4 (sm 7.5), torch 2.14.1+cu130, triton 3.8.0, liger-kernel 0.8.5
 - **kassay command:** `kassay run audit/liger.py --grad --dtypes float32,float16`
 - **Failure kind:** grad/tiny_magnitude
 
@@ -40,11 +40,21 @@ prod = (dy * torch.tanh(alpha * x)).abs()
 print("share of dy*tanh(ax) terms below fp32 tiny:", ((prod < tiny) & (prod > 0)).float().mean().item())
 ```
 
-Output: (to run on T4)
+Output (T4, 2026-11-30):
+
+```
+torch fp32 normwise error 1.1164485513397633e-07
+liger fp32 normwise error 0.03484283975111879
+share of dy*tanh(ax) terms below fp32 tiny: 0.25509676337242126
+```
+
+- 25% of the terms that sum into dgamma are denormal. Liger is 3.5% off, while PyTorch is at fp32 rounding.
+- That is consistent with Liger's Triton kernel flushing denormals to zero. Not proven: flushing all denormal terms might not give exactly 3.5%.
+- kassay shrank the failure to `(1, 16)` (error 9.6e-4).
 
 ## Triage
 
-1. Reproduces without kassay: pending
+1. Reproduces without kassay: **yes** (above).
 2. Our reference matches what the library promises: yes, DyT is `gamma * tanh(alpha * x) + beta`.
 3. Documented limitation: pending. FTZ is Triton's default on NVIDIA for some ops.
 4. Realistic input? Very unlikely. Activations around 1e-37 don't occur in real models. Probably `not-a-bug` on impact grounds, once FTZ is confirmed as the cause.

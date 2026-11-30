@@ -1,8 +1,8 @@
 # liger: relu_squared maps NaN inputs to a non-NaN output
 
-- **Status:** lead
-- **Library / version:** liger-kernel (Colab pip, 2026-11-29; exact version not recorded)
-- **Environment:** Colab T4 (sm 7.5)
+- **Status:** reproduced
+- **Library / version:** liger-kernel 0.8.5
+- **Environment:** Colab T4 (sm 7.5), torch 2.14.1+cu130, triton 3.8.0, liger-kernel 0.8.5
 - **kassay command:** `kassay run audit/liger.py --grad --dtypes float32,float16`
 - **Failure kind:** special_values (forward)
 
@@ -28,11 +28,18 @@ print("liger:", liger_relu_squared(x))
 print("torch:", torch.relu(x).pow(2))
 ```
 
-Output: (to run on T4)
+Output (T4, 2026-11-30):
+
+```
+liger: tensor([[1., 0., 0., inf, 0.]], device='cuda:0')
+torch: tensor([[1., 0., nan, inf, 0.]], device='cuda:0')
+```
+
+kassay's shrunk case: `special_values float32 [(1, 3)]`, repro script written by `--repro-dir`.
 
 ## Triage
 
-1. Reproduces without kassay: pending
+1. Reproduces without kassay: **yes**. NaN maps to 0; ±inf are fine.
 2. Our reference matches what the library promises: pending. Check Liger's docs and tests for relu_squared NaN behaviour.
 3. Documented limitation: pending
 4. Realistic input? NaN activations only appear once training has already diverged. Swallowing them hides the divergence for one layer, but the loss would usually still go NaN elsewhere. Low impact.

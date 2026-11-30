@@ -24,8 +24,9 @@ DEFAULT_SLACK = 4.0
 # An output is "not judged" when the golden itself is float64 rounding noise (typically the true
 # answer is exactly 0). Two conditions, see docs/tolerance.md:
 #  - the reference's own error is >= NOT_JUDGED_REF_ERROR (it has no correct digits), and
-#  - the golden moves by more than GOLDEN_UNSTABLE when the inputs are nudged by ~1e-10 relative
-#    (a meaningful golden moves by ~1e-10; noise moves by ~100%).
+#  - the golden moves by more than GOLDEN_UNSTABLE, or not at all, when the inputs are nudged by
+#    ~1e-10 relative (a meaningful golden moves by ~1e-10; noise jumps by ~100%, or stays put
+#    when it is a single rounding step, e.g. exactly 2**-45).
 # A reference that is merely broken (e.g. overflows) fails only the first test and is still judged.
 NOT_JUDGED_REF_ERROR = 0.25
 GOLDEN_UNSTABLE = 1e-4
@@ -79,7 +80,11 @@ def _golden_unstable(g64: torch.Tensor, p64: torch.Tensor, mask: torch.Tensor) -
         return False
     scale = g64[m].abs().max().item()
     diff = (p64[m] - g64[m]).abs().max().item()
-    return diff > GOLDEN_UNSTABLE * scale if scale > 0 else diff > 0
+    if scale == 0:
+        return diff > 0
+    # Noise either jumps (moves by far more than the nudge) or, when it is a single rounding step,
+    # doesn't move at all. A meaningful answer moves by about the nudge (~1e-10 relative).
+    return diff > GOLDEN_UNSTABLE * scale or diff == 0
 
 
 def _floor(dtype: torch.dtype, scale: float) -> float:

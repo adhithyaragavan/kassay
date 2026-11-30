@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Fix false positive (T4 rerun): a float64 golden that a 1e-10 input nudge leaves exactly unchanged is also noise (Liger LayerNorm (3, 1), golden `[0, -2**-45, 0]`)
+- T4 results: known-good suite 220/220 on CUDA; Liger relu_squared and dyt leads reproduced without kassay
 - Fix false positive: outputs whose float64 golden is rounding noise (true answer exactly 0, e.g. LayerNorm dx at N=1) are reported as "not judged" instead of failing (docs/tolerance.md)
 - First T4 session: triton_rmsnorm passes; Liger audit triaged in findings/ (layer_norm N=1 grad is a kassay false positive; relu_squared NaN and dyt tiny-grad are open leads)
 - Gradient checking (`--grad`), `--dtypes`, `--json-out`
