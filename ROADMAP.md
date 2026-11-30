@@ -32,7 +32,8 @@ The core checker exists and is tested on CPU and Apple MPS.
 
 A tool that cries wolf gets ignored, and a false bug report upstream costs reputation. Trust comes before features.
 
-- [ ] **False-positive suite:** `tests/known_good/` holds correct implementations (PyTorch eager, `torch.compile`, hand-written) of every op kassay ships references for. All must pass on CPU, MPS and CUDA.
+- [~] **False-positive suite:** `tests/known_good/` holds correct implementations (PyTorch eager, `torch.compile`, hand-written) of every op kassay ships references for. All must pass on CPU, MPS and CUDA.
+  Suite written and run over 10 seeds on CPU and MPS (eager, hand-written; `torch.compile` 1 seed). Open: known false positives in `compare.py` (xfail, see `KNOWN_FALSE_POSITIVES` in `tests/known_good/test_known_good.py`) need an error-model decision; CUDA not run yet.
 - [ ] **Repro export:** every failing case can be written out as a standalone script (`kassay run ... --repro-dir`) that needs only torch and the kernel's package.
 - [ ] **Shrinking:** a failing case is reduced to the smallest shape that still fails.
 - [x] **Tolerance doc:** `docs/tolerance.md` explains the error model, with the softmax-gradient example.
