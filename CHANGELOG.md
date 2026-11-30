@@ -17,6 +17,8 @@
   - subnormal outputs (fp16 RMSNorm dx at N=1): floor of at least 2 dtype steps at the answer's size
   - `examples/softmax.py` detaches the max; softmax without detach is flagged as 150x less accurate than PyTorch, by design
   - still open: NaN where the reference is finite but has no correct digits (compiled LayerNorm, large inputs)
+- Shrinking: the first failure of each kind is reduced to the smallest sizes in its dim pool that still fail the same way (`shrunk` in the report; `check(..., shrink_failures=False)` turns it off)
+- Repro export: `kassay run --repro-dir DIR` / `check(..., repro_dir=DIR)` writes a standalone script and inputs (`.pt`, strides kept) per shrunk failure; needs only torch and the kernel's code
 
 ## 0.1.0
 

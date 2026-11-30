@@ -56,6 +56,7 @@ def cmd_run(args) -> int:
                 bench=args.bench,
                 grad=args.grad,
                 name=e.name,
+                repro_dir=args.repro_dir,
                 **opts,
             )
         except Exception:
@@ -113,6 +114,7 @@ def main(argv=None) -> int:
     r.add_argument("--json", action="store_true", help="machine-readable output")
     r.add_argument("--json-out", default=None, help="also write the JSON report to this file")
     r.add_argument("--dtypes", default=None, help="comma-separated subset to test, e.g. float32,float16 (bf16 is not native on T4/V100)")
+    r.add_argument("--repro-dir", default=None, help="write a standalone repro script for one (shrunk) failure of each kind here")
     r.set_defaults(func=cmd_run)
 
     g = sub.add_parser("gen", help="ask an LLM to write a kernel for a problem file; keep only verified ones")

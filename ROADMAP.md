@@ -34,8 +34,8 @@ A tool that cries wolf gets ignored, and a false bug report upstream costs reput
 
 - [~] **False-positive suite:** `tests/known_good/` holds correct implementations (PyTorch eager, `torch.compile`, hand-written) of every op kassay ships references for. All must pass on CPU, MPS and CUDA.
   Suite written; false positives it found are fixed (docs/tolerance.md) except one: NaN vs a finite reference with no correct digits (compiled LayerNorm, xfail). Eager and hand-written pass 10 seeds on CPU and MPS; `torch.compile` 1 seed on CPU; CUDA not run yet.
-- [ ] **Repro export:** every failing case can be written out as a standalone script (`kassay run ... --repro-dir`) that needs only torch and the kernel's package.
-- [ ] **Shrinking:** a failing case is reduced to the smallest shape that still fails.
+- [x] **Repro export:** every failing case can be written out as a standalone script (`kassay run ... --repro-dir`) that needs only torch and the kernel's package. (One shrunk script per failure kind; determinism failures are not exported.)
+- [x] **Shrinking:** a failing case is reduced to the smallest shape that still fails.
 - [x] **Tolerance doc:** `docs/tolerance.md` explains the error model, with the softmax-gradient example.
 
 **Done when:** the known-good suite has 0 failures over 10 seeds on CPU and CUDA, and every failure in the Liger audit comes with a standalone repro script.
