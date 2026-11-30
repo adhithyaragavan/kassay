@@ -118,6 +118,47 @@ What it gives up: a kernel returning garbage where the true answer is exactly 0 
 
 Known gap: when the golden is exactly 0 everywhere (not noise) and the reference is also exactly 0, the error is absolute, so a correct kernel with rounding noise above the floor would fail. This hasn't been seen in practice: Liger's LayerNorm passed those cases on the T4.
 
+## When the reference was lucky
+
+The reference's error on one input is a single sample. When the reference's own algorithm cancels, that error is rounding luck. Example: RMSNorm's dx at N = 1 is computed as a difference of nearly equal terms, even though dx itself is a smooth function of x. The luck varies several-fold between inputs one ulp apart.
+
+Measured on the known-good suite (RMSNorm, hand-written `x / sqrt(...)` vs the reference's `x * rsqrt(...)`, fp32, shape (7, 1), seed 8):
+
+| | reference error | candidate error |
+|---|---|---|
+| this input | 0.00133 | 0.0056 (4.2x, fails the plain rule) |
+| worst of 8 inputs one ulp away | 0.00906 | |
+
+### The rule
+
+Only when an output would fail:
+
+1. Rerun the reference on 8 copies of the inputs, with every float element moved by -1, 0 or +1 ulp in its own dtype (seeded).
+2. If the reference's worst error there exceeds **32 ulps of the dtype** (it loses digits nearby), judge the case against that worst error instead of the error on this input.
+
+The report counts such cases on a `badly conditioned:` line, and a failing reason says "on nearby inputs". A reference that stays within a few ulps, the normal case, is never affected.
+
+What it gives up: across seeds 0-2 with `--grad`, 3 individual planted-bug cases flipped from fail to pass. Every planted kernel still fails overall. In all three the reference itself was 10% to 63% off, and the old failures were 1.1x to 1.5x over the threshold. That's the same coin flip that produced the false alarms, landing the other way:
+
+- `rmsnorm_eps_outside_sqrt` grad fp32 (3, 1)
+- `rmsnorm_low_precision_accumulate` grad bf16 (1, 1)
+- `rmsnorm_eps_outside_sqrt` grad fp16 (1, 1)
+
+Two earlier triggers were tried and rejected. A 4x spread between the worst neighbour and the case missed a case at 3.9x and is itself noisy. A condition-number estimate didn't fire at all: these outputs are well conditioned, and only the algorithm cancels.
+
+## Subnormal outputs
+
+When the answer is smaller than the dtype's smallest normal number, the dtype's steps are much coarser than eps relative to it. Example: RMSNorm's dx at N = 1 in fp16 is about 3.2e-6, and fp16 steps there are 5.96e-8, about 2% of the value. Measured: the reference rounded to -3.159e-6, a correct candidate to -3.099e-6, exactly one step apart. That was an "error" of 0.0198 against an allowed 0.0039.
+
+The floor is therefore at least **2 steps of the dtype at the size of the answer** (`max |gold|`). For normal numbers that's about 2 eps, below every existing floor, so nothing changes there.
+
+## Known accuracy losses kassay flags
+
+These are correct in exact math but measurably less accurate than PyTorch. kassay reports them as failures on purpose (decision 2026-11-30).
+
+- **Softmax with the max subtracted under autograd** (`x - x.amax(-1, keepdim=True)` without `.detach()`). Softmax doesn't depend on the max, so its true gradient through the max is 0. Autograd sends `-sum(dz)` (0 plus rounding) to the argmax element instead. On fp32 rows of 4097 that's an error of 1.7e-5, 150x PyTorch's. A planted bug produces errors of the same size (1.35e-5), so no tolerance can accept one without the other. Fix: `.detach()` the max, which is exact.
+- **`torch.compile`d DyT, d(alpha)**: a 256k-term sum where the compiled reduction order gives 1.8e-5, against 5.7e-7 for eager.
+
 ## Why compare against the reference's own error
 
 A fixed tolerance per dtype is either too loose for easy ops (elementwise ops are accurate to ~1 ulp) or too tight for hard ones (long reductions, cancellation). The reference's own error adapts to the op, the shape and the input values automatically. The float64 golden keeps the comparison honest: the candidate is measured against the true answer, not against a reference that might share its rounding.
@@ -136,3 +177,4 @@ Don't, unless you can explain here why the current value rejects a correct imple
 
 - Elementwise to normwise metric: fixed false failures on softmax gradients (example above).
 - Outputs where the reference's own error is ≥ 0.25 and the golden is unstable under a 1e-10 input nudge are not judged: fixed a false failure on Liger's LayerNorm gradient at N = 1, found on a T4 on 2026-11-29 (example above). Regression tests: `test_exact_zero_output_with_noisy_golden_is_not_a_failure`, `test_broken_reference_with_meaningful_golden_is_still_judged`, `test_eps_outside_sqrt_large_magnitude_still_caught`, `test_not_judged_does_not_hide_well_conditioned_outputs` and `test_layer_norm_grad_n1_noise_vs_lucky_reference_passes` in `tests/test_check.py`.
+- 2026-11-30, from the known-good suite (`tests/known_good/`): judge against the reference's worst error on 1-ulp neighbours when it loses more than 32 ulps there; floor of at least 2 dtype steps at the answer's size (subnormal outputs); `examples/softmax.py` detaches the max. Regression tests: `test_lucky_reference_is_judged_against_neighbours`, `test_neighbours_do_not_widen_well_conditioned_cases`, `test_subnormal_output_one_step_apart_passes`, `test_subnormal_output_several_steps_off_fails` in `tests/test_check.py`, and `test_former_false_positive_stays_fixed` (11 cases) in `tests/known_good/`.

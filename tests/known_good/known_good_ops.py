@@ -229,10 +229,10 @@ def softmax_online(x):
     s = torch.zeros_like(m)
     for a, e in _chunks(xf.shape[-1]):
         c = xf[..., a:e]
-        m_new = torch.maximum(m, c.amax(-1, keepdim=True))
+        # Detached: the result doesn't depend on the max, so its true gradient is exactly 0 (see
+        # examples/softmax.py). An early draft that masked ties without detaching got wrong gradients.
+        m_new = torch.maximum(m, c.amax(-1, keepdim=True)).detach()
         # m == m_new == -inf (row all -inf so far) would give exp(nan); the running sum is 0 there anyway.
-        # Mask only that case: masking every tie m == m_new drops the d/dm term that must cancel
-        # against exp(x - m) below, which gives wrong gradients (kassay caught this in an early draft).
         s = s * torch.exp(torch.where(m == float("-inf"), torch.zeros_like(m), m - m_new)) + torch.exp(c - m_new).sum(-1, keepdim=True)
         m = m_new
     return (torch.exp(xf - m) / s).to(x.dtype)

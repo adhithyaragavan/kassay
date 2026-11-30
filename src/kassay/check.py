@@ -32,6 +32,7 @@ class CaseResult:
     error: float = 0.0
     ref_error: float = 0.0
     not_judged: list[int] = field(default_factory=list)  # outputs the reference has no correct digits for
+    widened: list[int] = field(default_factory=list)  # outputs judged against the reference on 1-ulp neighbours
 
 
 @dataclass
@@ -86,6 +87,9 @@ class Report:
         nj = [r for r in self.results if r.not_judged]
         if nj:
             lines.append(f"  not judged: {len(nj)} cases had outputs the reference itself gets wrong in that dtype (see docs/tolerance.md)")
+        wd = [r for r in self.results if r.widened]
+        if wd:
+            lines.append(f"  badly conditioned: {len(wd)} cases judged against the reference on 1-ulp neighbours (see docs/tolerance.md)")
         lines.append(f"  determinism: {self.determinism}")
         for b in self.bench:
             lines.append(f"  bench {b.dtype} {b.shape}: {b.candidate_ms:.3f} ms vs reference {b.reference_ms:.3f} ms ({b.speedup:.2f}x)")
@@ -134,6 +138,27 @@ def _nudged(args, seed: int):
     """float64 copies of args with every float element scaled by (1 + ~1e-10 noise)."""
     gen = torch.Generator().manual_seed(seed + 1)
     return [a.double() * (1 + 1e-10 * torch.randn(a.shape, generator=gen, dtype=torch.float64)) if _is_float(a) else a for a in args]
+
+
+N_NEIGHBOURS = 8
+
+
+def _ulp_neighbours(args, seed: int, n: int = N_NEIGHBOURS):
+    """n copies of args with every float element moved by -1, 0 or +1 ulp in its own dtype."""
+    gen = torch.Generator().manual_seed(seed + 2)
+    out = []
+    for _ in range(n):
+        nb = []
+        for a in args:
+            if not _is_float(a):
+                nb.append(a)
+                continue
+            step = torch.randint(-1, 2, a.shape, generator=gen)
+            up = torch.nextafter(a, torch.full_like(a, float("inf")))
+            down = torch.nextafter(a, torch.full_like(a, -float("inf")))
+            nb.append(torch.where(step > 0, up, torch.where(step < 0, down, a)))
+        out.append(nb)
+    return out
 
 
 def _bitwise_equal(x, y) -> bool:
@@ -217,9 +242,22 @@ def check(
             report.results.append(CaseResult(label, case.kind, str(case.dtype), False, "modified its input tensors in place"))
             continue
 
-        cmp = compare_outputs(out, ref_out, gold, slack, perturbed_gold=lambda c=case: reference(*_nudged(c.args, seed), **kwargs))
+        def neighbours(c=case):
+            return [
+                (reference(*_to(nb, device), **kwargs), reference(*[a.double() if _is_float(a) else a for a in nb], **kwargs))
+                for nb in _ulp_neighbours(c.args, seed)
+            ]
+
+        cmp = compare_outputs(
+            out,
+            ref_out,
+            gold,
+            slack,
+            perturbed_gold=lambda c=case: reference(*_nudged(c.args, seed), **kwargs),
+            neighbours=neighbours,
+        )
         report.results.append(
-            CaseResult(label, case.kind, str(case.dtype), cmp.ok, cmp.reason, cmp.cand_error, cmp.ref_error, cmp.not_judged)
+            CaseResult(label, case.kind, str(case.dtype), cmp.ok, cmp.reason, cmp.cand_error, cmp.ref_error, cmp.not_judged, cmp.widened)
         )
 
         if grad and case.kind != "special_values" and cmp.ok:
@@ -274,7 +312,18 @@ def _check_grad(candidate, reference, case, kwargs, ref_out, device, slack, seed
         report.results.append(CaseResult(label, kind, str(case.dtype), False, f"backward crashed: {type(e).__name__}: {e}"[:300]))
         return
     cmp = compare_outputs(
-        cand, ref, gold, slack, perturbed_gold=lambda: _forward_backward(reference, _nudged(case.args, seed), kwargs, gouts_cpu)[1]
+        cand,
+        ref,
+        gold,
+        slack,
+        perturbed_gold=lambda: _forward_backward(reference, _nudged(case.args, seed), kwargs, gouts_cpu)[1],
+        neighbours=lambda: [
+            (
+                _forward_backward(reference, _to(nb, device), kwargs, typed)[1],
+                _forward_backward(reference, [a.double() if _is_float(a) else a for a in nb], kwargs, gouts_cpu)[1],
+            )
+            for nb in _ulp_neighbours(case.args, seed)
+        ],
     )
     report.results.append(
         CaseResult(
@@ -286,6 +335,7 @@ def _check_grad(candidate, reference, case, kwargs, ref_out, device, slack, seed
             cmp.cand_error,
             cmp.ref_error,
             cmp.not_judged,
+            cmp.widened,
         )
     )
 

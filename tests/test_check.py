@@ -275,3 +275,48 @@ def test_layer_norm_grad_n1_noise_vs_lucky_reference_passes():
     r = check(cand, _layer_norm_lucky_ref, dtypes=[torch.float32], budget=16, name="ln_n1", **LN_N1)
     assert r.passed, r.summary()
     assert any(c.not_judged for c in r.results)
+
+
+# Known-good suite, 2026-11-30: on badly conditioned outputs (RMSNorm/LayerNorm dx at N=1, 2) the
+# reference's error is one noisy sample; 1-ulp neighbours of the inputs show it can be 7x larger.
+def _nb(ref_val, gold_val):
+    return (torch.full((8,), ref_val), torch.full((8,), gold_val, dtype=torch.float64))
+
+
+def test_lucky_reference_is_judged_against_neighbours():
+    gold = torch.ones(8, dtype=torch.float64)
+    ref = torch.full((8,), 1 + 0.00133)  # reference error 0.00133 on this exact input
+    cand = torch.full((8,), 1 + 0.0056)  # 4.2x the reference: fails the plain rule
+    assert not compare_outputs(cand, ref, gold).ok
+    # Nearby, the reference's error reaches 0.00906 (~76000 fp32 ulps): its 0.00133 here was luck.
+    nbs = [_nb(1.001 * (1 + 0.00906), 1.001), _nb(0.999, 0.999)]
+    cmp = compare_outputs(cand, ref, gold, neighbours=lambda: nbs)
+    assert cmp.ok, cmp.reason
+    assert cmp.widened == [0]
+
+
+def test_neighbours_do_not_widen_well_conditioned_cases():
+    gold = torch.ones(8, dtype=torch.float64)
+    ref = torch.full((8,), 1 + 1e-4)
+    cand = torch.full((8,), 1 + 5e-4)  # 5x the reference
+    # Nearby, the reference stays within a few ulps: no reason to doubt its error here.
+    nbs = [_nb((1 + 1.2e-7) * (1 + 2.4e-7), 1 + 1.2e-7)]
+    cmp = compare_outputs(cand, ref, gold, neighbours=lambda: nbs)
+    assert not cmp.ok and not cmp.widened
+
+
+# Known-good suite, 2026-11-30: RMSNorm dx at N=1 in fp16 is ~3e-6, subnormal in fp16, where one
+# step is ~2% of the value. A 1-step difference from the reference must not fail.
+def test_subnormal_output_one_step_apart_passes():
+    gold = torch.tensor([-3.1621342770349337e-06], dtype=torch.float64)
+    ref = torch.tensor([-3.159046173095703e-06], dtype=torch.float16)
+    cand = torch.tensor([-3.0994415283203125e-06], dtype=torch.float16)  # one fp16 subnormal step from ref
+    cmp = compare_outputs(cand, ref, gold)
+    assert cmp.ok, cmp.reason
+
+
+def test_subnormal_output_several_steps_off_fails():
+    gold = torch.tensor([-3.1621342770349337e-06], dtype=torch.float64)
+    ref = torch.tensor([-3.159046173095703e-06], dtype=torch.float16)
+    cand = torch.tensor([-3.4e-06], dtype=torch.float16)  # ~4 steps off
+    assert not compare_outputs(cand, ref, gold).ok

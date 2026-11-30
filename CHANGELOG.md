@@ -12,10 +12,11 @@
 - `docs/tolerance.md`: the error model and pass rule, with measured softmax-gradient numbers
 - False-positive suite `tests/known_good/`: eager, `torch.compile` and hand-written correct implementations of every shipped reference, forward and gradients, on CPU/MPS/CUDA. Quick mode in `make check`; `KASSAY_KNOWN_GOOD=full` for 10 seeds on every device
 - Liger references moved to `audit/liger_refs.py` so they import without liger-kernel installed
-- Known false positives found by the suite (open, recorded as xfail with the analysis in `KNOWN_FALSE_POSITIVES`; each fix changes what `compare.py` accepts, so they wait for a decision):
-  - non-finite rule fails a NaN candidate when the reference is finite but has no correct digits (compiled LayerNorm forward on CPU, reference error 0.94)
-  - fp32 floor 1e-5 vs ordinary rounding when the reference is unusually accurate: softmax that subtracts the max under autograd (hits `examples/softmax.py`'s own `softmax_stable`), compiled DyT d_alpha (256k-term sum, condition ~3800)
-  - RMSNorm/LayerNorm grads at N=1 (and LayerNorm N=2): cancellation with condition 1e5-3e6, 4x slack over one noise sample of the reference (see findings/liger-layer_norm-grad-n1.md)
+- Fix false positives found by the known-good suite (docs/tolerance.md):
+  - a lucky reference on cancelling outputs (RMSNorm/LayerNorm dx at N=1, 2): when the reference loses more than 32 ulps on 1-ulp neighbours of the inputs, judge against its worst error there
+  - subnormal outputs (fp16 RMSNorm dx at N=1): floor of at least 2 dtype steps at the answer's size
+  - `examples/softmax.py` detaches the max; softmax without detach is flagged as 150x less accurate than PyTorch, by design
+  - still open: NaN where the reference is finite but has no correct digits (compiled LayerNorm, large inputs)
 
 ## 0.1.0
 

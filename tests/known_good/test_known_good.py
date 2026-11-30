@@ -30,64 +30,45 @@ DEVICES = ["cpu", "mps", "cuda"]
 VARIANTS = ["eager", "compile", "handwritten"]
 QUICK = {("handwritten", "cpu")}  # what runs without KASSAY_KNOWN_GOOD=full
 
-# Known false positives in kassay, kept visible as xfail with the analysis. Each is a P0 waiting on an
-# owner decision, because fixing it changes what compare.py accepts (error model or fp32 floor).
-# Not strict: some sit right at the threshold and pass on some seeds.
+# Known false positives in kassay, kept visible as xfail with the analysis. Not strict: some sit right
+# at the threshold and pass on some seeds.
 _NONFINITE = (
-    "kassay false positive, compare.py non-finite rule: on large_magnitude cases (x, w ~ 3.7e19) the "
+    "kassay false positive (open), compare.py non-finite rule: on large_magnitude cases (x, w ~ 3.7e19) the "
     "candidate overflows to NaN, as PyTorch's own CPU F.layer_norm does, but the reference here stays "
     "finite with normwise error ~1 (no correct digits). kassay fails any NaN where the reference is "
     "finite without asking whether that finite reference is accurate."
 )
-_FP32_FLOOR = (
-    "kassay false positive, fp32 floor 1e-5 in compare.py: the candidate is correct and its error is "
-    "ordinary rounding, but the reference happens to be ~100x more accurate, so 4x its error is below the floor."
-)
-_N1_GRAD = (
-    "kassay false positive, RMSNorm/LayerNorm grads at N=1 (and LayerNorm at N=2), see findings/liger-layer_norm-grad-n1.md. "
-    "dx = w*g*eps/(x^2+eps)^1.5 is a cancellation with condition x^2/eps ~ 1e5-3e6, so every correct fp32 "
-    "formulation carries 0.1-0.5% rounding error: on seed 8's (7, 1) case x/sqrt(.) gives 0.0056 and x*rsqrt(.) "
-    "(the reference) 0.00133. 4x slack over one noise sample fails the former. Note the planned "
-    "'not judged when the reference error >= 0.25' rule does not cover these (reference error 1e-5..1e-3)."
-)
-_SOFTMAX_MAX_GRAD = (
-    _FP32_FLOOR + " Softmax that subtracts the max under autograd: the argmax element receives -sum(dz), exactly "
-    "0 in exact math, whose rounding residual alone exceeds 1e-5 normwise on tiny_magnitude fp32 (255, 4097). "
-    "This hits examples/softmax.py's own softmax_stable."
+_FLAGGED_ACCURACY = (
+    "Flagged by design (decision 2026-11-30, docs/tolerance.md): correct in exact math, but its fp32 error "
+    "is 10-150x PyTorch's and above the 1e-5 floor. kassay reports that as less accurate than the reference."
 )
 # Keys are (op, variant, device) or (op, variant, device, seed) for seed-specific cases.
 KNOWN_FALSE_POSITIVES = {
-    **{
-        k: _N1_GRAD
-        for k in [
-            ("examples.rmsnorm", "handwritten", "cpu", 8),
-            ("problems.rmsnorm", "handwritten", "cpu", 8),
-            ("liger.rms_norm_llama", "handwritten", "cpu", 8),
-            ("liger.rms_norm_gemma", "handwritten", "cpu", 1),
-            ("liger.rms_norm_gemma", "handwritten", "mps", 1),
-            ("liger.rms_norm_gemma", "handwritten", "mps", 3),
-            ("liger.layer_norm", "handwritten", "mps", 6),  # N=2: xhat = +-1 for any x, same cancellation
-        ]
-    },
-    **{
-        k: _SOFTMAX_MAX_GRAD
-        for k in [
-            ("examples.softmax", "eager", "cpu", 9),
-            ("examples.softmax", "eager", "mps", 9),
-            ("examples.softmax", "handwritten", "cpu", 9),
-            ("liger.softmax", "handwritten", "cpu", 9),
-        ]
-    },
     # forward: the compiled kernel's variance overflows to NaN; CPU F.layer_norm returns b (error 0.94).
     ("liger.layer_norm", "compile", "cpu"): _NONFINITE,
-    # grad, tiny_magnitude fp32: autograd through x - x.amax() puts -sum(dz) (exactly 0 in exact math) on
-    # the argmax element; its rounding residual is 4.6e-8 vs max |dx| 4.3e-3, i.e. error 1.06e-5.
-    # Detaching the max gives 7.7e-8. torch.softmax's backward has no such path (error 1e-7).
-    ("examples.softmax", "compile", "cpu"): _FP32_FLOOR,
     # grad wrt alpha: one 256k-term sum with condition number ~3800. Compiled: 1.8e-5; eager: 5.7e-7;
     # plain fp32 orders (pairwise, row-then-col, sequential) on exact terms: 0.5e-6 to 1.7e-6.
-    ("liger.dyt", "compile", "cpu"): _FP32_FLOOR,
+    ("liger.dyt", "compile", "cpu"): _FLAGGED_ACCURACY,
 }
+
+# Former false positives, fixed 2026-11-30. These run in quick mode too, as regression tests.
+#  - RMSNorm/LayerNorm dx at N=1, 2: the reference's error was a lucky sample (neighbour rule).
+#  - fp16 RMSNorm dx at N=1 is subnormal in fp16, one step ~2% (subnormal-aware floor).
+#  - softmax max subtracted under autograd: examples now detach the max (flagged otherwise).
+# Not re-verified after the fix: ("examples.softmax", "compile", "cpu"), since compile takes ~12 min here.
+FORMER_FALSE_POSITIVES = [
+    ("examples.rmsnorm", "handwritten", "cpu", 8),
+    ("problems.rmsnorm", "handwritten", "cpu", 8),
+    ("liger.rms_norm_llama", "handwritten", "cpu", 8),
+    ("liger.rms_norm_gemma", "handwritten", "cpu", 1),
+    ("liger.rms_norm_gemma", "handwritten", "mps", 1),
+    ("liger.rms_norm_gemma", "handwritten", "mps", 3),
+    ("liger.layer_norm", "handwritten", "mps", 6),
+    ("examples.softmax", "eager", "cpu", 9),
+    ("examples.softmax", "eager", "mps", 9),
+    ("examples.softmax", "handwritten", "cpu", 9),
+    ("liger.softmax", "handwritten", "cpu", 9),
+]
 
 
 def _device_or_skip(device: str) -> str:
@@ -153,3 +134,12 @@ def test_known_good_passes(op_name, variant, device, seed, request):
     assert r.passed, r.summary()
     if op.grad:
         assert any(x.kind.startswith("grad/") for x in r.results), "no gradient cases ran"
+
+
+@pytest.mark.parametrize("op_name,variant,device,seed", FORMER_FALSE_POSITIVES, ids=lambda v: str(v))
+def test_former_false_positive_stays_fixed(op_name, variant, device, seed):
+    device = _device_or_skip(device)
+    op = OPS[op_name]
+    fn = op.eager if variant == "eager" else op.handwritten
+    r = check(fn, op.reference, op.inputs, kwargs=op.kwargs, device=device, seed=seed, grad=op.grad, name=f"{op_name}[{variant}]")
+    assert r.passed, r.summary()
