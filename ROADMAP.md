@@ -45,7 +45,7 @@ A tool that cries wolf gets ignored, and a false bug report upstream costs reput
 - [x] Audit Liger-Kernel (`audit/liger.py`; T4, liger-kernel 0.8.5, 2026-11-30)
 - [ ] Audit one more library: Unsloth, FlagGems, or the kernels in vLLM/SGLang
 - [~] Every lead triaged with the process in `findings/README.md` (relu_squared and dyt reproduced without kassay; next: docs check, upstream search)
-- [ ] At least one confirmed bug reported upstream with a minimal repro (drafted by Claude, posted by you)
+- [~] At least one confirmed bug reported upstream with a minimal repro (drafted by Claude, posted by you) (relu_squared NaN: linkedin/Liger-Kernel#1744, awaiting maintainer)
 
 **Done when:** a maintainer has confirmed at least one bug kassay found, or every lead is triaged and the audit honestly found nothing (that's a valid outcome too, worth a short write-up).
 

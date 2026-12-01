@@ -1,6 +1,6 @@
 # liger: relu_squared maps NaN inputs to a non-NaN output
 
-- **Status:** reproduced
+- **Status:** reported (https://github.com/linkedin/Liger-Kernel/issues/1744, 2026-12-01)
 - **Library / version:** liger-kernel 0.8.5
 - **Environment:** Colab T4 (sm 7.5), torch 2.14.1+cu130, triton 3.8.0, liger-kernel 0.8.5
 - **kassay command:** `kassay run audit/liger.py --grad --dtypes float32,float16`
@@ -53,7 +53,7 @@ The backward has the same call, so it should also give dx = 0 where torch gives 
 
 ## Draft upstream report
 
-(for the repo owner to post at https://github.com/linkedin/Liger-Kernel/issues)
+Posted as https://github.com/linkedin/Liger-Kernel/issues/1744 on 2026-12-01 (re-searched for duplicates first: none).
 
 > **relu_squared turns NaN inputs into 0 (torch.relu keeps NaN)**
 >
