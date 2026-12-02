@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- First rmsnorm Triton candidate in `candidates/rmsnorm/` (written in a Claude Code session; not a blind sample, kept out of G4 pass rates); GPU notebook clones the `t4-session-1` branch
+- First rmsnorm Triton candidate in `candidates/rmsnorm/` (written in a Claude Code session; not a blind sample, kept out of G4 pass rates); GPU notebook clones the `t4-session-1` branch and prints the commit it tested
 - `kassay gen` without an API key: `--print-prompt` prints the prompt to paste into any chat model; `--candidates DIR` checks kernels written elsewhere (`.py`, or pasted replies as `.md`/`.txt`) and writes the same result.json. The GPU notebook checks `candidates/rmsnorm/` when present
 - ROADMAP: kernel generation moved from G1 to G4
 - Reported Liger relu_squared NaN upstream: linkedin/Liger-Kernel#1744
