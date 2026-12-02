@@ -15,7 +15,10 @@ def reference(x):
 @verify(reference=reference, inputs=[T("B", "N")])
 def softmax_stable(x):
     xf = x.float()
-    e = torch.exp(xf - xf.amax(-1, keepdim=True))
+    # Detach the max: softmax doesn't depend on it, so its true gradient is 0. Without detach, autograd
+    # sends -sum(dz) (0 plus rounding) to the argmax element, 150x less accurate than PyTorch on
+    # long fp32 rows, and kassay flags that (docs/tolerance.md).
+    e = torch.exp(xf - xf.amax(-1, keepdim=True).detach())
     return (e / e.sum(-1, keepdim=True)).to(x.dtype)
 
 

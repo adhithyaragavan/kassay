@@ -2,11 +2,31 @@
 
 ## Unreleased
 
+- T4 run 2026-12-03 (t4-session-1): G1 done. Notebook ran top to bottom; layer_norm N=1 fix holds on CUDA (6 cases "not judged"); first Triton candidate passes `kassay gen --candidates` (144/144, 1.39-2.00x)
+- Fix: GPU notebook's key cell stopped "Run all" when Colab timed out serving the secret (cell not run from the Colab UI); any secret error now just skips the API loop
+- First rmsnorm Triton candidate in `candidates/rmsnorm/` (written in a Claude Code session; not a blind sample, kept out of G4 pass rates); GPU notebook clones a `BRANCH` (default `main`) and prints the commit it tested
+- `kassay gen` without an API key: `--print-prompt` prints the prompt to paste into any chat model; `--candidates DIR` checks kernels written elsewhere (`.py`, or pasted replies as `.md`/`.txt`) and writes the same result.json. The GPU notebook checks `candidates/rmsnorm/` when present
+- ROADMAP: kernel generation moved from G1 to G4
+- Reported Liger relu_squared NaN upstream: linkedin/Liger-Kernel#1744
+- Fix false positive (T4 rerun): a float64 golden that a 1e-10 input nudge leaves exactly unchanged is also noise (Liger LayerNorm (3, 1), golden `[0, -2**-45, 0]`)
+- T4 results: known-good suite 220/220 on CUDA; Liger relu_squared and dyt leads reproduced without kassay
+- Fix false positive: outputs whose float64 golden is rounding noise (true answer exactly 0, e.g. LayerNorm dx at N=1) are reported as "not judged" instead of failing (docs/tolerance.md)
+- First T4 session: triton_rmsnorm passes; Liger audit triaged in findings/ (layer_norm N=1 grad is a kassay false positive; relu_squared NaN and dyt tiny-grad are open leads)
 - Gradient checking (`--grad`), `--dtypes`, `--json-out`
 - Normwise error metric (fixes false failures on cancellation-heavy outputs such as softmax gradients)
 - Fix: crash comparing size-1 tensors with non-unit stride
 - Liger-Kernel audit (`audit/liger.py`) and Colab/Kaggle GPU notebook
 - Project process: ROADMAP.md, CONTRIBUTING.md, findings/
+- `docs/tolerance.md`: the error model and pass rule, with measured softmax-gradient numbers
+- False-positive suite `tests/known_good/`: eager, `torch.compile` and hand-written correct implementations of every shipped reference, forward and gradients, on CPU/MPS/CUDA. Quick mode in `make check`; `KASSAY_KNOWN_GOOD=full` for 10 seeds on every device
+- Liger references moved to `audit/liger_refs.py` so they import without liger-kernel installed
+- Fix false positives found by the known-good suite (docs/tolerance.md):
+  - a lucky reference on cancelling outputs (RMSNorm/LayerNorm dx at N=1, 2): when the reference loses more than 32 ulps on 1-ulp neighbours of the inputs, judge against its worst error there
+  - subnormal outputs (fp16 RMSNorm dx at N=1): floor of at least 2 dtype steps at the answer's size
+  - `examples/softmax.py` detaches the max; softmax without detach is flagged as 150x less accurate than PyTorch, by design
+  - still open: NaN where the reference is finite but has no correct digits (compiled LayerNorm, large inputs)
+- Shrinking: the first failure of each kind is reduced to the smallest sizes in its dim pool that still fail the same way (`shrunk` in the report; `check(..., shrink_failures=False)` turns it off)
+- Repro export: `kassay run --repro-dir DIR` / `check(..., repro_dir=DIR)` writes a standalone script and inputs (`.pt`, strides kept) per shrunk failure; needs only torch and the kernel's code
 
 ## 0.1.0
 

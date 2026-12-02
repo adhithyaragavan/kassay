@@ -3,14 +3,16 @@
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import Callable, Sequence
 from dataclasses import asdict, dataclass, field
+from pathlib import Path
 
 import torch
 
 from .bench import time_fn
 from .compare import DEFAULT_SLACK, compare_outputs
-from .fuzz import Case, generate_cases
+from .fuzz import Case, generate_cases, shrink
 from .spec import Problem, TensorSpec
 
 
@@ -31,6 +33,12 @@ class CaseResult:
     reason: str = ""
     error: float = 0.0
     ref_error: float = 0.0
+    dims: dict[str, int] = field(default_factory=dict)
+    shrunk: str = ""  # smallest case found that fails the same way ("" if none smaller)
+    shrunk_dims: dict[str, int] = field(default_factory=dict)
+    repro: str = ""  # path of the standalone repro script, or why none was written
+    not_judged: list[int] = field(default_factory=list)  # outputs the reference has no correct digits for
+    widened: list[int] = field(default_factory=list)  # outputs judged against the reference on 1-ulp neighbours
 
 
 @dataclass
@@ -82,6 +90,16 @@ class Report:
             lines.append(f"  x {kind}: {len(rs)} failing")
             for r in rs[: max(1, max_failures // max(1, len(by_kind)))]:
                 lines.append(f"      {r.case}: {r.reason}")
+                if r.shrunk:
+                    lines.append(f"        shrunk to: {r.shrunk}")
+                if r.repro:
+                    lines.append(f"        repro: {r.repro}")
+        nj = [r for r in self.results if r.not_judged]
+        if nj:
+            lines.append(f"  not judged: {len(nj)} cases had outputs the reference itself gets wrong in that dtype (see docs/tolerance.md)")
+        wd = [r for r in self.results if r.widened]
+        if wd:
+            lines.append(f"  badly conditioned: {len(wd)} cases judged against the reference on 1-ulp neighbours (see docs/tolerance.md)")
         lines.append(f"  determinism: {self.determinism}")
         for b in self.bench:
             lines.append(f"  bench {b.dtype} {b.shape}: {b.candidate_ms:.3f} ms vs reference {b.reference_ms:.3f} ms ({b.speedup:.2f}x)")
@@ -124,6 +142,30 @@ def _mutated(before, after) -> bool:
 def _golden(reference, case: Case, kwargs):
     args64 = [a.double() if isinstance(a, torch.Tensor) and a.dtype.is_floating_point else a for a in case.args]
     return reference(*args64, **kwargs)
+
+
+def _nudged(args, seed: int):
+    """float64 copies of args with every float element scaled by (1 + ~1e-10 noise)."""
+    gen = torch.Generator().manual_seed(seed + 1)
+    return [a.double() * (1 + 1e-10 * torch.randn(a.shape, generator=gen, dtype=torch.float64)) if _is_float(a) else a for a in args]
+
+
+def _ulp_neighbours(args, seed: int, n: int = 8):
+    """n copies of args with every float element moved by -1, 0 or +1 ulp in its own dtype."""
+    gen = torch.Generator().manual_seed(seed + 2)
+    out = []
+    for _ in range(n):
+        nb = []
+        for a in args:
+            if not _is_float(a):
+                nb.append(a)
+                continue
+            step = torch.randint(-1, 2, a.shape, generator=gen)
+            up = torch.nextafter(a, torch.full_like(a, float("inf")))
+            down = torch.nextafter(a, torch.full_like(a, -float("inf")))
+            nb.append(torch.where(step > 0, up, torch.where(step < 0, down, a)))
+        out.append(nb)
+    return out
 
 
 def _bitwise_equal(x, y) -> bool:
@@ -172,6 +214,8 @@ def check(
     bench: bool = False,
     grad: bool = False,
     name: str | None = None,
+    shrink_failures: bool = True,
+    repro_dir: str | Path | None = None,
 ) -> Report:
     """Fuzz `candidate` against `reference` and return a Report.
 
@@ -179,6 +223,10 @@ def check(
     case dtype on `device` (to measure how accurate a trusted implementation is in that dtype).
     With grad=True, gradients of every floating-point input are checked the same way, using a
     random upstream gradient (cases with injected NaN/inf are skipped for gradients).
+
+    For the first failure of each kind, the case is shrunk to the smallest sizes that still fail
+    the same way (shrink_failures), and with repro_dir it is written there as a standalone script
+    that needs only torch and the kernel's own package (see repro.py).
     """
     kwargs = kwargs or {}
     device = device or default_device()
@@ -186,32 +234,50 @@ def check(
     report = Report(problem.name, device)
     cases = generate_cases(problem, budget=budget, seed=seed)
 
+    failing: list[tuple[CaseResult, Case]] = []
     for case in cases:
-        label = case.describe()
-        try:
-            gold = _golden(reference, case, kwargs)
-            ref_args = _to(case.args, device)
-            ref_out = reference(*ref_args, **kwargs)
-        except Exception:  # reference can't handle this case (e.g. dtype unsupported on device)
+        res = _run_case(candidate, reference, case, kwargs, device, slack, seed)
+        if res is None:  # reference can't handle this case (e.g. dtype unsupported on device)
             report.skipped += 1
             continue
+        report.results.append(res)
+        if not res.passed:
+            failing.append((res, case))
+        elif grad and case.kind != "special_values":
+            g = _run_grad_case(candidate, reference, case, kwargs, device, slack, seed)
+            if g is not None:
+                report.results.append(g)
+                if not g.passed:
+                    failing.append((g, case))
 
-        args = _to(case.args, device)
-        before = _snapshot(args)
-        try:
-            out = candidate(*args, **kwargs)
-        except Exception as e:
-            report.results.append(CaseResult(label, case.kind, str(case.dtype), False, f"crashed: {type(e).__name__}: {e}"[:300]))
+    # One representative failure per kind: shrink it, and write it out as a standalone script.
+    seen: set[str] = set()
+    for res, case in failing:
+        if res.kind in seen or not (shrink_failures or repro_dir):
             continue
-        if _mutated(before, args):
-            report.results.append(CaseResult(label, case.kind, str(case.dtype), False, "modified its input tensors in place"))
-            continue
+        seen.add(res.kind)
+        run = _run_grad_case if res.kind.startswith("grad/") else _run_case
+        cls = _failure_class(res.reason)
 
-        cmp = compare_outputs(out, ref_out, gold, slack)
-        report.results.append(CaseResult(label, case.kind, str(case.dtype), cmp.ok, cmp.reason, cmp.cand_error, cmp.ref_error))
+        hits = [res]  # failing results seen while shrinking; the last one belongs to the smallest case
 
-        if grad and case.kind != "special_values" and cmp.ok:
-            _check_grad(candidate, reference, case, kwargs, ref_out, device, slack, seed, label, report)
+        def still_fails(c, run=run, cls=cls, hits=hits):
+            r = run(candidate, reference, c, kwargs, device, slack, seed)
+            if r is not None and not r.passed and _failure_class(r.reason) == cls:
+                hits.append(r)
+                return True
+            return False
+
+        small = shrink(problem, case, still_fails, seed) if shrink_failures else case
+        if small is not case:
+            res.shrunk, res.shrunk_dims = f"{small.describe()}: {hits[-1].reason}", dict(small.dims)
+        if repro_dir:
+            from .repro import ReproError, write_repro  # here, not at the top: repro.py imports from this module
+
+            try:
+                res.repro = str(write_repro(repro_dir, problem.name, candidate, reference, small, kwargs, device, slack, hits[-1], seed))
+            except ReproError as e:
+                res.repro = f"not written: {e}"
 
     # Determinism: same inputs, repeated runs, bitwise identical outputs.
     if determinism_runs > 1:
@@ -244,26 +310,98 @@ def check(
     return report
 
 
-def _check_grad(candidate, reference, case, kwargs, ref_out, device, slack, seed, label, report):
-    kind = f"grad/{case.kind}"
-    gen = torch.Generator().manual_seed(seed)
-    gouts_cpu = [torch.randn(o.shape, generator=gen, dtype=torch.float64) if _is_float(o) else None for o in _flat(ref_out)]
+def _failure_class(reason: str) -> str:
+    """What went wrong, without the numbers: a shrunk case must fail the same way as the original."""
+    if "crashed:" in reason:
+        return ":".join(reason.split(":")[:2])  # e.g. "crashed: IndexError"
+    return re.sub(r"\d[\d.e+-]*|\binf\b|\bnan\b", "#", reason)
+
+
+def _run_case(candidate, reference, case: Case, kwargs, device, slack, seed=0) -> CaseResult | None:
+    """Check the forward pass on one case. None means the reference itself can't run it."""
+    label = case.describe()
     try:
+        gold = _golden(reference, case, kwargs)
+        ref_out = reference(*_to(case.args, device), **kwargs)
+    except Exception:
+        return None
+
+    def result(passed, reason, error=0.0, ref_error=0.0):
+        return CaseResult(label, case.kind, str(case.dtype), passed, reason, error, ref_error, dict(case.dims))
+
+    args = _to(case.args, device)
+    before = _snapshot(args)
+    try:
+        out = candidate(*args, **kwargs)
+    except Exception as e:
+        return result(False, f"crashed: {type(e).__name__}: {e}"[:300])
+    if _mutated(before, args):
+        return result(False, "modified its input tensors in place")
+    cmp = compare_outputs(
+        out,
+        ref_out,
+        gold,
+        slack,
+        perturbed_gold=lambda: reference(*_nudged(case.args, seed), **kwargs),
+        neighbours=lambda: [
+            (reference(*_to(nb, device), **kwargs), reference(*[a.double() if _is_float(a) else a for a in nb], **kwargs))
+            for nb in _ulp_neighbours(case.args, seed)
+        ],
+    )
+    r = result(cmp.ok, cmp.reason, cmp.cand_error, cmp.ref_error)
+    r.not_judged, r.widened = cmp.not_judged, cmp.widened
+    return r
+
+
+def grad_outputs(ref_out, seed: int) -> list:
+    """The random upstream gradient used for a case, in float64 on CPU (None for non-float outputs)."""
+    gen = torch.Generator().manual_seed(seed)
+    return [torch.randn(o.shape, generator=gen, dtype=torch.float64) if _is_float(o) else None for o in _flat(ref_out)]
+
+
+def _run_grad_case(candidate, reference, case: Case, kwargs, device, slack, seed) -> CaseResult | None:
+    """Check the gradients of every float input on one case. None means the reference is not differentiable here."""
+    label, kind = case.describe(), f"grad/{case.kind}"
+    try:
+        ref_out = reference(*_to(case.args, device), **kwargs)
+        gouts_cpu = grad_outputs(ref_out, seed)
         args64 = [a.double() if _is_float(a) else a for a in case.args]
         _, gold = _forward_backward(reference, args64, kwargs, gouts_cpu)
         typed = [g.to(device=device, dtype=o.dtype) if g is not None else None for g, o in zip(gouts_cpu, _flat(ref_out))]
         _, ref = _forward_backward(reference, _to(case.args, device), kwargs, typed)
     except Exception:
-        return  # reference not differentiable for this case
+        return None
     try:
         # Fresh copies of the upstream gradient: some kernels reuse its memory for dX.
         _, cand = _forward_backward(candidate, _to(case.args, device), kwargs, [g.clone() if g is not None else None for g in typed])
     except Exception as e:
-        report.results.append(CaseResult(label, kind, str(case.dtype), False, f"backward crashed: {type(e).__name__}: {e}"[:300]))
-        return
-    cmp = compare_outputs(cand, ref, gold, slack)
-    report.results.append(
-        CaseResult(label, kind, str(case.dtype), cmp.ok, ("grad " + cmp.reason) if cmp.reason else "", cmp.cand_error, cmp.ref_error)
+        return CaseResult(label, kind, str(case.dtype), False, f"backward crashed: {type(e).__name__}: {e}"[:300], dims=dict(case.dims))
+    cmp = compare_outputs(
+        cand,
+        ref,
+        gold,
+        slack,
+        perturbed_gold=lambda: _forward_backward(reference, _nudged(case.args, seed), kwargs, gouts_cpu)[1],
+        neighbours=lambda: [
+            (
+                _forward_backward(reference, _to(nb, device), kwargs, typed)[1],
+                _forward_backward(reference, [a.double() if _is_float(a) else a for a in nb], kwargs, gouts_cpu)[1],
+            )
+            for nb in _ulp_neighbours(case.args, seed)
+        ],
+    )
+    reason = ("grad " + cmp.reason) if cmp.reason else ""
+    return CaseResult(
+        label,
+        kind,
+        str(case.dtype),
+        cmp.ok,
+        reason,
+        cmp.cand_error,
+        cmp.ref_error,
+        dict(case.dims),
+        not_judged=cmp.not_judged,
+        widened=cmp.widened,
     )
 
 

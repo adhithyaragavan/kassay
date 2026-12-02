@@ -162,3 +162,173 @@ def test_size_one_strided_tensor_byte_compare():
 def test_size_one_strided_inputs_end_to_end(rms):
     r = run(rms, rms.rmsnorm_correct, dims={"B": [1], "N": [1]}, dtypes=[torch.float32])
     assert r.passed, r.summary()
+
+
+# Regression (T4, Liger layer_norm, findings/liger-layer_norm-grad-n1.md): when the true output is
+# exactly 0, the float64 golden is rounding noise and normwise error divides by that noise.
+def test_exact_zero_output_with_noisy_golden_is_not_a_failure():
+    gold = torch.full((64, 1), 4.5e-13, dtype=torch.float64)  # float64 noise around an exact 0
+    ref = torch.zeros(64, 1)  # the trusted implementation happened to return exactly 0
+    cand = torch.full((64, 1), 1.2e-4)  # ordinary fp32 noise from a correct implementation
+    nudged = torch.full((64, 1), -3.1e-13, dtype=torch.float64)  # noise again, but different noise
+    cmp = compare_outputs(cand, ref, gold, perturbed_gold=lambda: nudged)
+    assert cmp.ok, cmp.reason
+    assert cmp.not_judged == [0]
+
+
+def test_broken_reference_with_meaningful_golden_is_still_judged():
+    # The reference overflows (own error 1) but the golden is stable: a wildly wrong candidate must fail.
+    gold = torch.ones(8, dtype=torch.float64)
+    ref = torch.zeros(8)
+    cand = torch.full((8,), 3.7e13)
+    cmp = compare_outputs(cand, ref, gold, perturbed_gold=lambda: gold * (1 + 1e-10))
+    assert not cmp.ok and not cmp.not_judged
+
+
+def test_eps_outside_sqrt_large_magnitude_still_caught(rms):
+    r = run(rms, rms.rmsnorm_eps_outside_sqrt, dtypes=[torch.float32])
+    assert any(f.kind == "large_magnitude" for f in r.failures), r.summary()
+
+
+def test_not_judged_does_not_hide_well_conditioned_outputs():
+    # Output 0 has no correct digits in the reference; output 1 is ordinary and wrong.
+    gold = (torch.full((4,), 1e-13, dtype=torch.float64), torch.ones(4, dtype=torch.float64))
+    ref = (torch.zeros(4), torch.ones(4))
+    cand = (torch.full((4,), 1e-4), torch.full((4,), 1.5))
+    nudged = (torch.full((4,), -2e-13, dtype=torch.float64), torch.ones(4, dtype=torch.float64))
+    cmp = compare_outputs(cand, ref, gold, perturbed_gold=lambda: nudged)
+    assert not cmp.ok and "output[1]" in cmp.reason
+
+
+def test_not_judged_is_reported_in_summary():
+    from kassay.check import CaseResult, Report
+
+    r = Report("k", "cpu", [CaseResult("c", "random", "float32", True, not_judged=[0])])
+    assert r.passed
+    assert "not judged: 1 cases" in r.summary()
+
+
+def _layer_norm_ref(x, w, b, eps):
+    from kassay import upcast
+
+    return torch.nn.functional.layer_norm(upcast(x), (x.shape[-1],), upcast(w), upcast(b), eps).to(x.dtype)
+
+
+def _layer_norm_by_hand(x, w, b, eps):
+    xf = x.float()
+    mu = xf.mean(-1, keepdim=True)
+    var = (xf - mu).pow(2).mean(-1, keepdim=True)
+    return ((xf - mu) * torch.rsqrt(var + eps) * w.float() + b.float()).to(x.dtype)
+
+
+LN_N1 = dict(
+    inputs=[T("B", "N"), T("N"), T("N")],
+    kwargs={"eps": 1e-6},
+    dims={"B": [3, 64, 4097], "N": [1]},
+    device="cpu",
+    grad=True,
+)
+
+
+def test_layer_norm_grad_n1_correct_passes():
+    r = check(_layer_norm_by_hand, _layer_norm_ref, dtypes=[torch.float32, torch.float16], budget=32, **LN_N1)
+    assert r.passed, r.summary()
+
+
+class _LayerNormFp32NoiseDx(torch.autograd.Function):
+    """Correct LayerNorm whose dx carries fp32-level rounding noise, like Liger's on a T4 at N=1."""
+
+    @staticmethod
+    def forward(ctx, x, w, b, eps):
+        ctx.save_for_backward(x, w, b)
+        ctx.eps = eps
+        return _layer_norm_by_hand(x, w, b, eps)
+
+    @staticmethod
+    def backward(ctx, dy):
+        x, w, b = ctx.saved_tensors
+        with torch.enable_grad():
+            xs = [t.detach().requires_grad_(True) for t in (x, w, b)]
+            dx, dw, db = torch.autograd.grad(_layer_norm_by_hand(*xs, ctx.eps), xs, dy)
+            # Rounding noise of the same algorithm in float64, scaled up to fp32's epsilon: zero where
+            # float64 is exactly zero, ~1e-4 where it is noise around an exact 0.
+            x64 = [t.detach().double().requires_grad_(True) for t in (x, w, b)]
+            out64 = torch.nn.functional.layer_norm(x64[0], (x.shape[-1],), x64[1], x64[2], ctx.eps)
+            (dx64,) = torch.autograd.grad(out64, x64[:1], dy.double())
+        eps32 = torch.finfo(torch.float32).eps
+        noise = dx64 * (eps32 / torch.finfo(torch.float64).eps)
+        bound = eps32 * ctx.eps**-0.5 * dy.double().abs()  # fp32 noise can't exceed eps * rstd * |dy|
+        noise = torch.maximum(torch.minimum(noise, bound), -bound)
+        return (dx.double() + noise).to(dx.dtype), dw, db, None
+
+
+def _layer_norm_lucky_ref(x, w, b, eps):
+    # Computes in float64 internally, so its dx at N=1 is float64 noise, i.e. "exactly 0" at fp32 scale,
+    # like PyTorch's CUDA kernel on the T4.
+    return torch.nn.functional.layer_norm(x.double(), (x.shape[-1],), w.double(), b.double(), eps).to(x.dtype)
+
+
+def test_layer_norm_grad_n1_noise_vs_lucky_reference_passes():
+    def cand(x, w, b, eps):
+        return _LayerNormFp32NoiseDx.apply(x, w, b, eps)
+
+    r = check(cand, _layer_norm_lucky_ref, dtypes=[torch.float32], budget=16, name="ln_n1", **LN_N1)
+    assert r.passed, r.summary()
+    assert any(c.not_judged for c in r.results)
+
+
+# Known-good suite, 2026-11-30: on badly conditioned outputs (RMSNorm/LayerNorm dx at N=1, 2) the
+# reference's error is one noisy sample; 1-ulp neighbours of the inputs show it can be 7x larger.
+def _nb(ref_val, gold_val):
+    return (torch.full((8,), ref_val), torch.full((8,), gold_val, dtype=torch.float64))
+
+
+def test_lucky_reference_is_judged_against_neighbours():
+    gold = torch.ones(8, dtype=torch.float64)
+    ref = torch.full((8,), 1 + 0.00133)  # reference error 0.00133 on this exact input
+    cand = torch.full((8,), 1 + 0.0056)  # 4.2x the reference: fails the plain rule
+    assert not compare_outputs(cand, ref, gold).ok
+    # Nearby, the reference's error reaches 0.00906 (~76000 fp32 ulps): its 0.00133 here was luck.
+    nbs = [_nb(1.001 * (1 + 0.00906), 1.001), _nb(0.999, 0.999)]
+    cmp = compare_outputs(cand, ref, gold, neighbours=lambda: nbs)
+    assert cmp.ok, cmp.reason
+    assert cmp.widened == [0]
+
+
+def test_neighbours_do_not_widen_well_conditioned_cases():
+    gold = torch.ones(8, dtype=torch.float64)
+    ref = torch.full((8,), 1 + 1e-4)
+    cand = torch.full((8,), 1 + 5e-4)  # 5x the reference
+    # Nearby, the reference stays within a few ulps: no reason to doubt its error here.
+    nbs = [_nb((1 + 1.2e-7) * (1 + 2.4e-7), 1 + 1.2e-7)]
+    cmp = compare_outputs(cand, ref, gold, neighbours=lambda: nbs)
+    assert not cmp.ok and not cmp.widened
+
+
+# Known-good suite, 2026-11-30: RMSNorm dx at N=1 in fp16 is ~3e-6, subnormal in fp16, where one
+# step is ~2% of the value. A 1-step difference from the reference must not fail.
+def test_subnormal_output_one_step_apart_passes():
+    gold = torch.tensor([-3.1621342770349337e-06], dtype=torch.float64)
+    ref = torch.tensor([-3.159046173095703e-06], dtype=torch.float16)
+    cand = torch.tensor([-3.0994415283203125e-06], dtype=torch.float16)  # one fp16 subnormal step from ref
+    cmp = compare_outputs(cand, ref, gold)
+    assert cmp.ok, cmp.reason
+
+
+def test_subnormal_output_several_steps_off_fails():
+    gold = torch.tensor([-3.1621342770349337e-06], dtype=torch.float64)
+    ref = torch.tensor([-3.159046173095703e-06], dtype=torch.float16)
+    cand = torch.tensor([-3.4e-06], dtype=torch.float16)  # ~4 steps off
+    assert not compare_outputs(cand, ref, gold).ok
+
+
+# Regression (T4 rerun 2026-11-30, Liger layer_norm (3, 1), seed 0): the float64 golden dx is
+# [0, -2**-45, 0], a single rounding step that a 1e-10 nudge leaves bit-for-bit unchanged.
+# A meaningful golden always moves a little; one that doesn't move at all is noise too.
+def test_golden_noise_that_ignores_the_nudge_is_not_judged():
+    gold = torch.tensor([[0.0], [-(2.0**-45)], [0.0]], dtype=torch.float64)
+    ref = torch.zeros(3, 1)  # PyTorch on CUDA returned exactly 0 (reference error 1)
+    cand = torch.tensor([[0.0], [-5e-5], [0.0]])  # fp32 noise, error 1.8e9 relative to the golden
+    cmp = compare_outputs(cand, ref, gold, perturbed_gold=lambda: gold.clone())
+    assert cmp.ok, cmp.reason
+    assert cmp.not_judged == [0]

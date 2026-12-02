@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import random
+from collections.abc import Callable
 from dataclasses import dataclass
 
 import torch
@@ -117,3 +118,36 @@ def generate_cases(problem: Problem, budget: int = 64, seed: int = 0, max_numel:
             args = [_make_tensor(spec, dims, dtype, kind, gen) for spec in problem.inputs]
             cases.append(Case(kind, dtype, dims, args))
     return cases
+
+
+def make_case(problem: Problem, kind: str, dtype: torch.dtype, dims: dict[str, int], seed: int = 0) -> Case:
+    """One case of the given kind at the given sizes (same layouts and special values as generate_cases)."""
+    gen = torch.Generator().manual_seed(seed)
+    return Case(kind, dtype, dict(dims), [_make_tensor(spec, dims, dtype, kind, gen) for spec in problem.inputs])
+
+
+def shrink(problem: Problem, case: Case, still_fails: Callable[[Case], bool], seed: int = 0, max_attempts: int = 32) -> Case:
+    """Greedily lower each symbolic dim to the smallest size in its pool for which the case still fails.
+
+    Only sizes from the dim's pool are tried (not halvings): a pool the user narrowed, say to powers
+    of two, is part of the kernel's contract, and a repro outside it would be a false alarm.
+    Returns `case` itself if nothing smaller fails. Fixed-size (int) dims never change.
+    """
+    best, tried = case, {tuple(sorted(case.dims.items()))}
+    changed = True
+    while changed:
+        changed = False
+        for s in sorted(best.dims):
+            for size in sorted(v for v in problem.dims.get(s, DEFAULT_SIZE_POOL) if v < best.dims[s]):
+                dims = {**best.dims, s: size}
+                key = tuple(sorted(dims.items()))
+                if key in tried:
+                    continue
+                if len(tried) > max_attempts:
+                    return best
+                tried.add(key)
+                smaller = make_case(problem, case.kind, case.dtype, dims, seed)
+                if still_fails(smaller):
+                    best, changed = smaller, True
+                    break
+    return best

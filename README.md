@@ -39,6 +39,8 @@ FAIL  rmsnorm.rmsnorm_low_precision_accumulate  (...)
 | **In-place writes** | Fails if the candidate modifies its inputs. |
 | **Determinism** | Identical inputs must give bitwise-identical outputs across runs (catches races and unordered atomics). |
 | **Gradients** (`--grad`) | Backward pass checked the same way, for every floating-point input, with a random upstream gradient. |
+| **Shrinking** | The first failure of each kind is reduced to the smallest sizes (from the dim's pool) that still fail the same way. |
+| **Repro scripts** (`--repro-dir`) | Each shrunk failure is written out as a standalone script plus its inputs; it needs only torch and your kernel's code, not kassay. |
 | **Speed** (`--bench`) | Median time against the reference on the largest case per dtype. |
 
 ## Run on a free GPU
@@ -53,6 +55,7 @@ FAIL  rmsnorm.rmsnorm_low_precision_accumulate  (...)
 pip install -e '.[dev]'           # add [triton] on NVIDIA machines, [gen] for generation
 kassay run examples/*.py     # exit code 1 if anything fails, so it drops straight into CI
 kassay run my_kernels.py --bench --grad --dtypes float32,float16 --json-out report.json
+kassay run my_kernels.py --repro-dir repros/   # then: python repros/<kernel>__<kind>_<dtype>.py [device]
 ```
 
 Inside pytest:
@@ -71,6 +74,16 @@ kassay gen problems/rmsnorm.py --backend triton --rounds 5
 ```
 
 Each round the model writes a kernel, kassay checks it in a separate process, and the full failure report goes back to the model. Only kernels that pass every check are eligible, and the fastest one is reported. Every attempt is saved to `kassay_out/`. Generated code runs on your machine with your permissions (process isolation, not a sandbox).
+
+No API key? Generate anywhere and check here:
+
+```bash
+kassay gen problems/rmsnorm.py --print-prompt > prompt.txt     # paste into any chat model
+# save each reply as candidates/rmsnorm/<name>.md (or just the code as <name>.py)
+kassay gen problems/rmsnorm.py --candidates candidates/rmsnorm --model "<who wrote them>"
+```
+
+Each candidate is checked the same way and `kassay_out/result.json` has the same format as the API loop. To iterate, paste a candidate's `summary` from `result.json` back into the chat.
 
 ## Goals
 

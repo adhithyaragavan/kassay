@@ -2,6 +2,9 @@
 
 generate -> check (in a subprocess) -> feed the failure report back -> repeat.
 Only candidates that pass every correctness check are eligible; the fastest one wins.
+
+Split mode (`check_candidates`) skips the API: kernels written anywhere else (a chat, another
+provider, by hand) are checked the same way and reported in the same result.json format.
 """
 
 from __future__ import annotations
@@ -39,6 +42,15 @@ _CODE_RE = re.compile(r"```(?:python|py)?\s*\n(.*?)```", re.DOTALL)
 def extract_code(text: str) -> str | None:
     blocks = _CODE_RE.findall(text)
     return max(blocks, key=len) if blocks else None
+
+
+def first_message(source: str, backend: str) -> str:
+    return f"{BACKEND_NOTES[backend]}\n\nProblem file (reference implementation and input spec):\n```python\n{source}\n```"
+
+
+def prompt(problem: str, backend: str = "triton") -> str:
+    """The system prompt and first message as one text, for pasting into a chat."""
+    return f"{SYSTEM}\n\n{first_message(Path(problem).read_text(), backend)}\n"
 
 
 def run_candidate(problem: str, candidate: str, device: str | None, timeout: int = 600) -> dict:
@@ -80,6 +92,70 @@ def _ask(client, model: str, messages: list) -> tuple[str, list]:
     return text, msg.content
 
 
+def _entry(i: int, file: str | None, report: dict, **extra) -> dict:
+    speedups = [b["speedup"] for b in report.get("bench") or []]
+    entry = {
+        "round": i,
+        **extra,
+        "file": file,
+        "passed": report.get("passed", False),
+        "min_speedup": min(speedups) if speedups else None,
+        "summary": report.get("summary", ""),
+    }
+    label = f"[{extra['source']}]" if "source" in extra else f"[round {i}]"
+    print(f"{label} {'PASS' if entry['passed'] else 'FAIL'}  min speedup: {entry['min_speedup']}", file=sys.stderr)
+    return entry
+
+
+def _better(entry: dict, best: dict | None) -> bool:
+    return entry["passed"] and (best is None or (entry["min_speedup"] or 0) > (best["min_speedup"] or 0))
+
+
+CANDIDATE_SUFFIXES = (".py", ".md", ".txt")
+
+
+def check_candidates(
+    problem: str,
+    candidates_dir: str,
+    out_dir: str = "kassay_out",
+    device: str | None = None,
+    backend: str = "triton",
+    model: str | None = None,
+) -> dict:
+    """Check every candidate in a directory, in name order. Needs no API key.
+
+    A `.py` file is the kernel module itself. A `.md` or `.txt` file is a pasted model reply: its
+    longest ```python block is the module, saved to out_dir as `<name>_<suffix>.py` and checked there.
+    """
+    files = sorted(
+        f for f in Path(candidates_dir).iterdir() if f.is_file() and f.suffix in CANDIDATE_SUFFIXES and not f.name.startswith(("_", "."))
+    )
+    if not files:
+        raise SystemExit(f"no candidates (*.py, *.md, *.txt) in {candidates_dir}")
+    out = Path(out_dir)
+    out.mkdir(parents=True, exist_ok=True)
+
+    history, best = [], None
+    for i, f in enumerate(files, 1):
+        if f.suffix == ".py":
+            path = f
+        else:
+            code = extract_code(f.read_text())
+            if code is None:
+                history.append(_entry(i, None, {"summary": "no ```python code block found in the reply"}, source=f.name))
+                continue
+            path = out / f"{f.stem}_{f.suffix[1:]}.py"
+            path.write_text(code)
+        entry = _entry(i, str(path), run_candidate(problem, str(path), device), source=f.name)
+        history.append(entry)
+        if _better(entry, best):
+            best = entry
+
+    result = {"problem": problem, "backend": backend, "model": model, "candidates": candidates_dir, "rounds": history, "best": best}
+    (out / "result.json").write_text(json.dumps(result, indent=2))
+    return result
+
+
 def generate(
     problem: str,
     backend: str = "triton",
@@ -98,12 +174,7 @@ def generate(
     out.mkdir(parents=True, exist_ok=True)
     source = Path(problem).read_text()
 
-    messages: list = [
-        {
-            "role": "user",
-            "content": f"{BACKEND_NOTES[backend]}\n\nProblem file (reference implementation and input spec):\n```python\n{source}\n```",
-        }
-    ]
+    messages: list = [{"role": "user", "content": first_message(source, backend)}]
     history, best = [], None
 
     for i in range(1, rounds + 1):
@@ -118,19 +189,9 @@ def generate(
             path.write_text(code)
             report = run_candidate(problem, str(path), device)
 
-        bench = report.get("bench") or []
-        speedups = [b["speedup"] for b in bench]
-        entry = {
-            "round": i,
-            "file": str(path) if code else None,
-            "passed": report.get("passed", False),
-            "min_speedup": min(speedups) if speedups else None,
-            "summary": report.get("summary", ""),
-        }
+        entry = _entry(i, str(path) if code else None, report)
         history.append(entry)
-        print(f"[round {i}] {'PASS' if entry['passed'] else 'FAIL'}  min speedup: {entry['min_speedup']}", file=sys.stderr)
-
-        if entry["passed"] and (best is None or (entry["min_speedup"] or 0) > (best["min_speedup"] or 0)):
+        if _better(entry, best):
             best = entry
 
         if entry["passed"]:

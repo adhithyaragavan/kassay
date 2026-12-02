@@ -8,7 +8,7 @@ bit-exactness.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import torch
 
@@ -21,6 +21,24 @@ ERROR_FLOOR = {
 }
 DEFAULT_SLACK = 4.0
 
+# An output is "not judged" when the golden itself is float64 rounding noise (typically the true
+# answer is exactly 0). Two conditions, see docs/tolerance.md:
+#  - the reference's own error is >= NOT_JUDGED_REF_ERROR (it has no correct digits), and
+#  - the golden moves by more than GOLDEN_UNSTABLE, or not at all, when the inputs are nudged by
+#    ~1e-10 relative (a meaningful golden moves by ~1e-10; noise jumps by ~100%, or stays put
+#    when it is a single rounding step, e.g. exactly 2**-45).
+# A reference that is merely broken (e.g. overflows) fails only the first test and is still judged.
+NOT_JUDGED_REF_ERROR = 0.25
+GOLDEN_UNSTABLE = 1e-4
+
+# The reference's error on one input is one sample. When the reference's algorithm cancels (e.g.
+# RMSNorm dx at N=1), that error is rounding luck and varies several-fold between inputs one ulp
+# apart, so a lucky sample would fail correct kernels. When a candidate fails, kassay reruns the
+# reference on 1-ulp neighbours of the inputs. If the reference loses digits there (worst error
+# above LOST_DIGITS_ULPS ulps of the dtype), the case is judged against that worst error.
+# A reference that stays within a few ulps, the normal case, is never affected. See docs/tolerance.md.
+LOST_DIGITS_ULPS = 32.0
+
 
 @dataclass
 class Comparison:
@@ -29,6 +47,8 @@ class Comparison:
     cand_error: float = 0.0
     ref_error: float = 0.0
     threshold: float = 0.0
+    not_judged: list[int] = field(default_factory=list)  # indices of outputs kassay could not judge
+    widened: list[int] = field(default_factory=list)  # outputs judged against 1-ulp neighbours of the inputs
 
 
 def _normalized_error(out: torch.Tensor, gold: torch.Tensor, mask: torch.Tensor, dtype: torch.dtype) -> float:
@@ -54,12 +74,53 @@ def _flatten(x) -> list:
     return [x]
 
 
-def compare_outputs(cand, ref, gold, slack: float = DEFAULT_SLACK) -> Comparison:
+def _golden_unstable(g64: torch.Tensor, p64: torch.Tensor, mask: torch.Tensor) -> bool:
+    m = mask & torch.isfinite(p64)
+    if m.sum() == 0:
+        return False
+    scale = g64[m].abs().max().item()
+    diff = (p64[m] - g64[m]).abs().max().item()
+    if scale == 0:
+        return diff > 0
+    # Noise either jumps (moves by far more than the nudge) or, when it is a single rounding step,
+    # doesn't move at all. A meaningful answer moves by about the nudge (~1e-10 relative).
+    return diff > GOLDEN_UNSTABLE * scale or diff == 0
+
+
+def _floor(dtype: torch.dtype, scale: float) -> float:
+    """Per-dtype floor, raised to 2 steps of the dtype at the answer's size. That only matters when
+    the answer is subnormal in the dtype, where one step is far more than eps relative."""
+    floor = ERROR_FLOOR.get(dtype, 1e-5)
+    if 0 < scale < torch.finfo(dtype).tiny:
+        s = torch.tensor(scale, dtype=torch.float64).to(dtype)
+        step = (torch.nextafter(s, torch.tensor(float("inf"), dtype=dtype)) - s).double().item()
+        floor = max(floor, 2 * step / scale)
+    return floor
+
+
+def _worst_neighbour_error(neighbours, i: int, dtype: torch.dtype) -> float:
+    """The reference's worst normwise error on output i over the 1-ulp neighbours."""
+    worst = 0.0
+    for ref_nb, gold_nb in neighbours:
+        r64, g64 = _flatten(ref_nb)[i].detach().cpu().double(), _flatten(gold_nb)[i].detach().cpu().double()
+        worst = max(worst, _normalized_error(r64, g64, torch.isfinite(g64) & torch.isfinite(r64), dtype))
+    return worst
+
+
+def compare_outputs(cand, ref, gold, slack: float = DEFAULT_SLACK, perturbed_gold=None, neighbours=None) -> Comparison:
+    """perturbed_gold: optional zero-argument callable returning the golden output for slightly
+    nudged inputs. Called only when the reference has no correct digits for some output.
+    neighbours: optional zero-argument callable returning (reference output, golden output) for each
+    1-ulp neighbour of the inputs. Called only when an output would otherwise fail."""
     cands, refs, golds = _flatten(cand), _flatten(ref), _flatten(gold)
+    perturbed: list | None = None
+    nbs: list | None = None
+    widened: list[int] = []
     if len(cands) != len(refs):
         return Comparison(False, f"returned {len(cands)} outputs, reference returns {len(refs)}")
 
     worst = Comparison(True)
+    not_judged: list[int] = []
     for i, (c, r, g) in enumerate(zip(cands, refs, golds)):
         tag = f"output[{i}] " if len(cands) > 1 else ""
         if not isinstance(r, torch.Tensor):
@@ -99,11 +160,40 @@ def compare_outputs(cand, ref, gold, slack: float = DEFAULT_SLACK) -> Comparison
                 return Comparison(False, f"{tag}{miss.sum().item()} outputs fail to propagate NaN/inf from the inputs")
 
         mask = gf & rf & cf
+        floor = _floor(r.dtype, g64[mask].abs().max().item() if mask.any() else 0.0)
         ce = _normalized_error(c64, g64, mask, r.dtype)
         re = _normalized_error(r64, g64, mask, r.dtype)
-        thr = max(slack * re, ERROR_FLOOR.get(r.dtype, 1e-5))
+        if re >= NOT_JUDGED_REF_ERROR and perturbed_gold is not None:
+            if perturbed is None:
+                try:
+                    perturbed = _flatten(perturbed_gold())
+                except Exception:
+                    perturbed = []
+            if i < len(perturbed) and _golden_unstable(g64, perturbed[i].detach().cpu().double(), mask):
+                not_judged.append(i)
+                continue
+        thr = max(slack * re, floor)
+        if ce > thr and neighbours is not None:
+            if nbs is None:
+                try:
+                    nbs = neighbours()
+                except Exception:
+                    nbs = []
+            nb_err = _worst_neighbour_error(nbs, i, r.dtype) if nbs else 0.0
+            if nb_err > max(re, LOST_DIGITS_ULPS * torch.finfo(r.dtype).eps):
+                re = nb_err
+                thr = max(slack * re, floor)
+                widened.append(i)
         if ce > thr:
-            return Comparison(False, f"{tag}error {ce:.3g} > allowed {thr:.3g} (reference's own error {re:.3g})", ce, re, thr)
+            return Comparison(
+                False,
+                f"{tag}error {ce:.3g} > allowed {thr:.3g} (reference's own error {re:.3g}{' on nearby inputs' if i in widened else ''})",
+                ce,
+                re,
+                thr,
+            )
         if ce >= worst.cand_error:
             worst = Comparison(True, "", ce, re, thr)
+    worst.not_judged = not_judged
+    worst.widened = widened
     return worst
