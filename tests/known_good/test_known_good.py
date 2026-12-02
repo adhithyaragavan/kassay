@@ -32,11 +32,11 @@ QUICK = {("handwritten", "cpu")}  # what runs without KASSAY_KNOWN_GOOD=full
 
 # Known false positives in kassay, kept visible as xfail with the analysis. Not strict: some sit right
 # at the threshold and pass on some seeds.
-_NONFINITE = (
-    "kassay false positive (open), compare.py non-finite rule: on large_magnitude cases (x, w ~ 3.7e19) the "
-    "candidate overflows to NaN, as PyTorch's own CPU F.layer_norm does, but the reference here stays "
-    "finite with normwise error ~1 (no correct digits). kassay fails any NaN where the reference is "
-    "finite without asking whether that finite reference is accurate."
+_COMPILED_LAYER_NORM_OVERFLOW = (
+    "Flagged by design (2026-12-03, findings/pytorch-inductor-layer_norm-large-input.md): on large_magnitude "
+    "cases (x ~ 3.7e19) Inductor's CPU LayerNorm loses the answer once x^2 overflows fp32 (NaN or 0), where "
+    "eager is still accurate (seed 3: reference error 2.9e-8). Seeds where both lost the answer pass since "
+    "the non-finite fix (docs/tolerance.md); 6 of 10 seeds pass on CPU."
 )
 _FLAGGED_ACCURACY = (
     "Flagged by design (decision 2026-11-30, docs/tolerance.md): correct in exact math, but its fp32 error "
@@ -44,8 +44,10 @@ _FLAGGED_ACCURACY = (
 )
 # Keys are (op, variant, device) or (op, variant, device, seed) for seed-specific cases.
 KNOWN_FALSE_POSITIVES = {
-    # forward: the compiled kernel's variance overflows to NaN; CPU F.layer_norm returns b (error 0.94).
-    ("liger.layer_norm", "compile", "cpu"): _NONFINITE,
+    # forward and dx: seeds 3, 6, 7, 9 fail; the others pass. Seed 7 is the borderline one: the reference
+    # returns dx = 0 on rows where the answer is O(1), but those rows are only 0.21 of the output's size
+    # (normwise), under the 0.25 "no correct digits" line, so the candidate's NaN there is still judged.
+    ("liger.layer_norm", "compile", "cpu"): _COMPILED_LAYER_NORM_OVERFLOW,
     # grad wrt alpha: one 256k-term sum with condition number ~3800. Compiled: 1.8e-5; eager: 5.7e-7;
     # plain fp32 orders (pairwise, row-then-col, sequential) on exact terms: 0.5e-6 to 1.7e-6.
     ("liger.dyt", "compile", "cpu"): _FLAGGED_ACCURACY,

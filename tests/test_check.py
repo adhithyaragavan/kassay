@@ -332,3 +332,82 @@ def test_golden_noise_that_ignores_the_nudge_is_not_judged():
     cmp = compare_outputs(cand, ref, gold, perturbed_gold=lambda: gold.clone())
     assert cmp.ok, cmp.reason
     assert cmp.not_judged == [0]
+
+
+# Known-good suite (open since 2026-11-30): compiled LayerNorm on large_magnitude cases (x, w ~ 3.7e19).
+# The variance overflows fp32 in every implementation. PyTorch's reference then returns b (rstd = 0, no
+# correct digits, error 1.57 at (1, 3)); torch.compile's kernel returns NaN. Both lost the answer; failing
+# the one that says so would be a false positive.
+_LN_BIG_GOLD = torch.tensor([4.044746761291149e19, 3.04703789611094e19, 3.694623034532298e19], dtype=torch.float64)
+_LN_BIG_REF = torch.tensor([1.488087173418084e19, 3.091771281920072e19, -2.6535919288978506e19])  # = b
+
+
+def test_nan_where_reference_has_no_correct_digits_is_not_judged():
+    cand = torch.full((3,), float("nan"))
+    cmp = compare_outputs(cand, _LN_BIG_REF, _LN_BIG_GOLD)
+    assert cmp.ok, cmp.reason
+    assert cmp.not_judged == [0]
+
+
+def test_nan_where_reference_is_accurate_still_fails():
+    # The reference is garbage on element 2 only; the candidate's NaN sits on element 0, where it is right.
+    gold = _LN_BIG_GOLD
+    ref = torch.tensor([gold[0].item(), gold[1].item(), -2.6535919288978506e19])
+    cand = torch.tensor([float("nan"), gold[1].item(), gold[2].item()])
+    cmp = compare_outputs(cand, ref, gold)
+    assert not cmp.ok and "NaN/inf" in cmp.reason
+
+
+def test_finite_elements_next_to_excused_nan_are_still_judged():
+    gold = torch.cat([_LN_BIG_GOLD, torch.ones(3, dtype=torch.float64) * 4e19])
+    ref = torch.cat([_LN_BIG_REF, torch.full((3,), 4e19)])
+    cand = torch.cat([torch.full((3,), float("nan")), torch.full((3,), 9e19)])  # NaN excused, the rest wrong
+    cmp = compare_outputs(cand, ref, gold)
+    assert not cmp.ok and "error" in cmp.reason
+
+
+def _layer_norm_welford(x, w, b, eps):
+    # Welford's mean/variance, combined one element at a time starting from an empty accumulator, as
+    # Inductor's CPU LayerNorm does. The first combine is delta^2 * 0 / 1; at x ~ 3.7e19, delta^2 is inf
+    # and that term is NaN, where PyTorch's two-pass variance is inf and its output collapses to b.
+    xf = x.float()
+    zero = torch.zeros(xf.shape[:-1] + (1,), dtype=xf.dtype)
+    count, mean, m2 = zero, zero, zero
+    for k in range(xf.shape[-1]):
+        xk = xf[..., k : k + 1]
+        delta = xk - mean
+        mean = mean + delta / (count + 1)
+        m2 = m2 + delta * delta * (count / (count + 1))
+        count = count + 1
+    return ((xf - mean) * torch.rsqrt(m2 / count + eps) * w.float() + b.float()).to(x.dtype)
+
+
+def test_layer_norm_nan_on_overflow_passes():
+    r = check(
+        _layer_norm_welford,
+        _layer_norm_ref,
+        [T("B", "N"), T("N"), T("N")],
+        kwargs={"eps": 1e-6},
+        dims={"B": [1, 3, 64], "N": [1, 3, 127]},
+        device="cpu",
+        dtypes=[torch.float32, torch.bfloat16],
+        name="ln_welford",
+    )
+    assert r.passed, r.summary()
+    assert any(c.kind == "large_magnitude" and c.not_judged for c in r.results)
+
+
+def test_inf_where_answer_underflows_still_fails():
+    # Planted rmsnorm_eps_outside_sqrt on tiny_magnitude (x, w ~ 1.9e-37): the true output (~4e-71)
+    # underflows fp32, so the reference's 0 is the correctly rounded answer even though its error against
+    # the float64 golden is 1. x^2 underflows too, rsqrt(0) = inf, and the bug returns inf. Not excused.
+    gold = torch.full((4,), 3.6e-71, dtype=torch.float64)
+    ref = torch.zeros(4)
+    cand = torch.full((4,), float("inf"))
+    cmp = compare_outputs(cand, ref, gold)
+    assert not cmp.ok and "NaN/inf" in cmp.reason
+
+
+def test_eps_outside_sqrt_tiny_magnitude_forward_still_caught(rms):
+    r = run(rms, rms.rmsnorm_eps_outside_sqrt, dtypes=[torch.float32])
+    assert any(f.kind == "tiny_magnitude" for f in r.failures), r.summary()

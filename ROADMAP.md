@@ -34,7 +34,7 @@ The core checker exists and is tested on CPU and Apple MPS.
 A tool that cries wolf gets ignored, and a false bug report upstream costs reputation. Trust comes before features.
 
 - [~] **False-positive suite:** `tests/known_good/` holds correct implementations (PyTorch eager, `torch.compile`, hand-written) of every op kassay ships references for. All must pass on CPU, MPS and CUDA.
-  Suite written; false positives it found are fixed (docs/tolerance.md) except one: NaN vs a finite reference with no correct digits (compiled LayerNorm, xfail). Eager and hand-written pass 10 seeds on CPU, MPS (440/440) and CUDA T4 (220/220, 2026-11-30); `torch.compile` 1 seed on CPU, not run on CUDA.
+  Suite written; every false positive it found is fixed (docs/tolerance.md), the last one 2026-12-03: NaN where the reference is finite but has no correct digits. Compiled LayerNorm still fails 4 of 10 CPU seeds on large inputs, now as a real Inductor accuracy loss kassay flags (findings/pytorch-inductor-layer_norm-large-input.md, xfail like compiled DyT). Eager and hand-written pass 10 seeds on CPU, MPS (440/440) and CUDA T4 (220/220, 2026-11-30); `torch.compile` 1 seed on CPU, not run on CUDA.
 - [x] **Repro export:** every failing case can be written out as a standalone script (`kassay run ... --repro-dir`) that needs only torch and the kernel's package. (One shrunk script per failure kind; determinism failures are not exported.)
 - [x] **Shrinking:** a failing case is reduced to the smallest shape that still fails.
 - [x] **Tolerance doc:** `docs/tolerance.md` explains the error model, with the softmax-gradient example.

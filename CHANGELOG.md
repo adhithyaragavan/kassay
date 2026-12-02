@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Fix false positive (known-good suite, G2): a NaN/inf candidate output is "not judged" when PyTorch's reference has no correct digits there either (compiled LayerNorm on large inputs: reference returns b, candidate NaN). Measured against the golden rounded to the dtype, on the NaN elements only, so planted bugs stay caught (4,950 example verdicts unchanged, seeds 0-2). docs/tolerance.md
+- New lead: Inductor's CPU LayerNorm loses the answer once x² overflows fp32, where eager is accurate (`findings/pytorch-inductor-layer_norm-large-input.md`, reproduced, low impact, no upstream draft)
 - T4 run 2026-12-03 (t4-session-1): G1 done. Notebook ran top to bottom; layer_norm N=1 fix holds on CUDA (6 cases "not judged"); first Triton candidate passes `kassay gen --candidates` (144/144, 1.39-2.00x)
 - Fix: GPU notebook's key cell stopped "Run all" when Colab timed out serving the secret (cell not run from the Colab UI); any secret error now just skips the API loop
 - First rmsnorm Triton candidate in `candidates/rmsnorm/` (written in a Claude Code session; not a blind sample, kept out of G4 pass rates); GPU notebook clones a `BRANCH` (default `main`) and prints the commit it tested
@@ -24,7 +26,7 @@
   - a lucky reference on cancelling outputs (RMSNorm/LayerNorm dx at N=1, 2): when the reference loses more than 32 ulps on 1-ulp neighbours of the inputs, judge against its worst error there
   - subnormal outputs (fp16 RMSNorm dx at N=1): floor of at least 2 dtype steps at the answer's size
   - `examples/softmax.py` detaches the max; softmax without detach is flagged as 150x less accurate than PyTorch, by design
-  - still open: NaN where the reference is finite but has no correct digits (compiled LayerNorm, large inputs)
+  - NaN where the reference is finite but has no correct digits (compiled LayerNorm, large inputs): fixed 2026-12-03, see above
 - Shrinking: the first failure of each kind is reduced to the smallest sizes in its dim pool that still fail the same way (`shrunk` in the report; `check(..., shrink_failures=False)` turns it off)
 - Repro export: `kassay run --repro-dir DIR` / `check(..., repro_dir=DIR)` writes a standalone script and inputs (`.pt`, strides kept) per shrunk failure; needs only torch and the kernel's code
 
