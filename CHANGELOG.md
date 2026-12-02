@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Fix: GPU notebook's key cell stopped "Run all" when Colab timed out serving the secret (cell not run from the Colab UI); any secret error now just skips the API loop
 - First rmsnorm Triton candidate in `candidates/rmsnorm/` (written in a Claude Code session; not a blind sample, kept out of G4 pass rates); GPU notebook clones the `t4-session-1` branch and prints the commit it tested
 - `kassay gen` without an API key: `--print-prompt` prints the prompt to paste into any chat model; `--candidates DIR` checks kernels written elsewhere (`.py`, or pasted replies as `.md`/`.txt`) and writes the same result.json. The GPU notebook checks `candidates/rmsnorm/` when present
 - ROADMAP: kernel generation moved from G1 to G4
