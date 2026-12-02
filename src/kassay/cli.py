@@ -85,16 +85,24 @@ def cmd_run(args) -> int:
 
 
 def cmd_gen(args) -> int:
-    from .gen import generate
+    from .gen import check_candidates, generate, prompt
 
-    result = generate(
-        args.problem,
-        backend=args.backend,
-        rounds=args.rounds,
-        model=args.model,
-        out_dir=args.out,
-        device=args.device,
-    )
+    if args.print_prompt:
+        print(prompt(args.problem, args.backend), end="")
+        return 0
+    if args.candidates:
+        result = check_candidates(
+            args.problem, args.candidates, out_dir=args.out, device=args.device, backend=args.backend, model=args.model
+        )
+    else:
+        result = generate(
+            args.problem,
+            backend=args.backend,
+            rounds=args.rounds,
+            model=args.model or "claude-opus-5-5",
+            out_dir=args.out,
+            device=args.device,
+        )
     print(json.dumps(result, indent=2))
     return 0 if result.get("best") else 1
 
@@ -121,9 +129,14 @@ def main(argv=None) -> int:
     g.add_argument("problem", help="python file defining `reference`, `inputs`, and optionally `kwargs`, `dtypes`, `dims`")
     g.add_argument("--backend", default="triton", choices=["triton", "torch"])
     g.add_argument("--rounds", type=int, default=5)
-    g.add_argument("--model", default="claude-opus-5-5")
+    g.add_argument("--model", default=None, help="API model (default claude-opus-5-5); with --candidates, a label for who wrote them")
     g.add_argument("--out", default="kassay_out")
     g.add_argument("--device", default=None)
+    mode = g.add_mutually_exclusive_group()
+    mode.add_argument(
+        "--candidates", default=None, metavar="DIR", help="no API: check the kernels in DIR (*.py, or pasted replies *.md/*.txt)"
+    )
+    mode.add_argument("--print-prompt", action="store_true", help="no API: print the prompt to paste into a chat, then exit")
     g.set_defaults(func=cmd_gen)
 
     args = p.parse_args(argv)

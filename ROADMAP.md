@@ -21,12 +21,13 @@ The core checker exists and is tested on CPU and Apple MPS.
 
 ## G1. Works on a real NVIDIA GPU `[~]`
 
-- [ ] `notebooks/gpu_session.ipynb` runs top to bottom on a Colab/Kaggle T4 with no kassay errors (2026-11-30 rerun: ran through; one Liger layer_norm case was still a kassay false positive, now fixed, needs one more T4 run; gen blocked on API credit)
+- [ ] `notebooks/gpu_session.ipynb` runs top to bottom on a Colab/Kaggle T4 with no kassay errors (2026-11-30 rerun: ran through; one Liger layer_norm case was still a kassay false positive, now fixed, needs one more T4 run)
 - [x] `examples/triton_rmsnorm.py` passes (T4, 2026-11-29: 96/96, 1.9x fp32 / 2.6x fp16)
-- [ ] `kassay gen problems/rmsnorm.py` produces at least one kernel that passes
 - [x] Every kassay bug found on GPU has a regression test (LayerNorm N=1 false positive: `test_layer_norm_grad_n1_noise_vs_lucky_reference_passes`, `test_golden_noise_that_ignores_the_nudge_is_not_judged`)
 
 **Done when:** "Run all" on a fresh T4 finishes, and every failure it reports is in a kernel, not in kassay.
+
+(Kernel generation moved to G4 on 2026-12-03: it is not part of the checker working on a GPU, and it was blocked on API credit.)
 
 ## G2. Trustworthy: no false alarms, every failure is reproducible `[~]`
 
@@ -44,7 +45,7 @@ A tool that cries wolf gets ignored, and a false bug report upstream costs reput
 
 - [x] Audit Liger-Kernel (`audit/liger.py`; T4, liger-kernel 0.8.5, 2026-11-30)
 - [ ] Audit one more library: Unsloth, FlagGems, or the kernels in vLLM/SGLang
-- [~] Every lead triaged with the process in `findings/README.md` (relu_squared and dyt reproduced without kassay; next: docs check, upstream search)
+- [~] Every lead triaged with the process in `findings/README.md` (relu_squared: reported, #1744; dyt: reproduced without kassay, next: docs check, upstream search)
 - [~] At least one confirmed bug reported upstream with a minimal repro (drafted by Claude, posted by you) (relu_squared NaN: linkedin/Liger-Kernel#1744, awaiting maintainer)
 
 **Done when:** a maintainer has confirmed at least one bug kassay found, or every lead is triaged and the audit honestly found nothing (that's a valid outcome too, worth a short write-up).
@@ -53,6 +54,8 @@ A tool that cries wolf gets ignored, and a false bug report upstream costs reput
 
 The headline result: how often are LLM-written kernels fast but silently wrong?
 
+- [x] Generation works without an API key: `kassay gen --print-prompt` gives the exact prompt, `--candidates DIR` checks kernels written anywhere (pasted replies or `.py`), same result.json as the API loop (CPU-tested)
+- [ ] `kassay gen problems/rmsnorm.py` (API loop or `--candidates`) produces at least one Triton kernel that passes on a T4
 - [ ] `problems/` grows to about 10 ops: RMSNorm, LayerNorm, softmax, SwiGLU, GeGLU, RoPE, cross-entropy, attention decode, int8 matmul, top-k
 - [ ] `kassay bench-gen` runs every problem for N attempts per model and writes `results/<date>/results.json`
 - [ ] Report: pass rate, the share that pass `torch.allclose` but fail kassay, and speedups of verified kernels, broken down by failure kind
