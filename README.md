@@ -75,6 +75,16 @@ kassay gen problems/rmsnorm.py --backend triton --rounds 5
 
 Each round the model writes a kernel, kassay checks it in a separate process, and the full failure report goes back to the model. Only kernels that pass every check are eligible, and the fastest one is reported. Every attempt is saved to `kassay_out/`. Generated code runs on your machine with your permissions (process isolation, not a sandbox).
 
+No API key? Generate anywhere and check here:
+
+```bash
+kassay gen problems/rmsnorm.py --print-prompt > prompt.txt     # paste into any chat model
+# save each reply as candidates/rmsnorm/<name>.md (or just the code as <name>.py)
+kassay gen problems/rmsnorm.py --candidates candidates/rmsnorm --model "<who wrote them>"
+```
+
+Each candidate is checked the same way and `kassay_out/result.json` has the same format as the API loop. To iterate, paste a candidate's `summary` from `result.json` back into the chat.
+
 ## Goals
 
 - [x] Core checker: differential fuzzing against a float64 golden result, dtype-aware tolerance, NaN/inf, layout, mutation and determinism checks

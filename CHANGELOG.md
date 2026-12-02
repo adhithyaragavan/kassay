@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- `kassay gen` without an API key: `--print-prompt` prints the prompt to paste into any chat model; `--candidates DIR` checks kernels written elsewhere (`.py`, or pasted replies as `.md`/`.txt`) and writes the same result.json. The GPU notebook checks `candidates/rmsnorm/` when present
+- ROADMAP: kernel generation moved from G1 to G4
 - Reported Liger relu_squared NaN upstream: linkedin/Liger-Kernel#1744
 - Fix false positive (T4 rerun): a float64 golden that a 1e-10 input nudge leaves exactly unchanged is also noise (Liger LayerNorm (3, 1), golden `[0, -2**-45, 0]`)
 - T4 results: known-good suite 220/220 on CUDA; Liger relu_squared and dyt leads reproduced without kassay
