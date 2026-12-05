@@ -411,3 +411,26 @@ def test_inf_where_answer_underflows_still_fails():
 def test_eps_outside_sqrt_tiny_magnitude_forward_still_caught(rms):
     r = run(rms, rms.rmsnorm_eps_outside_sqrt, dtypes=[torch.float32])
     assert any(f.kind == "tiny_magnitude" for f in r.failures), r.summary()
+
+
+# Known-good suite, 2026-12-05: compiled RMSNorm dx on large_magnitude (1025, 3), seeds 6-7. On rows where
+# x^2 overflows fp32, PyTorch's dx is 0 where the answer is O(1), and the compiled kernel's is NaN: both lost
+# those rows. But they are only 0.11 of the output's size, so measuring against the whole output's size
+# missed it. The loss is measured against the size of the NaN elements themselves.
+def test_nan_on_rows_both_lost_next_to_larger_rows_is_not_judged():
+    gold = torch.tensor([[11.3, -4.0, 2.0], [-1.162, 0.236, -0.069]], dtype=torch.float64)
+    ref = torch.tensor([[11.3, -4.0, 2.0], [0.0, 0.0, 0.0]])  # row 1 overflowed: dx = 0
+    cand = torch.tensor([[11.3, -4.0, 2.0], [float("nan")] * 3])
+    cmp = compare_outputs(cand, ref, gold)
+    assert cmp.ok, cmp.reason
+    assert cmp.not_judged == [0]
+
+
+def test_nan_on_cancellation_element_still_fails():
+    # The reference is 50% off on a tiny element, as cancellation makes every correct implementation, but
+    # that is rounding at the output's scale, not a lost answer. A NaN there is a bug.
+    gold = torch.tensor([10.0, 1e-6], dtype=torch.float64)
+    ref = torch.tensor([10.0, 1.5e-6])
+    cand = torch.tensor([10.0, float("nan")])
+    cmp = compare_outputs(cand, ref, gold)
+    assert not cmp.ok and "NaN/inf" in cmp.reason

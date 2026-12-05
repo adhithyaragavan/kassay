@@ -36,7 +36,12 @@ _COMPILED_LAYER_NORM_OVERFLOW = (
     "Flagged by design (2026-12-03, findings/pytorch-inductor-layer_norm-large-input.md): on large_magnitude "
     "cases (x ~ 3.7e19) Inductor's CPU LayerNorm loses the answer once x^2 overflows fp32 (NaN or 0), where "
     "eager is still accurate (seed 3: reference error 2.9e-8). Seeds where both lost the answer pass since "
-    "the non-finite fix (docs/tolerance.md); 6 of 10 seeds pass on CPU."
+    "the non-finite fix (docs/tolerance.md); 7 of 10 seeds pass on CPU."
+)
+_COMPILED_RMS_NORM_GRAD_OVERFLOW = (
+    "Flagged by design (2026-12-05, findings/pytorch-inductor-layer_norm-large-input.md): bf16 dx on "
+    "large_magnitude (1025, 3). On one row sum(x^2) = 3.04e38, just under the fp32 max, eager's dx is accurate "
+    "(0.3%) and Inductor's is NaN; reproduced without kassay. The other NaN rows overflow in eager too."
 )
 _FLAGGED_ACCURACY = (
     "Flagged by design (decision 2026-11-30, docs/tolerance.md): correct in exact math, but its fp32 error "
@@ -44,10 +49,12 @@ _FLAGGED_ACCURACY = (
 )
 # Keys are (op, variant, device) or (op, variant, device, seed) for seed-specific cases.
 KNOWN_FALSE_POSITIVES = {
-    # forward and dx: seeds 3, 6, 7, 9 fail; the others pass. Seed 7 is the borderline one: the reference
-    # returns dx = 0 on rows where the answer is O(1), but those rows are only 0.21 of the output's size
-    # (normwise), under the 0.25 "no correct digits" line, so the candidate's NaN there is still judged.
+    # forward and dx: seeds 3, 6, 9 fail (eager accurate where compiled is NaN on at least one row).
     ("liger.layer_norm", "compile", "cpu"): _COMPILED_LAYER_NORM_OVERFLOW,
+    ("examples.rmsnorm", "compile", "cpu", 6): _COMPILED_RMS_NORM_GRAD_OVERFLOW,
+    ("problems.rmsnorm", "compile", "cpu", 6): _COMPILED_RMS_NORM_GRAD_OVERFLOW,
+    ("liger.rms_norm_llama", "compile", "cpu", 6): _COMPILED_RMS_NORM_GRAD_OVERFLOW,
+    ("liger.rms_norm_gemma", "compile", "cpu", 6): _COMPILED_RMS_NORM_GRAD_OVERFLOW,
     # grad wrt alpha: one 256k-term sum with condition number ~3800. Compiled: 1.8e-5; eager: 5.7e-7;
     # plain fp32 orders (pairwise, row-then-col, sequential) on exact terms: 0.5e-6 to 1.7e-6.
     ("liger.dyt", "compile", "cpu"): _FLAGGED_ACCURACY,

@@ -135,21 +135,27 @@ Both lost the answer. kassay used to fail the candidate that says so, and would 
 A NaN/inf candidate element, where the golden and the reference are both finite, is **not judged** (counted on the `not judged:` line) only when the reference has no correct digits **on those same elements**:
 
 ```
-max |ref - gold_d| over the candidate's NaN/inf elements  >=  0.25 * max |gold_d| over the output
+err = max |ref - gold_d| over the candidate's NaN/inf elements
+
+err >= 0.25 * max |gold_d| over those same elements          (no correct digits there)
+err >  32 ulps of the dtype * max |gold_d| over the output    (far beyond rounding)
 ```
 
 where `gold_d` is the golden rounded to the case dtype. The candidate's finite elements in the same output are still judged as usual.
 
-Two details keep it from hiding bugs, and each one was caught by a test:
+These details keep it from hiding bugs. Each one is backed by a test, and two were caught by one:
 
 - **Only the candidate's NaN/inf elements count**, not the whole output. A reference that overflows on one row must not excuse NaNs on rows where it is accurate (`test_nan_where_reference_is_accurate_still_fails`).
+- **Measured at those elements' own size, but far beyond rounding.** A first version compared the loss with the whole output's size. Rows that both implementations lost then still failed whenever other rows were larger: compiled RMSNorm dx at (1025, 3), seeds 6-7, where PyTorch's dx is 0 on rows worth 0.11 of the output's size and the compiled one is NaN (`test_nan_on_rows_both_lost_next_to_larger_rows_is_not_judged`). Measuring at the elements' own size alone would excuse NaNs on elements near 0 from cancellation, where every correct implementation has a large relative error. So the error must also exceed 32 ulps of the output's size, the same "loses digits" line as in "When the reference was lucky" (`test_nan_on_cancellation_element_still_fails`).
 - **The golden is rounded to the dtype first.** On `tiny_magnitude`, RMSNorm's true output (~4e-71) underflows fp32, so the reference's 0 is the correctly rounded answer, even though its error against the float64 golden is 1. The planted `rmsnorm_eps_outside_sqrt` returns inf there. A first version of this rule measured against the unrounded golden and excused that inf (4 cases per seed). Where the true answer overflows the dtype, nothing is excused.
 
-Across seeds 0-2 with `--grad`, all 4,950 per-case verdicts on `examples/` are identical before and after this rule.
+Across seeds 0-2 with `--grad`, all 4,950 per-case verdicts on `examples/` are identical before and after this rule (both versions).
 
-What it gives up: a kernel that returns NaN only where PyTorch's own result in that dtype is already garbage.
+What it gives up: a kernel that returns NaN only where PyTorch's own result in that dtype is already garbage. Also, because the worst error over the NaN elements decides, NaNs spread over several rows are excused together when the reference lost at least one of those rows outright, even if it was accurate on the others.
 
-What it doesn't fix: it is normwise like everything else, so a reference that loses rows worth less than 0.25 of the output's size still counts as having correct digits there. With the compiled LayerNorm, 6 of 10 CPU seeds now pass. The other 4 are mostly real: Inductor's kernel loses the answer once x² overflows fp32, where eager is still accurate (`findings/pytorch-inductor-layer_norm-large-input.md`). One (seed 7, dx) is the borderline case above: the reference's dx is 0 on rows worth 0.21 of the output's size.
+In bf16 the "far beyond rounding" guard is coarse: 32 ulps is 25% of the output's size, so there a reference has to lose rows worth at least that much before a NaN is excused.
+
+Measured on the `torch.compile` variants of the known-good suite, CPU, 10 seeds: compiled LayerNorm passes 7 of 10 seeds and each compiled RMSNorm 9 of 10. Every remaining failure has at least one row where eager PyTorch is accurate and the compiled kernel returns NaN, reproduced without kassay (`findings/pytorch-inductor-layer_norm-large-input.md`). kassay flags those on purpose, see "Known accuracy losses kassay flags".
 
 ## When the reference was lucky
 
@@ -191,7 +197,7 @@ These are correct in exact math but measurably less accurate than PyTorch. kassa
 
 - **Softmax with the max subtracted under autograd** (`x - x.amax(-1, keepdim=True)` without `.detach()`). Softmax doesn't depend on the max, so its true gradient through the max is 0. Autograd sends `-sum(dz)` (0 plus rounding) to the argmax element instead. On fp32 rows of 4097 that's an error of 1.7e-5, 150x PyTorch's. A planted bug produces errors of the same size (1.35e-5), so no tolerance can accept one without the other. Fix: `.detach()` the max, which is exact.
 - **`torch.compile`d DyT, d(alpha)**: a 256k-term sum where the compiled reduction order gives 1.8e-5, against 5.7e-7 for eager.
-- **`torch.compile`d LayerNorm on CPU, inputs above ~1.8e19**: Inductor's Welford loses the answer once x² overflows fp32 (NaN or 0), where eager is still accurate (`findings/pytorch-inductor-layer_norm-large-input.md`).
+- **`torch.compile`d LayerNorm on CPU, inputs above ~1.8e19**: Inductor's Welford loses the answer once x² overflows fp32 (NaN or 0), where eager is still accurate. Compiled RMSNorm's dx does the same on a row with Σx² just under the fp32 max (`findings/pytorch-inductor-layer_norm-large-input.md`).
 
 ## Why compare against the reference's own error
 
@@ -214,3 +220,4 @@ Don't, unless you can explain here why the current value rejects a correct imple
 - 2026-11-30, from the known-good suite (`tests/known_good/`): judge against the reference's worst error on 1-ulp neighbours when it loses more than 32 ulps there; floor of at least 2 dtype steps at the answer's size (subnormal outputs); `examples/softmax.py` detaches the max. Regression tests: `test_lucky_reference_is_judged_against_neighbours`, `test_neighbours_do_not_widen_well_conditioned_cases`, `test_subnormal_output_one_step_apart_passes`, `test_subnormal_output_several_steps_off_fails` in `tests/test_check.py`, and `test_former_false_positive_stays_fixed` (11 cases) in `tests/known_good/`.
 - 2026-11-30, T4 rerun: a golden that doesn't move at all under the nudge also counts as noise (Liger LayerNorm (3, 1), golden `[0, -2**-45, 0]`). Regression test: `test_golden_noise_that_ignores_the_nudge_is_not_judged`. Planted-bug verdicts on seeds 0-2 are unchanged by this.
 - 2026-12-03, from the known-good suite: a NaN/inf candidate element is not judged when the reference has no correct digits on those elements either, measured against the golden rounded to the dtype (compiled LayerNorm on large inputs). Regression tests: `test_nan_where_reference_has_no_correct_digits_is_not_judged`, `test_nan_where_reference_is_accurate_still_fails`, `test_finite_elements_next_to_excused_nan_are_still_judged`, `test_layer_norm_nan_on_overflow_passes`, `test_inf_where_answer_underflows_still_fails`, `test_eps_outside_sqrt_tiny_magnitude_forward_still_caught` in `tests/test_check.py`. Planted-bug verdicts on seeds 0-2 are unchanged.
+- 2026-12-05, `torch.compile` variants on CPU over 10 seeds: the loss on the NaN elements is measured against their own size (it was the whole output's), and must exceed 32 ulps of the output's size. Fixed compiled RMSNorm dx at (1025, 3), seed 7 (all four RMSNorm variants) and compiled LayerNorm seed 7. Regression tests: `test_nan_on_rows_both_lost_next_to_larger_rows_is_not_judged`, `test_nan_on_cancellation_element_still_fails`. Planted-bug verdicts on seeds 0-2 are unchanged.

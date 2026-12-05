@@ -52,3 +52,34 @@ Likely mechanism (hypothesis, consistent with the threshold): the generated C++ 
 5. Existing upstream issue: not searched yet.
 
 No upstream draft: step 4 suggests it isn't worth a maintainer's time unless steps 3 and 5 turn up something. In the known-good suite it is recorded as an accuracy loss kassay flags, not as a kassay false positive.
+
+## Also: RMSNorm backward (found 2026-12-05)
+
+Same suite, compiled RMSNorm (`x * rsqrt(mean(x²) + eps) * w`, bf16 in, fp32 math), dx on `large_magnitude` (1025, 3), seed 6. On one row Σx² = 3.04e38, just under the fp32 max: eager's dx is accurate, the compiled one is NaN. Standalone (torch only, CPU, torch 2.14.1), the row's exact inputs:
+
+```python
+import torch
+x = torch.tensor([[9.655717601082343e18, 6.917529027641082e18, 1.2754194144713245e19]]).bfloat16()
+w = torch.tensor([1.7870283321406128e19, 3.0120074307853877e19, 1.4051230837395948e19]).bfloat16()
+g = torch.tensor([[0.75, -1.4765625, 1.40625]]).bfloat16()  # the case's upstream gradient for this row
+
+def rms(x, w):
+    xf = x.float()
+    return (xf * torch.rsqrt(xf.pow(2).mean(-1, keepdim=True) + 1e-6) * w.float()).to(x.dtype)
+
+def dx(f, x, w, g):
+    x = x.detach().requires_grad_(True)
+    return torch.autograd.grad(f(x, w), x, g)[0].tolist()
+
+print("gold    ", dx(rms, x.double(), w.double(), g.double()))
+print("eager   ", dx(rms, x, w, g))
+print("compiled", dx(torch.compile(rms), x, w, g))
+```
+
+```
+gold     [1.332, -4.420, 1.964]
+eager    [1.328, -4.406, 1.961]
+compiled [nan, nan, nan]          (also with dynamic=True)
+```
+
+Not yet narrowed to a threshold like the LayerNorm case. With x, w ~ 1e19 eager's RMSNorm backward is itself unreliable a little lower (a constructed row at Σx² = 5e37 is far off in both), so the window where only eager is right is narrow. Same triage status: reproduced, low impact, no upstream draft.

@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Fix false positive (`torch.compile` known-good sweep on CPU, 10 seeds, first run): rows both PyTorch and the candidate lost still failed when other rows of the output were larger. The reference's loss on NaN elements is now measured at their own size, and must be far beyond rounding (32 ulps of the output's size) so NaNs on cancellation elements still fail. Example verdicts unchanged (4,950, seeds 0-2)
+- Known-good, `torch.compile` on CPU, 10 seeds: all pass except compiled LayerNorm (3 seeds) and compiled RMSNorm dx (seed 6), both real Inductor accuracy losses reproduced without kassay, kept as xfail
+- Noted, not fixed: for gradient checks the float64 golden uses the unrounded upstream gradient while the reference gets it rounded to the dtype; on a bf16 RMSNorm row this moves the golden 1.33 → 1.09. It inflates the reference's error, so it can only make kassay more lenient
 - GPU notebook: section 4 runs the known-good suite on CUDA (eager + hand-written, and `torch.compile`, 10 seeds); clones `nonfinite-fp` for this run
 - Fix false positive (known-good suite, G2): a NaN/inf candidate output is "not judged" when PyTorch's reference has no correct digits there either (compiled LayerNorm on large inputs: reference returns b, candidate NaN). Measured against the golden rounded to the dtype, on the NaN elements only, so planted bugs stay caught (4,950 example verdicts unchanged, seeds 0-2). docs/tolerance.md
 - New lead: Inductor's CPU LayerNorm loses the answer once x² overflows fp32, where eager is accurate (`findings/pytorch-inductor-layer_norm-large-input.md`, reproduced, low impact, no upstream draft)

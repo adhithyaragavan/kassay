@@ -89,21 +89,26 @@ def _golden_unstable(g64: torch.Tensor, p64: torch.Tensor, mask: torch.Tensor) -
 
 def _reference_lost_these(r64: torch.Tensor, g64: torch.Tensor, dtype: torch.dtype, finite: torch.Tensor, bad: torch.Tensor) -> bool:
     """True when the reference has no correct digits on the elements where the candidate is NaN/inf
-    (e.g. both overflowed): its error there is >= NOT_JUDGED_REF_ERROR of the output's size.
+    (e.g. both overflowed): its error there is >= NOT_JUDGED_REF_ERROR of those elements' size.
 
-    Two guards against hiding real bugs, see docs/tolerance.md:
-    - Measured on the candidate's NaN/inf elements only, not on the whole output: a reference that
-      overflows on one row must not excuse NaNs on rows where it is accurate.
+    Guards against hiding real bugs, see docs/tolerance.md:
+    - Measured on the candidate's NaN/inf elements only, at their own size: a reference that overflows
+      on one row must not excuse NaNs on rows where it is accurate, and rows both lost must not be
+      judged just because other rows of the output are larger.
+    - The error must also be far beyond rounding at the output's size (LOST_DIGITS_ULPS): elements
+      near 0 from cancellation have a large relative error in every correct implementation.
     - Measured against the golden rounded to the dtype, the best answer the dtype can hold. Where the
       true answer underflows (~4e-71 in fp32), the reference's 0 is correctly rounded, not lost; and
       where it overflows the dtype, nothing is excused."""
     gd = g64.to(dtype).double()
     if not torch.isfinite(gd[bad]).all():
         return False
-    scale = gd[finite & torch.isfinite(gd)].abs().max().item()
-    if scale == 0:
+    out_scale = gd[finite & torch.isfinite(gd)].abs().max().item()
+    bad_scale = gd[bad].abs().max().item()
+    if bad_scale == 0:
         return False
-    return (r64[bad] - gd[bad]).abs().max().item() >= NOT_JUDGED_REF_ERROR * scale
+    err = (r64[bad] - gd[bad]).abs().max().item()
+    return err >= NOT_JUDGED_REF_ERROR * bad_scale and err > LOST_DIGITS_ULPS * torch.finfo(dtype).eps * out_scale
 
 
 def _floor(dtype: torch.dtype, scale: float) -> float:
