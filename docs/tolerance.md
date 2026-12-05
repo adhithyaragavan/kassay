@@ -198,6 +198,7 @@ These are correct in exact math but measurably less accurate than PyTorch. kassa
 - **Softmax with the max subtracted under autograd** (`x - x.amax(-1, keepdim=True)` without `.detach()`). Softmax doesn't depend on the max, so its true gradient through the max is 0. Autograd sends `-sum(dz)` (0 plus rounding) to the argmax element instead. On fp32 rows of 4097 that's an error of 1.7e-5, 150x PyTorch's. A planted bug produces errors of the same size (1.35e-5), so no tolerance can accept one without the other. Fix: `.detach()` the max, which is exact.
 - **`torch.compile`d DyT, d(alpha)**: a 256k-term sum where the compiled reduction order gives 1.8e-5, against 5.7e-7 for eager.
 - **`torch.compile`d LayerNorm on CPU, inputs above ~1.8e19**: Inductor's Welford loses the answer once x² overflows fp32 (NaN or 0), where eager is still accurate. Compiled RMSNorm's dx does the same on a row with Σx² just under the fp32 max (`findings/pytorch-inductor-layer_norm-large-input.md`).
+- **`torch.compile`d DyT on CUDA, d(gamma) on inputs around 1e-37**: Triton-generated `tanh` returns 0 for subnormal inputs, so terms of the d(gamma) sum vanish (2-7% error). Liger's DyT kernel has the identical error (`findings/liger-dyt-grad-tiny.md`).
 
 ## Why compare against the reference's own error
 

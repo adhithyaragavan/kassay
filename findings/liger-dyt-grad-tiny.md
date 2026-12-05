@@ -1,6 +1,6 @@
 # liger: dyt dgamma ~2-7% off for inputs near the fp32 denormal range
 
-- **Status:** reproduced
+- **Status:** not-a-bug (in Liger): the cause is Triton-generated `tanh` returning 0 for subnormal inputs, shared by `torch.compile`; inputs this small don't occur in real models
 - **Library / version:** liger-kernel 0.8.5
 - **Environment:** Colab T4 (sm 7.5), torch 2.14.1+cu130, triton 3.8.0, liger-kernel 0.8.5
 - **kassay command:** `kassay run audit/liger.py --grad --dtypes float32,float16`
@@ -63,10 +63,32 @@ tiny_magnitude float32 [(31, 1000), (1,), (1000,), (1000,)]: grad output[2] erro
 
 (`KASSAY_KNOWN_GOOD=full pytest tests/known_good -k "liger.dyt and compile and cuda and seed0"`, branch nonfinite-fp at 1d6ac96.) On CPU, where Inductor emits C++, compiled DyT has no such error. So the cause is very likely below Liger, in how Triton-generated code handles denormals on NVIDIA, not in Liger's kernel.
 
+## Cause: Triton's tanh flushes subnormal inputs (T4, 2026-12-05)
+
+torch + triton only, no Liger, no kassay:
+
+```python
+x = torch.tensor([1e-38, 2e-39, 1e-37], device="cuda")  # first two subnormal in fp32
+# a Triton kernel storing x * 0.5, eager CUDA, torch.compile(lambda t: t * 0.5), torch.tanh, torch.compile(torch.tanh)
+```
+
+```
+eager CUDA x*0.5   : [4.999999675228202e-39, 1.0000002153053333e-39, 4.999999955487895e-38]
+Triton x*0.5       : [4.999999675228202e-39, 1.0000002153053333e-39, 4.999999955487895e-38]
+compiled x*0.5     : [4.999999675228202e-39, 1.0000002153053333e-39, 4.999999955487895e-38]
+eager tanh         : [9.999999350456404e-39, 2.0000004306106665e-39, 9.99999991097579e-38]
+compiled tanh      : [0.0, 0.0, 9.99999991097579e-38]
+'.ftz' in the PTX  : False
+```
+
+Triton does not flush denormals in general (multiplies keep them, no `.ftz` in the PTX), but the `tanh` that Triton-generated code calls returns 0 for subnormal inputs. In DyT, `alpha * x` is subnormal for many elements of kassay's tiny_magnitude inputs, those `tanh` terms become 0, and dgamma (a sum of `dy * tanh(alpha * x)`) loses them. The forward output is dominated by beta and is unaffected. Liger's kernel and Inductor's both go through this `tanh`, which is why their errors are identical.
+
+Not established: which `tanh` implementation that is (libdevice or an approximation) and whether it is documented to flush. Not needed for this verdict.
+
 ## Triage
 
 1. Reproduces without kassay: **yes** (above).
 2. Our reference matches what the library promises: yes, DyT is `gamma * tanh(alpha * x) + beta`.
-3. Documented limitation: pending. Not found in Triton's docs (searched 2026-12-05); NVIDIA's fast-math intrinsics differ per op on flushing. Next: a direct FTZ test on the T4 (multiply a subnormal by 0.5 in a Triton kernel, and look for `.ftz` in the PTX).
+3. Documented limitation: not found in Triton's docs (searched 2026-12-05). The direct test above shows the cause is Triton's `tanh` on subnormal inputs, not Liger: plain `torch.compile` gives the same error.
 4. Realistic input? Very unlikely. Activations around 1e-37 don't occur in real models. Probably `not-a-bug` on impact grounds, once FTZ is confirmed as the cause.
-5. Existing upstream issue: pending
+5. Existing upstream issue: not searched; nothing to report to Liger. A report to Triton/PyTorch about `tanh` on subnormals would be about inputs no real model produces, so none is drafted.

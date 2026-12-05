@@ -47,6 +47,11 @@ _FLAGGED_ACCURACY = (
     "Flagged by design (decision 2026-11-30, docs/tolerance.md): correct in exact math, but its fp32 error "
     "is 10-150x PyTorch's and above the 1e-5 floor. kassay reports that as less accurate than the reference."
 )
+_TRITON_TANH_SUBNORMAL = (
+    "Flagged by design (2026-12-05, findings/liger-dyt-grad-tiny.md): Triton-generated tanh returns 0 for "
+    "subnormal inputs, so dgamma = sum(dy * tanh(alpha * x)) loses terms on tiny_magnitude inputs (2-7% "
+    "error vs PyTorch's 1e-7). Real, but only for activations around 1e-37."
+)
 # Keys are (op, variant, device) or (op, variant, device, seed) for seed-specific cases.
 KNOWN_FALSE_POSITIVES = {
     # forward and dx: seeds 3, 6, 9 fail (eager accurate where compiled is NaN on at least one row).
@@ -58,6 +63,9 @@ KNOWN_FALSE_POSITIVES = {
     # grad wrt alpha: one 256k-term sum with condition number ~3800. Compiled: 1.8e-5; eager: 5.7e-7;
     # plain fp32 orders (pairwise, row-then-col, sequential) on exact terms: 0.5e-6 to 1.7e-6.
     ("liger.dyt", "compile", "cpu"): _FLAGGED_ACCURACY,
+    # dgamma on tiny_magnitude (T4, 2026-12-05): Triton's tanh returns 0 for subnormal inputs, so terms of
+    # the sum vanish; errors 0.0217 / 0.0651, identical to Liger's (findings/liger-dyt-grad-tiny.md).
+    ("liger.dyt", "compile", "cuda", 0): _TRITON_TANH_SUBNORMAL,
 }
 
 # Former false positives, fixed 2026-11-30. These run in quick mode too, as regression tests.

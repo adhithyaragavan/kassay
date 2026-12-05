@@ -2,12 +2,13 @@
 
 ## Unreleased
 
+- G2 done. Liger DyT lead triaged `not-a-bug` (in Liger): on a T4, Triton-generated `tanh` returns 0 for subnormal inputs while plain Triton arithmetic keeps them; compiled DyT on CUDA has the identical dgamma error and is recorded as a flagged accuracy loss
 - T4 run 2026-12-05 (nonfinite-fp at 1d6ac96): known-good eager + hand-written 220/220 on CUDA with the new non-finite rule; `torch.compile` on CUDA for the first time, 109/110 (compiled LayerNorm and RMSNorm pass all 10 seeds there; their CPU failures are Inductor's C++ backend). The one failure, compiled DyT dgamma on tiny_magnitude, has the exact errors of the Liger DyT lead (0.0217, 0.0651): evidence that lead is Triton/denormal behaviour, not Liger (findings/liger-dyt-grad-tiny.md). Liger audit unchanged
 - GPU notebook: the compile known-good cell keeps failure reasons (the T4 run lost them)
 - Fix false positive (`torch.compile` known-good sweep on CPU, 10 seeds, first run): rows both PyTorch and the candidate lost still failed when other rows of the output were larger. The reference's loss on NaN elements is now measured at their own size, and must be far beyond rounding (32 ulps of the output's size) so NaNs on cancellation elements still fail. Example verdicts unchanged (4,950, seeds 0-2)
 - Known-good, `torch.compile` on CPU, 10 seeds: all pass except compiled LayerNorm (3 seeds) and compiled RMSNorm dx (seed 6), both real Inductor accuracy losses reproduced without kassay, kept as xfail
 - Noted, not fixed: for gradient checks the float64 golden uses the unrounded upstream gradient while the reference gets it rounded to the dtype; on a bf16 RMSNorm row this moves the golden 1.33 → 1.09. It inflates the reference's error, so it can only make kassay more lenient
-- GPU notebook: section 4 runs the known-good suite on CUDA (eager + hand-written, and `torch.compile`, 10 seeds); clones `nonfinite-fp` for this run
+- GPU notebook: section 4 runs the known-good suite on CUDA (eager + hand-written, and `torch.compile`, 10 seeds)
 - Fix false positive (known-good suite, G2): a NaN/inf candidate output is "not judged" when PyTorch's reference has no correct digits there either (compiled LayerNorm on large inputs: reference returns b, candidate NaN). Measured against the golden rounded to the dtype, on the NaN elements only, so planted bugs stay caught (4,950 example verdicts unchanged, seeds 0-2). docs/tolerance.md
 - New lead: Inductor's CPU LayerNorm loses the answer once x² overflows fp32, where eager is accurate (`findings/pytorch-inductor-layer_norm-large-input.md`, reproduced, low impact, no upstream draft)
 - T4 run 2026-12-03 (t4-session-1): G1 done. Notebook ran top to bottom; layer_norm N=1 fix holds on CUDA (6 cases "not judged"); first Triton candidate passes `kassay gen --candidates` (144/144, 1.39-2.00x)
