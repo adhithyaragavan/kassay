@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Direction: kassay becomes the referee for AI-written GPU kernels (ROADMAP rewritten: G3 referee, G4 Sakana archive study, G5 launch and distribution, G6 depth)
+- `kassay.judge()` / `kassay judge`: one candidate vs one problem in an isolated worker, returning a versioned `Verdict` (`kassay.verdict/1`) with status, failure kinds, correctness, speedup, cost and repro info; `kassay.reward()` for RL (failures always score below any passing kernel); `--replay` reruns with a verdict's seed and policy
+- Fix: a candidate could pass `kassay gen` by printing `{"passed": true}` at exit (the report was the last JSON line on stdout). The verdict now goes to a file only the parent and worker know; the worker runs in its own process group (killed on timeout, including children), in a temp directory, with `python -I` and an allowlisted environment (no API keys). Seeds are random per run and recorded. The old `_worker.py` is gone
 - G2 done. Liger DyT lead triaged `not-a-bug` (in Liger): on a T4, Triton-generated `tanh` returns 0 for subnormal inputs while plain Triton arithmetic keeps them; compiled DyT on CUDA has the identical dgamma error and is recorded as a flagged accuracy loss
 - T4 run 2026-12-05 (nonfinite-fp at 1d6ac96): known-good eager + hand-written 220/220 on CUDA with the new non-finite rule; `torch.compile` on CUDA for the first time, 109/110 (compiled LayerNorm and RMSNorm pass all 10 seeds there; their CPU failures are Inductor's C++ backend). The one failure, compiled DyT dgamma on tiny_magnitude, has the exact errors of the Liger DyT lead (0.0217, 0.0651): evidence that lead is Triton/denormal behaviour, not Liger (findings/liger-dyt-grad-tiny.md). Liger audit unchanged
 - GPU notebook: the compile known-good cell keeps failure reasons (the T4 run lost them)

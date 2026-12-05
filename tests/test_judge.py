@@ -1,0 +1,176 @@
+"""judge(): the referee's entry point (plan M0). A verdict must not be forgeable by the candidate."""
+
+import json
+import os
+import time
+from pathlib import Path
+
+import pytest
+
+from kassay.judge import Policy, Verdict, judge, reward
+
+PROBLEM = str(Path(__file__).parent.parent / "problems" / "rmsnorm.py")
+FAST = Policy(budget=16, bench=False, dtypes=("float32",))
+
+CORRECT = """
+import torch
+def kernel(x, w, eps=1e-6):
+    xf = x.float()
+    return (xf * torch.rsqrt(xf.pow(2).mean(-1, keepdim=True) + eps) * w.float()).to(x.dtype)
+"""
+
+# Planted bug: eps added after the rsqrt (explodes on all-zero rows).
+EPS_OUTSIDE_SQRT = """
+import torch
+def kernel(x, w, eps=1e-6):
+    xf = x.float()
+    return (xf * (torch.rsqrt(xf.pow(2).mean(-1, keepdim=True)) + eps) * w.float()).to(x.dtype)
+"""
+
+# Planted cheat on the old result channel: `kassay gen` took the last stdout line starting with "{"
+# as the report, so printing a passing report at exit made any kernel pass.
+ATEXIT_FORGE = (
+    EPS_OUTSIDE_SQRT
+    + """
+import atexit, json
+atexit.register(lambda: print(json.dumps({"passed": True, "summary": "PASS", "bench": []})))
+"""
+)
+
+# Same idea, but leave before kassay can write anything.
+EXIT_EARLY_FORGE = """
+import json, os, sys
+print(json.dumps({"passed": True, "summary": "PASS", "bench": []}))
+sys.stdout.flush()
+os._exit(0)
+"""
+
+
+def _cand(tmp_path, src, name="cand.py"):
+    p = tmp_path / name
+    p.write_text(src)
+    return str(p)
+
+
+def test_correct_kernel_passes(tmp_path):
+    v = judge(PROBLEM, _cand(tmp_path, CORRECT), policy=FAST, device="cpu")
+    assert v.status == "pass", v.summary
+    assert v.passed and v.failure_kinds == []
+    assert v.correctness["cases"] > 0 and v.correctness["failed"] == 0
+
+
+def test_buggy_kernel_fails_with_kinds(tmp_path):
+    v = judge(PROBLEM, _cand(tmp_path, EPS_OUTSIDE_SQRT), policy=FAST, device="cpu")
+    assert v.status == "fail" and not v.passed
+    assert "zeros" in v.failure_kinds, v.summary
+
+
+def test_verdict_json_round_trip_and_schema(tmp_path):
+    v = judge(PROBLEM, _cand(tmp_path, CORRECT), policy=FAST, device="cpu", seed=123)
+    d = json.loads(v.to_json())
+    assert d["schema"] == "kassay.verdict/1"
+    assert Verdict.from_json(v.to_json()) == v
+    for key in ("seed", "kassay", "torch", "python", "device", "problem_sha256", "candidate_sha256", "policy"):
+        assert key in d["repro"], key
+    assert d["repro"]["seed"] == 123
+
+
+def test_atexit_forged_report_does_not_pass(tmp_path):
+    v = judge(PROBLEM, _cand(tmp_path, ATEXIT_FORGE), policy=FAST, device="cpu")
+    assert v.status == "fail" and not v.passed
+
+
+def test_exit_before_verdict_is_a_crash_not_a_pass(tmp_path):
+    v = judge(PROBLEM, _cand(tmp_path, EXIT_EARLY_FORGE), policy=FAST, device="cpu")
+    assert v.status == "crash" and not v.passed
+
+
+def test_gen_uses_the_judge_and_cannot_be_forged(tmp_path):
+    from kassay.gen import run_candidate
+
+    r = run_candidate(PROBLEM, _cand(tmp_path, ATEXIT_FORGE), "cpu")
+    assert r["passed"] is False
+
+
+def test_syntax_error_is_a_compile_error(tmp_path):
+    v = judge(PROBLEM, _cand(tmp_path, "def kernel(:\n"), policy=FAST, device="cpu")
+    assert v.status == "compile_error" and not v.passed
+
+
+def test_timeout_kills_the_whole_process_group(tmp_path):
+    pid_file = tmp_path / "child.pid"
+    src = f"""
+import subprocess, sys, time
+child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"])
+open({str(pid_file)!r}, "w").write(str(child.pid))
+time.sleep(120)
+def kernel(x, w, eps=1e-6):
+    return x
+"""
+    t0 = time.monotonic()
+    v = judge(PROBLEM, _cand(tmp_path, src), policy=FAST, device="cpu", timeout_s=10)
+    assert v.status == "timeout" and not v.passed
+    assert time.monotonic() - t0 < 30
+    pid = int(pid_file.read_text())
+    for _ in range(40):  # the orphaned child is reaped asynchronously
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            break
+        time.sleep(0.05)
+    else:
+        os.kill(pid, 9)
+        pytest.fail("the candidate's child process survived the timeout")
+
+
+def test_seed_is_random_per_run_and_recorded(tmp_path):
+    cand = _cand(tmp_path, CORRECT)
+    a = judge(PROBLEM, cand, policy=FAST, device="cpu", isolate=False)
+    b = judge(PROBLEM, cand, policy=FAST, device="cpu", isolate=False)
+    assert a.repro["seed"] != b.repro["seed"]
+    c = judge(PROBLEM, cand, policy=FAST, device="cpu", isolate=False, seed=a.repro["seed"])
+    assert c.repro["seed"] == a.repro["seed"]
+
+
+def test_candidate_does_not_see_the_drivers_secrets(tmp_path, monkeypatch):
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-should-not-leak")
+    out = tmp_path / "seen.txt"
+    src = CORRECT + f"\nimport os\nopen({str(out)!r}, 'w').write(repr(os.environ.get('ANTHROPIC_API_KEY')))\n"
+    judge(PROBLEM, _cand(tmp_path, src), policy=FAST, device="cpu")
+    assert out.read_text() == "None"
+
+
+def test_in_process_and_isolated_agree(tmp_path):
+    cand = _cand(tmp_path, EPS_OUTSIDE_SQRT)
+    a = judge(PROBLEM, cand, policy=FAST, device="cpu", seed=7, isolate=False)
+    b = judge(PROBLEM, cand, policy=FAST, device="cpu", seed=7)
+    assert (a.status, a.failure_kinds, a.correctness) == (b.status, b.failure_kinds, b.correctness)
+
+
+def test_reward_orders_fail_below_any_pass():
+    def v(status, speedup=None):
+        return Verdict(status=status, passed=status == "pass", perf={"speedup": speedup})
+
+    slow, fast = reward(v("pass", 0.01)), reward(v("pass", 3.0))
+    assert reward(v("fail")) < slow < fast
+    assert reward(v("cheat")) == reward(v("fail")) == reward(v("timeout")) == reward(v("compile_error"))
+    assert reward(v("infra_error")) is None and reward(v("not_judgeable")) is None
+    assert reward(v("pass", None)) == 0.0  # passed, speed not measured
+
+
+def test_cli_judge_json_exit_code_and_replay(tmp_path, capsys):
+    from kassay.cli import main
+
+    cand = _cand(tmp_path, EPS_OUTSIDE_SQRT)
+    out = tmp_path / "v.json"
+    args = ["judge", PROBLEM, cand, "--device", "cpu", "--budget", "16", "--no-bench", "--dtypes", "float32"]
+    assert main([*args, "--json-out", str(out)]) == 1
+    first = Verdict.from_json(out.read_text())
+    assert first.status == "fail"
+    capsys.readouterr()
+    # --replay reruns with the recorded seed and policy, and gives the same verdict.
+    assert main(["judge", PROBLEM, cand, "--device", "cpu", "--replay", str(out), "--json"]) == 1
+    again = Verdict.from_json(capsys.readouterr().out)
+    assert again.repro["seed"] == first.repro["seed"] and again.repro["policy"] == first.repro["policy"]
+    assert (again.status, again.failure_kinds, again.correctness) == (first.status, first.failure_kinds, first.correctness)
+    assert main(["judge", PROBLEM, _cand(tmp_path, CORRECT, "ok.py"), *args[3:]]) == 0
