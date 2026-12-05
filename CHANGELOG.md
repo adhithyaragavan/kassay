@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- GPU notebook: section 4 runs the known-good suite on CUDA (eager + hand-written, and `torch.compile`, 10 seeds); clones `nonfinite-fp` for this run
 - Fix false positive (known-good suite, G2): a NaN/inf candidate output is "not judged" when PyTorch's reference has no correct digits there either (compiled LayerNorm on large inputs: reference returns b, candidate NaN). Measured against the golden rounded to the dtype, on the NaN elements only, so planted bugs stay caught (4,950 example verdicts unchanged, seeds 0-2). docs/tolerance.md
 - New lead: Inductor's CPU LayerNorm loses the answer once x² overflows fp32, where eager is accurate (`findings/pytorch-inductor-layer_norm-large-input.md`, reproduced, low impact, no upstream draft)
 - T4 run 2026-12-03 (t4-session-1): G1 done. Notebook ran top to bottom; layer_norm N=1 fix holds on CUDA (6 cases "not judged"); first Triton candidate passes `kassay gen --candidates` (144/144, 1.39-2.00x)
