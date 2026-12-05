@@ -52,10 +52,21 @@ share of dy*tanh(ax) terms below fp32 tiny: 0.25509676337242126
 - That is consistent with Liger's Triton kernel flushing denormals to zero. Not proven: flushing all denormal terms might not give exactly 3.5%.
 - kassay shrank the failure to `(1, 16)` (error 9.6e-4).
 
+## Same error from `torch.compile` (T4, 2026-12-05)
+
+The known-good suite's `torch.compile` DyT (plain `gamma * tanh(alpha * x) + beta`, compiled by Inductor to Triton, no Liger code) fails on exactly the same cases with exactly the same errors:
+
+```
+tiny_magnitude float32 [(4097, 64), (1,), (64,), (64,)]: grad output[2] error 0.0217 > allowed 1e-05 (reference's own error 1.23e-07)
+tiny_magnitude float32 [(31, 1000), (1,), (1000,), (1000,)]: grad output[2] error 0.0651 > allowed 1e-05 (reference's own error 1.13e-07)
+```
+
+(`KASSAY_KNOWN_GOOD=full pytest tests/known_good -k "liger.dyt and compile and cuda and seed0"`, branch nonfinite-fp at 1d6ac96.) On CPU, where Inductor emits C++, compiled DyT has no such error. So the cause is very likely below Liger, in how Triton-generated code handles denormals on NVIDIA, not in Liger's kernel.
+
 ## Triage
 
 1. Reproduces without kassay: **yes** (above).
 2. Our reference matches what the library promises: yes, DyT is `gamma * tanh(alpha * x) + beta`.
-3. Documented limitation: pending. FTZ is Triton's default on NVIDIA for some ops.
+3. Documented limitation: pending. Not found in Triton's docs (searched 2026-12-05); NVIDIA's fast-math intrinsics differ per op on flushing. Next: a direct FTZ test on the T4 (multiply a subnormal by 0.5 in a Triton kernel, and look for `.ftz` in the PTX).
 4. Realistic input? Very unlikely. Activations around 1e-37 don't occur in real models. Probably `not-a-bug` on impact grounds, once FTZ is confirmed as the cause.
 5. Existing upstream issue: pending
