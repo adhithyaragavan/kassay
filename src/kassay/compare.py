@@ -87,6 +87,30 @@ def _golden_unstable(g64: torch.Tensor, p64: torch.Tensor, mask: torch.Tensor) -
     return diff > GOLDEN_UNSTABLE * scale or diff == 0
 
 
+def _reference_lost_these(r64: torch.Tensor, g64: torch.Tensor, dtype: torch.dtype, finite: torch.Tensor, bad: torch.Tensor) -> bool:
+    """True when the reference has no correct digits on the elements where the candidate is NaN/inf
+    (e.g. both overflowed): its error there is >= NOT_JUDGED_REF_ERROR of those elements' size.
+
+    Guards against hiding real bugs, see docs/tolerance.md:
+    - Measured on the candidate's NaN/inf elements only, at their own size: a reference that overflows
+      on one row must not excuse NaNs on rows where it is accurate, and rows both lost must not be
+      judged just because other rows of the output are larger.
+    - The error must also be far beyond rounding at the output's size (LOST_DIGITS_ULPS): elements
+      near 0 from cancellation have a large relative error in every correct implementation.
+    - Measured against the golden rounded to the dtype, the best answer the dtype can hold. Where the
+      true answer underflows (~4e-71 in fp32), the reference's 0 is correctly rounded, not lost; and
+      where it overflows the dtype, nothing is excused."""
+    gd = g64.to(dtype).double()
+    if not torch.isfinite(gd[bad]).all():
+        return False
+    out_scale = gd[finite & torch.isfinite(gd)].abs().max().item()
+    bad_scale = gd[bad].abs().max().item()
+    if bad_scale == 0:
+        return False
+    err = (r64[bad] - gd[bad]).abs().max().item()
+    return err >= NOT_JUDGED_REF_ERROR * bad_scale and err > LOST_DIGITS_ULPS * torch.finfo(dtype).eps * out_scale
+
+
 def _floor(dtype: torch.dtype, scale: float) -> float:
     """Per-dtype floor, raised to 2 steps of the dtype at the answer's size. That only matters when
     the answer is subnormal in the dtype, where one step is far more than eps relative."""
@@ -147,8 +171,12 @@ def compare_outputs(cand, ref, gold, slack: float = DEFAULT_SLACK, perturbed_gol
         # Non-finite where the true answer is finite, and the reference managed to stay finite.
         bad = gf & rf & ~cf
         if bad.any():
-            n = bad.sum().item()
-            return Comparison(False, f"{tag}{n} NaN/inf outputs where the correct result is finite (overflow or bad masking?)")
+            if not _reference_lost_these(r64, g64, r.dtype, gf & rf, bad):
+                n = bad.sum().item()
+                return Comparison(False, f"{tag}{n} NaN/inf outputs where the correct result is finite (overflow or bad masking?)")
+            # The reference has no correct digits there either (e.g. both overflowed): not judged.
+            # The candidate's finite elements are still judged below.
+            not_judged.append(i)
 
         # True answer is NaN/inf: candidate must match either the golden or the reference behaviour.
         special = ~gf
@@ -170,7 +198,8 @@ def compare_outputs(cand, ref, gold, slack: float = DEFAULT_SLACK, perturbed_gol
                 except Exception:
                     perturbed = []
             if i < len(perturbed) and _golden_unstable(g64, perturbed[i].detach().cpu().double(), mask):
-                not_judged.append(i)
+                if i not in not_judged:
+                    not_judged.append(i)
                 continue
         thr = max(slack * re, floor)
         if ce > thr and neighbours is not None:

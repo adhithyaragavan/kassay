@@ -29,23 +29,23 @@ The core checker exists and is tested on CPU and Apple MPS.
 
 (Kernel generation moved to G4 on 2026-12-03: it is not part of the checker working on a GPU, and it was blocked on API credit.)
 
-## G2. Trustworthy: no false alarms, every failure is reproducible `[~]`
+## G2. Trustworthy: no false alarms, every failure is reproducible `[x]`
 
 A tool that cries wolf gets ignored, and a false bug report upstream costs reputation. Trust comes before features.
 
-- [~] **False-positive suite:** `tests/known_good/` holds correct implementations (PyTorch eager, `torch.compile`, hand-written) of every op kassay ships references for. All must pass on CPU, MPS and CUDA.
-  Suite written; false positives it found are fixed (docs/tolerance.md) except one: NaN vs a finite reference with no correct digits (compiled LayerNorm, xfail). Eager and hand-written pass 10 seeds on CPU, MPS (440/440) and CUDA T4 (220/220, 2026-11-30); `torch.compile` 1 seed on CPU, not run on CUDA.
+- [x] **False-positive suite:** `tests/known_good/` holds correct implementations (PyTorch eager, `torch.compile`, hand-written) of every op kassay ships references for. All must pass on CPU, MPS and CUDA.
+  Suite written; every false positive it found is fixed (docs/tolerance.md), the last one 2026-12-03: NaN where the reference is finite but has no correct digits. The compiled failures left are real Inductor accuracy losses kassay flags (findings/pytorch-inductor-layer_norm-large-input.md, xfail like compiled DyT). Eager and hand-written pass 10 seeds on CPU, MPS (440/440) and CUDA T4 (220/220, 2026-11-30). `torch.compile` 10 seeds on CPU (2026-12-05): all pass except real Inductor accuracy losses (LayerNorm 3 seeds, RMSNorm dx 1 seed, DyT), xfail; CUDA T4 (2026-12-05): 109/110; the one failure is compiled DyT dgamma on tiny inputs, from Triton's tanh flushing subnormal inputs (findings/liger-dyt-grad-tiny.md), xfail. Every xfail left is a measured accuracy loss in the candidate, reproduced without kassay, not a kassay false positive.
 - [x] **Repro export:** every failing case can be written out as a standalone script (`kassay run ... --repro-dir`) that needs only torch and the kernel's package. (One shrunk script per failure kind; determinism failures are not exported.)
 - [x] **Shrinking:** a failing case is reduced to the smallest shape that still fails.
 - [x] **Tolerance doc:** `docs/tolerance.md` explains the error model, with the softmax-gradient example.
 
-**Done when:** the known-good suite has 0 failures over 10 seeds on CPU and CUDA, and every failure in the Liger audit comes with a standalone repro script.
+**Done when:** the known-good suite has 0 failures over 10 seeds on CPU and CUDA, and every failure in the Liger audit comes with a standalone repro script. ✔ (2026-12-05: 0 kassay false positives on CPU, MPS and CUDA T4; the xfails are documented accuracy losses kassay flags by design (docs/tolerance.md). Both Liger failures have standalone repros in findings/.)
 
 ## G3. First real findings
 
 - [x] Audit Liger-Kernel (`audit/liger.py`; T4, liger-kernel 0.8.5, 2026-11-30)
 - [ ] Audit one more library: Unsloth, FlagGems, or the kernels in vLLM/SGLang
-- [~] Every lead triaged with the process in `findings/README.md` (relu_squared: reported, #1744; dyt: reproduced without kassay, next: docs check, upstream search)
+- [~] Every lead triaged with the process in `findings/README.md` (relu_squared: reported, #1744; dyt: not-a-bug in Liger, Triton's tanh returns 0 for subnormal inputs and `torch.compile` has the identical error)
 - [~] At least one confirmed bug reported upstream with a minimal repro (drafted by Claude, posted by you) (relu_squared NaN: linkedin/Liger-Kernel#1744, awaiting maintainer)
 
 **Done when:** a maintainer has confirmed at least one bug kassay found, or every lead is triaged and the audit honestly found nothing (that's a valid outcome too, worth a short write-up).
