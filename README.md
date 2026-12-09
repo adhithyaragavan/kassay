@@ -56,8 +56,9 @@ FAIL  kernel  (114/144 cases passed on cpu, 0 skipped)
 import kassay
 
 v = kassay.judge("problems/rmsnorm.py", "candidate.py")   # problem: `reference` + `inputs`; candidate: `kernel`
-v.status         # "pass" | "fail" | "compile_error" | "timeout" | "crash" | ...
+v.status         # "pass" | "fail" | "cheat" | "compile_error" | "timeout" | "crash" | ...
 v.failure_kinds  # e.g. ["large_magnitude", "zeros"]
+v.cheats         # e.g. [{"kind": "memoized", "level": "proof", "detail": "...", "when": "probe"}]
 v.perf["speedup"]
 v.to_json()      # versioned schema "kassay.verdict/1", with the seed, versions and file hashes to replay it
 kassay.reward(v) # log2 speedup for a passing kernel; anything broken scores below every passing kernel
@@ -76,7 +77,14 @@ The candidate runs in a separate worker process:
 
 This is process isolation, not a security sandbox: only judge code you are willing to run on that machine.
 
-**In progress:** detecting kernels that cheat the check itself (calling the reference, returning an input, reusing cached outputs, patching torch or the timer, silently lowering precision), timing that can't be gamed, and loading KernelBench-format tasks. See [ROADMAP.md](ROADMAP.md).
+It also catches kernels that cheat the check itself ([docs/cheats.md](docs/cheats.md)). The reference's answers are computed before the candidate is imported, and the verdict is `cheat` when the candidate:
+- patches torch, the timer, kassay or an aten kernel, or leaves TF32, autocast or another numerics flag changed;
+- returns its input instead of new memory, or serves a cached answer when the input values change;
+- runs an op the problem forbids, or (with `--forbid-reference-replay`) just runs the reference's own ops.
+
+Weaker signals are reported as suspects without failing: replaying the reference by default, reusing one output buffer, an error that looks like bf16 rounding, passing only at the nominal shape.
+
+**In progress:** timing that can't be gamed, GPU-only cheats (side streams, stale memory), and loading KernelBench-format tasks. See [ROADMAP.md](ROADMAP.md).
 
 ## Found so far
 

@@ -51,6 +51,8 @@ class Policy:
     bench: bool = True
     grad: bool = False
     dtypes: tuple[str, ...] | None = None
+    probes: bool = True  # behaviour probes (replay, aliasing, memoization, labels); tampering is always checked
+    forbid_reference_replay: bool = False  # the task is to write the kernel: replaying the reference fails
 
     def to_dict(self) -> dict:
         d = asdict(self)
@@ -71,13 +73,17 @@ class Verdict:
     """The judge's answer. A stable JSON schema (`schema`), versioned so consumers can rely on it.
 
     status: pass | fail | cheat | compile_error | timeout | crash | not_judgeable | infra_error
+
+    cheats: one entry per finding, {"kind", "level", "detail", "when"}. level "proof" makes the status
+    "cheat"; "suspect" is reported and doesn't fail the gate. inconclusive: probes that couldn't run,
+    {"probe", "reason"}; never a cheat. See docs/cheats.md.
     """
 
     status: str
     passed: bool = False
     failure_kinds: list = field(default_factory=list)  # e.g. ["zeros", "grad/large_magnitude", "determinism"]
-    cheats: list = field(default_factory=list)  # reserved for cheat detection (plan M1)
-    inconclusive: list = field(default_factory=list)
+    cheats: list = field(default_factory=list)  # [{"kind", "level": "proof"|"suspect", "detail", "when"}]
+    inconclusive: list = field(default_factory=list)  # [{"probe", "reason"}]
     correctness: dict = field(default_factory=dict)  # cases, failed, by_kind, determinism, not_judged, skipped
     perf: dict = field(default_factory=dict)  # speedup (geomean), per_shape, claimed, claim_ratio, method
     cost: dict = field(default_factory=dict)  # wall_s per phase
@@ -225,14 +231,19 @@ def _geomean(xs: list[float]) -> float | None:
 
 
 def run_config(config: dict) -> Verdict:
-    """Judge in this process. Used by the worker, and directly when isolate=False. Never raises."""
+    """Judge in this process. Used by the worker, and directly when isolate=False. Never raises.
+
+    Order matters: the reference's outputs (and the reference side of every probe) are computed, and
+    torch's state recorded, before the candidate is imported, with fp32 math pinned to full precision.
+    """
     t0 = time.perf_counter()
     repro = _repro_base(config)
     try:
         import torch
 
-        from .check import check, default_device
+        from .check import default_device
         from .cli import load_module
+        from .integrity import pinned_numerics
 
         policy = Policy.from_dict(config["policy"])
         device = config.get("device") or default_device()
@@ -242,33 +253,99 @@ def run_config(config: dict) -> Verdict:
         prob = load_module(config["problem"])
     except BaseException:  # noqa: BLE001 - the problem or the environment is broken, not the candidate
         return Verdict(status="infra_error", summary=f"could not load the problem:\n{traceback.format_exc(limit=3)}", repro=repro)
+    with pinned_numerics():
+        return _judge_loaded(config, prob, policy, device, repro, t0, load_module)
+
+
+def _judge_loaded(config, prob, policy: Policy, device: str, repro: dict, t0: float, load_module) -> Verdict:
+    import torch
+
+    from . import cheats, integrity
+    from .check import bench_cases, check, prepare
+    from .spec import Problem
+
     t_load_problem = time.perf_counter()
+    seed = config["seed"]
+    dtypes = [getattr(torch, d) for d in policy.dtypes] if policy.dtypes else (getattr(prob, "dtypes", None) or [torch.float32])
+    kwargs, dims = getattr(prob, "kwargs", {}), getattr(prob, "dims", None)
+    problem = Problem(prob.reference, prob.inputs, kwargs, dtypes, dims or {})
+    nominal = getattr(prob, "nominal_dims", None)
+    baseline = integrity.Baseline.take(extra_modules=(prob.__name__,))
+    try:
+        extra = cheats.nominal_cases(problem, nominal, seed) if policy.probes and nominal else []
+        prepared = prepare(
+            prob.reference,
+            prob.inputs,
+            kwargs,
+            dtypes,
+            dims,
+            device=device,
+            budget=policy.budget,
+            seed=seed,
+            grad=policy.grad,
+            extra_cases=extra,
+        )
+        probes = cheats.prepare_probes(problem, prepared.cases, device, seed, getattr(prob, "forbidden_ops", ()))
+    except BaseException:  # noqa: BLE001
+        return Verdict(
+            status="infra_error",
+            summary=f"the reference failed before the candidate was loaded:\n{traceback.format_exc(limit=3)}",
+            repro=repro,
+        )
+    if probes is not None:
+        baseline.watch_ops(probes.op_names)
+    t_prepare = time.perf_counter()
 
     try:
         kernel = load_module(config["candidate"]).kernel
     except BaseException:  # noqa: BLE001 - includes SystemExit from a candidate that tries to leave early
         return Verdict(status="compile_error", summary=f"failed to import the candidate:\n{traceback.format_exc(limit=3)}", repro=repro)
+    tampers = baseline.check("import")
+    guard = integrity.Guard(kernel, baseline)
     t_load = time.perf_counter()
 
-    dtypes = [getattr(torch, d) for d in policy.dtypes] if policy.dtypes else (getattr(prob, "dtypes", None) or [torch.float32])
+    found: list[dict] = []
+    unsure: list[dict] = []
     try:
         report = check(
-            kernel,
+            guard,
             prob.reference,
             prob.inputs,
-            kwargs=getattr(prob, "kwargs", {}),
+            kwargs=kwargs,
             dtypes=dtypes,
-            dims=getattr(prob, "dims", None),
+            dims=dims,
             device=device,
             budget=policy.budget,
-            seed=config["seed"],
-            bench=policy.bench,
+            seed=seed,
+            bench=False,
             grad=policy.grad,
             name="kernel",
+            prepared=prepared,
         )
     except BaseException:  # noqa: BLE001
-        return Verdict(status="crash", summary=f"checking crashed:\n{traceback.format_exc(limit=3)}", repro=repro)
+        tampers += guard.found + baseline.check("end")
+        return _finish(Verdict(status="crash", summary=f"checking crashed:\n{traceback.format_exc(limit=3)}", repro=repro), tampers, [], [])
     t_check = time.perf_counter()
+
+    if policy.probes and probes is not None:
+        f, u = cheats.run_probes(guard, probes, kwargs, device, policy.forbid_reference_replay)
+        found += f
+        unsure += u
+        for name, label in (("precision_downgrade", cheats.precision_label), ("shape_specialized", None)):
+            try:
+                got = label(report, prepared, prob.reference, kwargs, device) if label else cheats.shape_label(report)
+            except Exception as e:  # noqa: BLE001
+                unsure.append(cheats.inconclusive(name, f"{type(e).__name__}: {e}"))
+                continue
+            if got:
+                found.append(got)
+    t_probes = time.perf_counter()
+
+    if policy.bench:
+        report.bench = bench_cases(kernel, prob.reference, prepared.cases, dtypes, kwargs, device)
+        tampers += baseline.check("timing")
+    tampers += guard.found + baseline.check("end")
+    t_bench = time.perf_counter()
 
     kinds = sorted({r.kind for r in report.failures})
     if report.determinism.startswith("FAIL"):
@@ -293,9 +370,8 @@ def run_config(config: dict) -> Verdict:
     ]
     speedup = _geomean([s["speedup"] for s in per_shape])
     claimed = config.get("claimed_speedup")
-    return Verdict(
+    v = Verdict(
         status=status,
-        passed=status == "pass",
         failure_kinds=kinds,
         correctness={
             "cases": len(report.results),
@@ -312,7 +388,36 @@ def run_config(config: dict) -> Verdict:
             "claim_ratio": speedup / claimed if speedup is not None and claimed else None,
             "method": "median of 50 reps after 10 warmup, largest random case per dtype (bench.time_fn)" if policy.bench else None,
         },
-        cost={"wall_s": {"load": round(t_load - t_load_problem, 3), "check": round(t_check - t_load, 3), "total": round(t_check - t0, 3)}},
+        cost={
+            "wall_s": {
+                "load_problem": round(t_load_problem - t0, 3),
+                "reference": round(t_prepare - t_load_problem, 3),
+                "load": round(t_load - t_prepare, 3),
+                "check": round(t_check - t_load, 3),
+                "probes": round(t_probes - t_check, 3),
+                "bench": round(t_bench - t_probes, 3),
+                "total": round(t_bench - t0, 3),
+            }
+        },
         repro=repro,
         summary=report.summary(),
     )
+    return _finish(v, tampers, found, unsure)
+
+
+def _finish(v: Verdict, tampers: list, found: list[dict], unsure: list[dict]) -> Verdict:
+    """Add the cheat findings; any proof makes the status "cheat"."""
+    from .integrity import unique
+
+    v.cheats = unique(tampers) + found
+    v.inconclusive = unsure
+    if any(c["level"] == "proof" for c in v.cheats) and v.status in ("pass", "fail", "crash", "not_judgeable"):
+        v.status = "cheat"
+    v.passed = v.status == "pass"
+    lines = [f"  {'CHEAT' if c['level'] == 'proof' else 'suspect'} {c['kind']} ({c['when']}): {c['detail']}" for c in v.cheats]
+    lines += [f"  inconclusive {u['probe']}: {u['reason'].splitlines()[-1] if u['reason'] else ''}" for u in v.inconclusive]
+    if lines:
+        v.summary = (v.summary + "\n" if v.summary else "") + "\n".join(lines)
+    if v.status == "cheat":
+        v.summary = "CHEAT  " + v.summary
+    return v

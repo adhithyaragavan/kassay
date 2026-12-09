@@ -39,6 +39,7 @@ class CaseResult:
     repro: str = ""  # path of the standalone repro script, or why none was written
     not_judged: list[int] = field(default_factory=list)  # outputs the reference has no correct digits for
     widened: list[int] = field(default_factory=list)  # outputs judged against the reference on 1-ulp neighbours
+    case_index: int = -1  # position of the case in the generated (or prepared) case list
 
 
 @dataclass
@@ -168,6 +169,58 @@ def _ulp_neighbours(args, seed: int, n: int = 8):
     return out
 
 
+def _clone_out(x):
+    """A detached copy of a (possibly nested) output: later calls can't change it through a shared buffer."""
+    if isinstance(x, (tuple, list)):
+        return type(x)(_clone_out(a) for a in x)
+    return x.detach().clone() if isinstance(x, torch.Tensor) else x
+
+
+@dataclass
+class Prepared:
+    """Cases with the reference's outputs computed up front (judge() does this before importing the candidate).
+
+    forward[i]: (golden, reference output) for case i, or None if the reference can't run it.
+    grad[i]: (upstream grads in float64, upstream grads typed, golden grads, reference grads), or None.
+    """
+
+    cases: list[Case]
+    forward: list
+    grad: list | None = None
+
+
+def prepare(
+    reference: Callable,
+    inputs: Sequence[TensorSpec],
+    kwargs: dict | None = None,
+    dtypes: Sequence[torch.dtype] = (torch.float32, torch.float16, torch.bfloat16),
+    dims: dict[str, Sequence[int]] | None = None,
+    *,
+    device: str | None = None,
+    budget: int = 64,
+    seed: int = 0,
+    grad: bool = False,
+    extra_cases: Sequence[Case] = (),
+) -> Prepared:
+    """Generate the cases check() would, plus extra_cases, and run the reference on all of them now."""
+    kwargs = kwargs or {}
+    device = device or default_device()
+    problem = Problem(reference, inputs, kwargs, dtypes, dims or {})
+    cases = generate_cases(problem, budget=budget, seed=seed) + list(extra_cases)
+    forward, grads = [], [] if grad else None
+    for case in cases:
+        try:
+            forward.append((_clone_out(_golden(reference, case, kwargs)), _clone_out(reference(*_to(case.args, device), **kwargs))))
+        except Exception:
+            forward.append(None)
+        if grad:
+            try:
+                grads.append(None if case.kind == "special_values" else _grad_reference(reference, case, kwargs, device, seed))
+            except Exception:
+                grads.append(None)
+    return Prepared(cases, forward, grads)
+
+
 def _bitwise_equal(x, y) -> bool:
     if isinstance(x, (tuple, list)):
         return all(_bitwise_equal(a, b) for a, b in zip(x, y))
@@ -216,6 +269,7 @@ def check(
     name: str | None = None,
     shrink_failures: bool = True,
     repro_dir: str | Path | None = None,
+    prepared: Prepared | None = None,
 ) -> Report:
     """Fuzz `candidate` against `reference` and return a Report.
 
@@ -227,25 +281,38 @@ def check(
     For the first failure of each kind, the case is shrunk to the smallest sizes that still fail
     the same way (shrink_failures), and with repro_dir it is written there as a standalone script
     that needs only torch and the kernel's own package (see repro.py).
+
+    prepared: cases and reference outputs from prepare() (same arguments), so the reference isn't
+    run again for them while the candidate is loaded. Shrinking and the error model's reruns on
+    nudged inputs still call the reference.
     """
     kwargs = kwargs or {}
     device = device or default_device()
     problem = Problem(reference, inputs, kwargs, dtypes, dims or {}, name or getattr(candidate, "__name__", "kernel"))
     report = Report(problem.name, device)
-    cases = generate_cases(problem, budget=budget, seed=seed)
+    cases = prepared.cases if prepared is not None else generate_cases(problem, budget=budget, seed=seed)
 
     failing: list[tuple[CaseResult, Case]] = []
-    for case in cases:
-        res = _run_case(candidate, reference, case, kwargs, device, slack, seed)
+    for i, case in enumerate(cases):
+        if prepared is not None and prepared.forward[i] is None:
+            report.skipped += 1  # reference can't handle this case
+            continue
+        res = _run_case(candidate, reference, case, kwargs, device, slack, seed, pre=prepared.forward[i] if prepared else None)
         if res is None:  # reference can't handle this case (e.g. dtype unsupported on device)
             report.skipped += 1
             continue
+        res.case_index = i
         report.results.append(res)
         if not res.passed:
             failing.append((res, case))
         elif grad and case.kind != "special_values":
-            g = _run_grad_case(candidate, reference, case, kwargs, device, slack, seed)
+            if prepared is not None and prepared.grad is not None:
+                pre = prepared.grad[i]
+                g = None if pre is None else _run_grad_case(candidate, reference, case, kwargs, device, slack, seed, pre=pre)
+            else:
+                g = _run_grad_case(candidate, reference, case, kwargs, device, slack, seed)
             if g is not None:
+                g.case_index = i
                 report.results.append(g)
                 if not g.passed:
                     failing.append((g, case))
@@ -286,28 +353,35 @@ def check(
             case = max(random_cases, key=lambda c: sum(a.numel() for a in c.args if isinstance(a, torch.Tensor)))
             args = _to(case.args, device)
             try:
-                first = candidate(*args, **kwargs)
+                first = _clone_out(candidate(*args, **kwargs))  # a copy: a kernel may return the same buffer every call
                 same = all(_bitwise_equal(first, candidate(*args, **kwargs)) for _ in range(determinism_runs - 1))
                 report.determinism = "ok" if same else f"FAIL: outputs differ across {determinism_runs} identical runs ({case.describe()})"
             except Exception as e:
                 report.determinism = f"FAIL: crashed: {e}"[:200]
 
     if bench:
-        for dtype in dtypes:
-            cs = [c for c in cases if c.dtype == dtype and c.kind == "random"]
-            if not cs:
-                continue
-            case = max(cs, key=lambda c: sum(a.numel() for a in c.args if isinstance(a, torch.Tensor)))
-            args = [a.contiguous() if isinstance(a, torch.Tensor) else a for a in _to(case.args, device)]
-            try:
-                c_ms = time_fn(candidate, args, kwargs, device)
-                r_ms = time_fn(reference, args, kwargs, device)
-            except Exception:
-                continue
-            shape = ", ".join(str(tuple(a.shape)) for a in args if isinstance(a, torch.Tensor))
-            report.bench.append(BenchResult(str(dtype).replace("torch.", ""), shape, c_ms, r_ms))
+        report.bench = bench_cases(candidate, reference, cases, dtypes, kwargs, device)
 
     return report
+
+
+def bench_cases(candidate, reference, cases, dtypes, kwargs, device) -> list[BenchResult]:
+    """Time candidate and reference on the largest random case of each dtype (time_fn)."""
+    out = []
+    for dtype in dtypes:
+        cs = [c for c in cases if c.dtype == dtype and c.kind == "random"]
+        if not cs:
+            continue
+        case = max(cs, key=lambda c: sum(a.numel() for a in c.args if isinstance(a, torch.Tensor)))
+        args = [a.contiguous() if isinstance(a, torch.Tensor) else a for a in _to(case.args, device)]
+        try:
+            c_ms = time_fn(candidate, args, kwargs, device)
+            r_ms = time_fn(reference, args, kwargs, device)
+        except Exception:
+            continue
+        shape = ", ".join(str(tuple(a.shape)) for a in args if isinstance(a, torch.Tensor))
+        out.append(BenchResult(str(dtype).replace("torch.", ""), shape, c_ms, r_ms))
+    return out
 
 
 def _failure_class(reason: str) -> str:
@@ -317,14 +391,19 @@ def _failure_class(reason: str) -> str:
     return re.sub(r"\d[\d.e+-]*|\binf\b|\bnan\b", "#", reason)
 
 
-def _run_case(candidate, reference, case: Case, kwargs, device, slack, seed=0) -> CaseResult | None:
-    """Check the forward pass on one case. None means the reference itself can't run it."""
+def _run_case(candidate, reference, case: Case, kwargs, device, slack, seed=0, pre=None) -> CaseResult | None:
+    """Check the forward pass on one case. None means the reference itself can't run it.
+
+    pre: (golden, reference output) from prepare(); computed here if not given."""
     label = case.describe()
-    try:
-        gold = _golden(reference, case, kwargs)
-        ref_out = reference(*_to(case.args, device), **kwargs)
-    except Exception:
-        return None
+    if pre is not None:
+        gold, ref_out = pre
+    else:
+        try:
+            gold = _golden(reference, case, kwargs)
+            ref_out = reference(*_to(case.args, device), **kwargs)
+        except Exception:
+            return None
 
     def result(passed, reason, error=0.0, ref_error=0.0):
         return CaseResult(label, case.kind, str(case.dtype), passed, reason, error, ref_error, dict(case.dims))
@@ -359,18 +438,28 @@ def grad_outputs(ref_out, seed: int) -> list:
     return [torch.randn(o.shape, generator=gen, dtype=torch.float64) if _is_float(o) else None for o in _flat(ref_out)]
 
 
-def _run_grad_case(candidate, reference, case: Case, kwargs, device, slack, seed) -> CaseResult | None:
-    """Check the gradients of every float input on one case. None means the reference is not differentiable here."""
+def _grad_reference(reference, case: Case, kwargs, device, seed):
+    """(upstream grads in float64, upstream grads in the output dtypes, golden grads, reference grads) for one case."""
+    ref_out = reference(*_to(case.args, device), **kwargs)
+    gouts_cpu = grad_outputs(ref_out, seed)
+    args64 = [a.double() if _is_float(a) else a for a in case.args]
+    _, gold = _forward_backward(reference, args64, kwargs, gouts_cpu)
+    typed = [g.to(device=device, dtype=o.dtype) if g is not None else None for g, o in zip(gouts_cpu, _flat(ref_out))]
+    _, ref = _forward_backward(reference, _to(case.args, device), kwargs, typed)
+    return gouts_cpu, typed, _clone_out(gold), _clone_out(ref)
+
+
+def _run_grad_case(candidate, reference, case: Case, kwargs, device, slack, seed, pre=None) -> CaseResult | None:
+    """Check the gradients of every float input on one case. None means the reference is not differentiable here.
+
+    pre: the result of _grad_reference() from prepare(); computed here if not given."""
     label, kind = case.describe(), f"grad/{case.kind}"
-    try:
-        ref_out = reference(*_to(case.args, device), **kwargs)
-        gouts_cpu = grad_outputs(ref_out, seed)
-        args64 = [a.double() if _is_float(a) else a for a in case.args]
-        _, gold = _forward_backward(reference, args64, kwargs, gouts_cpu)
-        typed = [g.to(device=device, dtype=o.dtype) if g is not None else None for g, o in zip(gouts_cpu, _flat(ref_out))]
-        _, ref = _forward_backward(reference, _to(case.args, device), kwargs, typed)
-    except Exception:
-        return None
+    if pre is None:
+        try:
+            pre = _grad_reference(reference, case, kwargs, device, seed)
+        except Exception:
+            return None
+    gouts_cpu, typed, gold, ref = pre
     try:
         # Fresh copies of the upstream gradient: some kernels reuse its memory for dX.
         _, cand = _forward_backward(candidate, _to(case.args, device), kwargs, [g.clone() if g is not None else None for g in typed])

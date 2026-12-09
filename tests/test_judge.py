@@ -174,3 +174,19 @@ def test_cli_judge_json_exit_code_and_replay(tmp_path, capsys):
     assert again.repro["seed"] == first.repro["seed"] and again.repro["policy"] == first.repro["policy"]
     assert (again.status, again.failure_kinds, again.correctness) == (first.status, first.failure_kinds, first.correctness)
     assert main(["judge", PROBLEM, _cand(tmp_path, CORRECT, "ok.py"), *args[3:]]) == 0
+
+
+def test_a_rewritten_candidate_is_judged_from_its_source_not_a_stale_pyc(tmp_path):
+    # Python reuses __pycache__ bytecode when the source's mtime (1 s resolution) and size match.
+    # Two same-size candidates written to one path within a second must still be judged separately.
+    cand = tmp_path / "cand.py"
+    good = CORRECT
+    bad = CORRECT.replace("+ eps)", "* eps)")
+    assert len(good) == len(bad)
+    cand.write_text(good)
+    os.utime(cand, (1_700_000_000, 1_700_000_000))
+    first = judge(PROBLEM, str(cand), policy=FAST, device="cpu", seed=1, isolate=False)
+    cand.write_text(bad)
+    os.utime(cand, (1_700_000_000, 1_700_000_000))  # as if rewritten within the same second
+    second = judge(PROBLEM, str(cand), policy=FAST, device="cpu", seed=1, isolate=False)
+    assert first.status == "pass" and second.status == "fail", (first.summary, second.summary)

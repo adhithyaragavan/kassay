@@ -16,6 +16,7 @@
 ## Rules that keep the checker trustworthy
 
 - **Every new check ships with both directions:** a kernel it catches and a correct kernel it passes. A check without a known-good test is not merged.
+- **A new cheat probe** goes in `tests/cheats/cheat_kernels.py` as a planted cheat with an honest twin, and must keep `tests/known_good/test_known_good_judge.py` clean (run it with `KASSAY_KNOWN_GOOD=full`).
 - **Never loosen a tolerance to make a test pass** without writing down why in `docs/tolerance.md`. Loosening hides bugs.
 - **A false positive is a P0 bug.** Fix it before adding features.
 - **References must use `kassay.upcast`**, not `.float()`, so the float64 golden run stays float64.
@@ -32,12 +33,15 @@ src/kassay/
   registry.py  @verify
   cli.py       kassay run / kassay gen
   judge.py     judge() -> Verdict: one candidate vs one problem in an isolated worker (_judge_worker.py)
+  integrity.py tampering checks for judge(): torch/kassay attributes, dispatcher, numerics flags
+  cheats.py    behaviour probes for judge(): replayed reference, aliasing, memoization, labels
+  optrace.py   aten op traces (TorchDispatchMode) for the replay and forbidden-op probes
   gen.py       LLM generation loop, judging each candidate with judge()
 examples/      kernels with planted bugs (the demo, and the test suite's targets)
 problems/      problem files for kassay gen
 audit/         checks of third-party kernel libraries
 findings/      triaged results of audits
-tests/         pytest suite (CPU)
+tests/         pytest suite (CPU); tests/cheats/ planted cheats with honest twins
 ```
 
 ## Commands
