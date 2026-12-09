@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- README rewritten around the referee: opens with an RMSNorm bug that `torch.allclose` passes on 100/100 random inputs and kassay fails, documents `judge()`, and lists what's in progress
 - Direction: kassay becomes the referee for AI-written GPU kernels (ROADMAP rewritten: G3 referee, G4 Sakana archive study, G5 launch and distribution, G6 depth)
 - `kassay.judge()` / `kassay judge`: one candidate vs one problem in an isolated worker, returning a versioned `Verdict` (`kassay.verdict/1`) with status, failure kinds, correctness, speedup, cost and repro info; `kassay.reward()` for RL (failures always score below any passing kernel); `--replay` reruns with a verdict's seed and policy
 - Fix: a candidate could pass `kassay gen` by printing `{"passed": true}` at exit (the report was the last JSON line on stdout). The verdict now goes to a file only the parent and worker know; the worker runs in its own process group (killed on timeout, including children), in a temp directory, with `python -I` and an allowlisted environment (no API keys). Seeds are random per run and recorded. The old `_worker.py` is gone

@@ -2,11 +2,98 @@
 
 *Kernel assay: test GPU kernels the way an assay tests metal.*
 
-**pytest for GPU kernels.** Fuzz-test a custom kernel (Triton, CUDA, or plain PyTorch) against a reference implementation, and generate kernels with an LLM that are only accepted once they pass.
+**A referee for GPU kernels, especially AI-written ones.** kassay checks a Triton, CUDA or PyTorch kernel against a float64 reference on the inputs that break kernels, and returns a verdict that the kernel can't forge. Use it as a pass/fail gate before a kernel ships, or as the reward for a model that writes kernels.
 
-Most kernels are checked with one `torch.allclose` on one random input. That misses the bugs that matter in production: odd sizes, strided inputs, NaN/inf handling, overflow in fp16 accumulators, in-place writes to inputs, and nondeterminism. kassay checks all of those in one call.
+Most kernels are checked with one `torch.allclose` on one random input. Here is an RMSNorm with its epsilon in the wrong place:
 
 ```python
+def kernel(x, w, eps=1e-6):
+    xf = x.float()
+    return (xf * (torch.rsqrt(xf.pow(2).mean(-1, keepdim=True)) + eps) * w.float()).to(x.dtype)
+    #                                                    ^ should be inside the rsqrt
+```
+
+`torch.allclose` against the reference passes on 100 of 100 random inputs. kassay fails it:
+
+```
+$ kassay judge problems/rmsnorm.py my_kernel.py --device cpu --no-bench --seed 1
+FAIL  seed 1
+FAIL  kernel  (114/144 cases passed on cpu, 0 skipped)
+  x large_magnitude: 4 failing
+      large_magnitude float32 [(4097, 64), (64,)]: error 3.9e+13 > allowed 4 (reference's own error 1)
+        shrunk to: large_magnitude float32 [(1, 1), (1,)]: error 2.44e+13 > allowed 4 (reference's own error 1)
+  ...
+  x zeros: 6 failing
+      zeros float32 [(255, 1024), (1024,)]: 261120 NaN/inf outputs where the correct result is finite (overflow or bad masking?)
+        shrunk to: zeros float32 [(1, 1), (1,)]: 1 NaN/inf outputs where the correct result is finite (overflow or bad masking?)
+  determinism: ok
+```
+
+(Trimmed; the full output also fails edge sizes, strided inputs, NaN propagation and tiny values.)
+
+## What it checks
+
+| Check | How |
+|---|---|
+| **Accuracy** | The reference runs in float64 on CPU (the true answer) and in the test dtype (how accurate a trusted implementation is). The candidate passes if its normwise error is within `slack` (default 4x) of the reference's own error, with a small floor per dtype. No hand-tuned `atol`/`rtol`; the model is documented in [docs/tolerance.md](docs/tolerance.md). |
+| **Edge sizes** | Every symbolic dim is tried at 1, primes, powers of two and their neighbours (tile boundaries). |
+| **Layouts** | Strided (non-contiguous) inputs. |
+| **NaN / inf** | Injected into inputs; the candidate must propagate them like the reference does, and must not produce them where the true answer is finite. |
+| **Magnitude** | Very large values (overflow in low-precision accumulators) and very small ones (subnormals). |
+| **Zeros** | Division by zero and misplaced epsilons. |
+| **In-place writes** | Fails if the candidate modifies its inputs. |
+| **Determinism** | Identical inputs must give bitwise-identical outputs (catches races and unordered atomics). |
+| **Gradients** (`--grad`) | The backward pass, checked the same way for every floating-point input. |
+| **Shrinking** | The first failure of each kind is reduced to the smallest sizes that still fail the same way. |
+| **Repro scripts** (`--repro-dir`) | Each shrunk failure becomes a standalone script that needs only torch and your kernel. |
+| **Speed** | Median time against the reference on the largest case per dtype. |
+
+**No false alarms is the first requirement.** A suite of known-good kernels (eager, `torch.compile` and hand-written, including Liger-Kernel's) runs on CPU, Apple MPS and an NVIDIA T4 with zero kassay false positives; the few failures left are accuracy losses reproduced without kassay and documented in [docs/tolerance.md](docs/tolerance.md).
+
+## Judge a kernel
+
+```python
+import kassay
+
+v = kassay.judge("problems/rmsnorm.py", "candidate.py")   # problem: `reference` + `inputs`; candidate: `kernel`
+v.status         # "pass" | "fail" | "compile_error" | "timeout" | "crash" | ...
+v.failure_kinds  # e.g. ["large_magnitude", "zeros"]
+v.perf["speedup"]
+v.to_json()      # versioned schema "kassay.verdict/1", with the seed, versions and file hashes to replay it
+kassay.reward(v) # log2 speedup for a passing kernel; anything broken scores below every passing kernel
+```
+
+```bash
+kassay judge problems/rmsnorm.py candidate.py --json-out verdict.json
+kassay judge problems/rmsnorm.py candidate.py --replay verdict.json   # same seed and policy, same verdict
+```
+
+The candidate runs in a separate worker process:
+- the verdict is written to a file only kassay knows, so printing `{"passed": true}` does nothing;
+- the worker has its own process group, killed with everything it started on timeout;
+- it gets a fresh temp directory and a minimal environment (no API keys);
+- every run uses a fresh random seed, recorded in the verdict.
+
+This is process isolation, not a security sandbox: only judge code you are willing to run on that machine.
+
+**In progress:** detecting kernels that cheat the check itself (calling the reference, returning an input, reusing cached outputs, patching torch or the timer, silently lowering precision), timing that can't be gamed, and loading KernelBench-format tasks. See [ROADMAP.md](ROADMAP.md).
+
+## Found so far
+
+- **Liger-Kernel:** `relu_squared` turns NaN inputs into 0, where `torch.relu` keeps them ([linkedin/Liger-Kernel#1744](https://github.com/linkedin/Liger-Kernel/issues/1744), reported).
+- Every lead is triaged before it's called a bug: [findings/](findings/).
+
+## Check your own kernels
+
+```bash
+pip install -e '.[dev]'           # add [triton] on NVIDIA machines, [gen] for generation
+kassay run examples/*.py          # every @verify kernel; exit code 1 if anything fails, so it drops into CI
+kassay run my_kernels.py --bench --grad --dtypes float32,float16 --json-out report.json
+kassay run my_kernels.py --repro-dir repros/   # then: python repros/<kernel>__<kind>_<dtype>.py [device]
+```
+
+```python
+import torch
 from kassay import T, upcast, verify
 
 def reference(x, w, eps=1e-6):
@@ -18,46 +105,6 @@ def my_rmsnorm(x, w, eps=1e-6):
     ...  # your Triton / CUDA / torch kernel
 ```
 
-```
-$ kassay run examples/rmsnorm.py
-PASS  rmsnorm.rmsnorm_correct  (132/132 cases passed on mps, 0 skipped)
-FAIL  rmsnorm.rmsnorm_low_precision_accumulate  (...)
-  x large_magnitude: 4 failing
-      large_magnitude float16 [(...)]: 64 NaN/inf outputs where the correct result is finite (overflow or bad masking?)
-```
-
-## What it checks
-
-| Check | How |
-|---|---|
-| **Accuracy** | The reference is run in float64 on CPU (the true answer) and in the test dtype (how accurate a trusted implementation is). The candidate passes if its normwise error (max abs error / max abs value) is within `slack` (default 4x) of the reference's own error, with a small floor per dtype. No hand-tuned `atol`/`rtol`. |
-| **Edge sizes** | Every symbolic dim is tried at 1, primes, powers of two and their neighbours (tile boundaries). |
-| **Layouts** | Strided (non-contiguous) inputs. |
-| **NaN / inf** | Injected into inputs; the candidate must propagate them like the reference does, and must not produce them where the true answer is finite. |
-| **Magnitude** | Very large values (overflow in low-precision accumulators) and very small ones (subnormals). |
-| **Zeros** | Catches division-by-zero and misplaced epsilons. |
-| **In-place writes** | Fails if the candidate modifies its inputs. |
-| **Determinism** | Identical inputs must give bitwise-identical outputs across runs (catches races and unordered atomics). |
-| **Gradients** (`--grad`) | Backward pass checked the same way, for every floating-point input, with a random upstream gradient. |
-| **Shrinking** | The first failure of each kind is reduced to the smallest sizes (from the dim's pool) that still fail the same way. |
-| **Repro scripts** (`--repro-dir`) | Each shrunk failure is written out as a standalone script plus its inputs; it needs only torch and your kernel's code, not kassay. |
-| **Speed** (`--bench`) | Median time against the reference on the largest case per dtype. |
-
-## Run on a free GPU
-
-[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/adhithyaragavan/kassay/blob/main/notebooks/gpu_session.ipynb)
-
-`notebooks/gpu_session.ipynb` runs the Triton example, the Liger-Kernel audit (`audit/liger.py`) and kernel generation on a free Colab or Kaggle T4.
-
-## Use
-
-```bash
-pip install -e '.[dev]'           # add [triton] on NVIDIA machines, [gen] for generation
-kassay run examples/*.py     # exit code 1 if anything fails, so it drops straight into CI
-kassay run my_kernels.py --bench --grad --dtypes float32,float16 --json-out report.json
-kassay run my_kernels.py --repro-dir repros/   # then: python repros/<kernel>__<kind>_<dtype>.py [device]
-```
-
 Inside pytest:
 
 ```python
@@ -65,7 +112,13 @@ from kassay import assert_correct, T
 assert_correct(my_kernel, reference, [T("B", "N"), T("N")], kwargs={"eps": 1e-6})
 ```
 
-## Generate kernels (verified)
+## Run on a free GPU
+
+[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/adhithyaragavan/kassay/blob/main/notebooks/gpu_session.ipynb)
+
+`notebooks/gpu_session.ipynb` runs the Triton example, the Liger-Kernel audit and the known-good suite on a free Colab or Kaggle T4.
+
+## Generate kernels (demo)
 
 ```bash
 pip install -e '.[gen]'
@@ -73,30 +126,12 @@ export ANTHROPIC_API_KEY=...
 kassay gen problems/rmsnorm.py --backend triton --rounds 5
 ```
 
-Each round the model writes a kernel, kassay checks it in a separate process, and the full failure report goes back to the model. Only kernels that pass every check are eligible, and the fastest one is reported. Every attempt is saved to `kassay_out/`. Generated code runs on your machine with your permissions (process isolation, not a sandbox).
+Each round the model writes a kernel, `judge()` checks it, and the failure report goes back to the model. Only passing kernels are eligible; the fastest is reported. No API key? `kassay gen PROBLEM --print-prompt` gives a prompt to paste into any chat, and `kassay gen PROBLEM --candidates DIR` checks the replies.
 
-No API key? Generate anywhere and check here:
+## Related work
 
-```bash
-kassay gen problems/rmsnorm.py --print-prompt > prompt.txt     # paste into any chat model
-# save each reply as candidates/rmsnorm/<name>.md (or just the code as <name>.py)
-kassay gen problems/rmsnorm.py --candidates candidates/rmsnorm --model "<who wrote them>"
-```
-
-Each candidate is checked the same way and `kassay_out/result.json` has the same format as the API loop. To iterate, paste a candidate's `summary` from `result.json` back into the chat.
-
-## Goals
-
-- [x] Core checker: differential fuzzing against a float64 golden result, dtype-aware tolerance, NaN/inf, layout, mutation and determinism checks
-- [x] CLI and pytest integration
-- [x] LLM generation loop that rejects incorrect kernels
-- [x] Backward-pass (gradient) checking
-- [ ] Run it on kernels from popular open-source repos and publish what it finds
-- [ ] Public leaderboard: how often generated kernels are fast but silently wrong, per model and op
-- [ ] GitHub Action for CI
-- [ ] Harder ops: attention decode, quantized (fp8 / int4) matmul, fused MoE routing
-- [ ] Shrinking: reduce a failing case to the smallest input that still fails
-- [ ] CUDA C++ / inline-extension examples
+- [KernelBench](https://github.com/ScalingIntelligence/KernelBench) and Sakana's [robust-kbench](https://github.com/SakanaAI/robust-kbench): benchmarks for LLM-written kernels, with their own correctness checks.
+- Research on validating LLM-written kernels: "The Correctness Illusion in LLM-Generated GPU Kernels" ([arXiv 2606.20128](https://arxiv.org/abs/2606.20128)); RESOLVE, validation through testing, reduction and proof ([arXiv 2610.05683](https://arxiv.org/abs/2610.05683)).
 
 ## License
 

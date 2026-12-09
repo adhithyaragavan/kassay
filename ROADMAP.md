@@ -67,7 +67,7 @@ kassay is the **referee for AI-written GPU kernels**: it catches kernels that ar
 ## G5. Launch and distribution
 
 - [ ] Published on PyPI (`pip install kassay`)
-- [ ] README rewritten around the referee: 10-second pitch, "bugs found", honest comparison with alternatives
+- [x] README rewritten around the referee (2026-12-09): the allclose-passes-but-kassay-fails example, `judge()`, "found so far", related work. A feature-by-feature comparison with other checkers waits until cheat detection exists
 - [ ] Launch: Show HN, GPU MODE Discord, r/LocalLLaMA; integration offers to KernelBench and the GPU MODE leaderboard (drafted by Claude, posted by the owner)
 - [ ] Side door: pytest plugin collecting `@verify` kernels, and a GitHub Action
 - [ ] Docs: quickstart, writing a reference, reading a verdict
