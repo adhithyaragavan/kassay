@@ -11,9 +11,10 @@ from __future__ import annotations
 
 import json
 import re
-import subprocess
 import sys
 from pathlib import Path
+
+from .judge import judge
 
 SYSTEM = """You write high-performance GPU kernels for PyTorch users.
 You will be given a reference implementation and must write a faster implementation with identical semantics.
@@ -54,20 +55,14 @@ def prompt(problem: str, backend: str = "triton") -> str:
 
 
 def run_candidate(problem: str, candidate: str, device: str | None, timeout: int = 600) -> dict:
-    cmd = [sys.executable, "-m", "kassay._worker", problem, candidate]
-    if device:
-        cmd += ["--device", device]
-    try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
-    except subprocess.TimeoutExpired:
-        return {"passed": False, "summary": f"timed out after {timeout}s (hang or infinite loop?)"}
-    lines = [l for l in proc.stdout.strip().splitlines() if l.startswith("{")]
-    if not lines:
-        return {"passed": False, "summary": f"worker produced no report. stderr:\n{proc.stderr[-2000:]}"}
-    report = json.loads(lines[-1])
-    if "load_error" in report:
-        report["summary"] = f"failed to import candidate:\n{report['load_error']}"
-    return report
+    """Judge one candidate in an isolated worker (see judge.py); the verdict can't be forged from stdout."""
+    v = judge(problem, candidate, device=device, timeout_s=timeout)
+    return {
+        "passed": v.passed,
+        "summary": v.summary,
+        "bench": [{"speedup": s["speedup"]} for s in v.perf.get("per_shape", []) if s["speedup"] is not None],
+        "verdict": v.to_dict(),
+    }
 
 
 def _ask(client, model: str, messages: list) -> tuple[str, list]:

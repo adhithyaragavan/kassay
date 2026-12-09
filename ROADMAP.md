@@ -41,37 +41,38 @@ A tool that cries wolf gets ignored, and a false bug report upstream costs reput
 
 **Done when:** the known-good suite has 0 failures over 10 seeds on CPU and CUDA, and every failure in the Liger audit comes with a standalone repro script. ✔ (2026-12-05: 0 kassay false positives on CPU, MPS and CUDA T4; the xfails are documented accuracy losses kassay flags by design (docs/tolerance.md). Both Liger failures have standalone repros in findings/.)
 
-## G3. First real findings
+## Direction (2026-12-05)
 
-- [x] Audit Liger-Kernel (`audit/liger.py`; T4, liger-kernel 0.8.5, 2026-11-30)
-- [ ] Audit one more library: Unsloth, FlagGems, or the kernels in vLLM/SGLang
-- [~] Every lead triaged with the process in `findings/README.md` (relu_squared: reported, #1744; dyt: not-a-bug in Liger, Triton's tanh returns 0 for subnormal inputs and `torch.compile` has the identical error)
-- [~] At least one confirmed bug reported upstream with a minimal repro (drafted by Claude, posted by you) (relu_squared NaN: linkedin/Liger-Kernel#1744, awaiting maintainer)
+kassay is the **referee for AI-written GPU kernels**: it catches kernels that are wrong, kernels that cheat the benchmark, and speedups that aren't real, as a hard gate or as a reward signal for kernel-generating models. `kassay gen` stays a demo. Plain fp64-reference fuzzing already exists elsewhere (gpuemu, gpucheck, recent papers); gradient checks and cheat detection are what set kassay apart.
 
-**Done when:** a maintainer has confirmed at least one bug kassay found, or every lead is triaged and the audit honestly found nothing (that's a valid outcome too, worth a short write-up).
+## G3. Referee: a verdict that can't be gamed `[~]`
 
-## G4. Generated-kernel benchmark
+- [x] **M0. `judge()` and a safe result channel** (2026-12-05, CPU): `kassay.judge(problem, candidate) -> Verdict` (versioned JSON, `kassay.verdict/1`), `kassay.reward()`, `kassay judge` CLI with `--replay`. The candidate runs in a worker process with its own process group (killed on timeout), a temp working directory, `python -I` and an allowlisted environment; the verdict goes to a file, never stdout. Random seed per run, recorded. `kassay gen` uses it. Fixed: a candidate could pass `kassay gen` by printing `{"passed": true}` at exit (`tests/test_judge.py`).
+- [ ] **M1. Cheat detection testable on CPU/MPS:** reference replayed inside the candidate, output aliasing an input, memoized or reused outputs, monkeypatched torch or timers, changed numerics flags (TF32), lowered precision; reference outputs computed before the candidate is imported. Each with a planted cheat it catches and an honest kernel it passes; the known-good suite run through `judge()` shows no unexpected flags.
+- [ ] **M2. KernelBench adapter:** load KernelBench tasks (`Model`, `get_inputs`, `get_init_inputs`) and `ModelNew` / Sakana-format candidates, including `load_inline` CUDA.
+- [ ] **M3. Honest timing and CUDA-only cheats:** rotating inputs, L2 flush, several shapes, p10/p50/p90, timing in its own process; unsynced side streams, stale memory (Sakana's exploit).
 
-The headline result: how often are LLM-written kernels fast but silently wrong?
+**Done when:** every planted cheat in `tests/cheats/` is caught, every honest twin passes, and the known-good suite through `judge()` has no unexpected flags on CPU, MPS and a T4.
 
-- [x] Generation works without an API key: `kassay gen --print-prompt` gives the exact prompt, `--candidates DIR` checks kernels written anywhere (pasted replies or `.py`), same result.json as the API loop (CPU-tested)
-- [x] `kassay gen problems/rmsnorm.py` (API loop or `--candidates`) produces at least one Triton kernel that passes on a T4 (2026-12-03: `candidates/rmsnorm/claude_code_session_1.py`, 144/144, 1.39x fp32 / 2.00x fp16 / 1.88x bf16; written in a Claude Code session, so not a blind sample)
-- [ ] `problems/` grows to about 10 ops: RMSNorm, LayerNorm, softmax, SwiGLU, GeGLU, RoPE, cross-entropy, attention decode, int8 matmul, top-k
-- [ ] `kassay bench-gen` runs every problem for N attempts per model and writes `results/<date>/results.json`
-- [ ] Report: pass rate, the share that pass `torch.allclose` but fail kassay, and speedups of verified kernels, broken down by failure kind
-- [ ] Results reproducible from the committed problem files and seeds
-- [ ] Blog post / write-up
+## G4. Launch study: re-checking Sakana's AI-written kernels
 
-**Done when:** someone else can rerun the benchmark from the README and get the same table, within run-to-run variation.
+- [ ] Fetch `SakanaAI/AI-CUDA-Engineer-Archive` (CC-BY-4.0) and verify its format
+- [ ] Pilot on 20 tasks, then levels 1–2 on a rented H100: best "correct" kernel per task plus a random control
+- [ ] `summary.md`: share of Sakana-"correct" kernels kassay fails, by failure kind; cheats by kind; claimed vs measured speedup; exclusions
+- [ ] Every cheat flag and a sample of failures triaged with `findings/README.md` before publishing
+- [ ] Write-up
 
-## G5. Easy to adopt
+**Done when:** `summary.md` regenerates from the committed script, seed and sample list, and a resumed run gives identical rows.
+
+## G5. Launch and distribution
 
 - [ ] Published on PyPI (`pip install kassay`)
-- [ ] GitHub Action: `uses: adhithyaragavan/kassay-action@v1`
-- [ ] pytest plugin: `pytest --kassay` collects `@verify` kernels
-- [ ] Docs: quickstart, writing a reference, reading a report
+- [x] README rewritten around the referee (2026-12-09): the allclose-passes-but-kassay-fails example, `judge()`, "found so far", related work. A feature-by-feature comparison with other checkers waits until cheat detection exists
+- [ ] Launch: Show HN, GPU MODE Discord, r/LocalLLaMA; integration offers to KernelBench and the GPU MODE leaderboard (drafted by Claude, posted by the owner)
+- [ ] Side door: pytest plugin collecting `@verify` kernels, and a GitHub Action
+- [ ] Docs: quickstart, writing a reference, reading a verdict
 
-**Done when:** an external project uses kassay in its CI.
+**Done when:** an external project or team uses kassay on its own kernels.
 
 ## G6. Depth
 
@@ -82,6 +83,11 @@ The headline result: how often are LLM-written kernels fast but silently wrong?
 - [ ] Multi-GPU / tensor-parallel ops (stretch)
 
 **Done when:** each op has a reference, a known-good implementation and at least one planted-bug example that kassay catches.
+
+## Earlier goals, kept for the record
+
+- **First real findings** (was G3): Liger-Kernel audited (T4, liger-kernel 0.8.5, 2026-11-30). Leads triaged: relu_squared NaN reported upstream (linkedin/Liger-Kernel#1744, awaiting maintainer); DyT gradient not-a-bug in Liger (Triton's tanh flushes subnormal inputs). More library audits (Unsloth, FlagGems) are optional credibility work now.
+- **Generated-kernel benchmark** (was G4): generation without an API key works, and a first Triton candidate passes on a T4 (2026-12-03). The planned "share of LLM kernels that pass allclose but fail kassay" headline was published by others in 2026; the launch study (G4) replaces it.
 
 ---
 

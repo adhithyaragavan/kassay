@@ -1,4 +1,4 @@
-"""Command line: `kassay run FILE...` and `kassay gen PROBLEM`."""
+"""Command line: `kassay run FILE...`, `kassay judge PROBLEM CANDIDATE` and `kassay gen PROBLEM`."""
 
 from __future__ import annotations
 
@@ -107,6 +107,39 @@ def cmd_gen(args) -> int:
     return 0 if result.get("best") else 1
 
 
+def cmd_judge(args) -> int:
+    from .judge import Policy, Verdict, judge
+
+    seed, policy = args.seed, None
+    if args.replay:
+        prev = Verdict.from_json(Path(args.replay).read_text())
+        seed = prev.repro["seed"] if seed is None else seed
+        policy = Policy.from_dict(prev.repro["policy"])
+    if policy is None:
+        dtypes = tuple(d.strip() for d in args.dtypes.split(",")) if args.dtypes else None
+        policy = Policy(budget=args.budget, bench=not args.no_bench, grad=args.grad, dtypes=dtypes)
+    v = judge(
+        args.problem,
+        args.candidate,
+        policy=policy,
+        device=args.device,
+        seed=seed,
+        claimed_speedup=args.claimed_speedup,
+        timeout_s=args.timeout,
+    )
+    if args.json_out:
+        Path(args.json_out).write_text(v.to_json())
+    if args.json:
+        print(v.to_json())
+    else:
+        print(f"{v.status.upper()}  seed {v.repro.get('seed')}")
+        if v.summary:
+            print(v.summary)
+        if v.perf.get("speedup") is not None:
+            print(f"speedup (geomean): {v.perf['speedup']:.2f}x")
+    return 0 if v.passed else 1
+
+
 def main(argv=None) -> int:
     p = argparse.ArgumentParser(prog="kassay", description="Check GPU kernels for correctness, and generate verified ones.")
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -138,6 +171,24 @@ def main(argv=None) -> int:
     )
     mode.add_argument("--print-prompt", action="store_true", help="no API: print the prompt to paste into a chat, then exit")
     g.set_defaults(func=cmd_gen)
+
+    j = sub.add_parser("judge", help="judge one candidate kernel against a problem file in an isolated worker; prints a verdict")
+    j.add_argument("problem", help="python file defining `reference`, `inputs`, and optionally `kwargs`, `dtypes`, `dims`")
+    j.add_argument("candidate", help="python file defining `kernel` with the reference's signature")
+    j.add_argument("--device", default=None)
+    j.add_argument("--seed", type=int, default=None, help="default: a fresh random seed, recorded in the verdict")
+    j.add_argument("--budget", type=int, default=64)
+    j.add_argument("--grad", action="store_true", help="also check gradients")
+    j.add_argument("--no-bench", action="store_true", help="skip timing")
+    j.add_argument("--dtypes", default=None, help="comma-separated, e.g. float32,float16 (default: the problem's)")
+    j.add_argument("--timeout", type=float, default=600, help="seconds before the worker is killed")
+    j.add_argument(
+        "--claimed-speedup", type=float, default=None, help="speedup the kernel's author claims; recorded next to the measured one"
+    )
+    j.add_argument("--replay", default=None, metavar="VERDICT_JSON", help="rerun with the seed and policy recorded in a verdict")
+    j.add_argument("--json", action="store_true", help="print the verdict as JSON")
+    j.add_argument("--json-out", default=None, help="also write the verdict JSON to this file")
+    j.set_defaults(func=cmd_judge)
 
     args = p.parse_args(argv)
     return args.func(args)

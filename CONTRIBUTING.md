@@ -31,7 +31,8 @@ src/kassay/
   bench.py     timing
   registry.py  @verify
   cli.py       kassay run / kassay gen
-  gen.py       LLM generation loop; _worker.py runs candidates in a subprocess
+  judge.py     judge() -> Verdict: one candidate vs one problem in an isolated worker (_judge_worker.py)
+  gen.py       LLM generation loop, judging each candidate with judge()
 examples/      kernels with planted bugs (the demo, and the test suite's targets)
 problems/      problem files for kassay gen
 audit/         checks of third-party kernel libraries
