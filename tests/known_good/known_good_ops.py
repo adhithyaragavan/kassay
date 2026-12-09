@@ -283,3 +283,7 @@ OPS: dict[str, Op] = {
     "liger.relu_squared": Op(liger.ref_relu_squared, [liger.X], relu_squared_eager, relu_squared_hand),
     "liger.dyt": Op(liger.ref_dyt, liger.DYT_INPUTS, dyt_eager, dyt_hand),
 }
+
+# Candidates handed to judge() by test_known_good_judge.py, keyed by (op, variant, device): judge()
+# loads a candidate from a file, and the shim it loads looks the function up here.
+CANDIDATES: dict = {}

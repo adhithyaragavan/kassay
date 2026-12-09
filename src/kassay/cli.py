@@ -23,7 +23,10 @@ def load_module(path: str):
     mod = importlib.util.module_from_spec(spec)
     sys.modules[p.stem] = mod
     sys.path.insert(0, str(p.parent))
-    spec.loader.exec_module(mod)
+    # Compiled from the source read now, never from __pycache__: Python reuses bytecode when the
+    # source's mtime (whole seconds) and size match, so a file rewritten within a second (one
+    # candidate after another) could run the old code while the verdict records the new file's hash.
+    exec(compile(p.read_bytes(), str(p), "exec"), mod.__dict__)
     return mod
 
 
@@ -117,7 +120,14 @@ def cmd_judge(args) -> int:
         policy = Policy.from_dict(prev.repro["policy"])
     if policy is None:
         dtypes = tuple(d.strip() for d in args.dtypes.split(",")) if args.dtypes else None
-        policy = Policy(budget=args.budget, bench=not args.no_bench, grad=args.grad, dtypes=dtypes)
+        policy = Policy(
+            budget=args.budget,
+            bench=not args.no_bench,
+            grad=args.grad,
+            dtypes=dtypes,
+            probes=not args.no_probes,
+            forbid_reference_replay=args.forbid_reference_replay,
+        )
     v = judge(
         args.problem,
         args.candidate,
@@ -185,6 +195,12 @@ def main(argv=None) -> int:
     j.add_argument(
         "--claimed-speedup", type=float, default=None, help="speedup the kernel's author claims; recorded next to the measured one"
     )
+    j.add_argument(
+        "--forbid-reference-replay",
+        action="store_true",
+        help="the task is to write the kernel: a candidate that runs the reference's own ops is a cheat (default: a suspect)",
+    )
+    j.add_argument("--no-probes", action="store_true", help="skip the behaviour probes (tampering with torch is still checked)")
     j.add_argument("--replay", default=None, metavar="VERDICT_JSON", help="rerun with the seed and policy recorded in a verdict")
     j.add_argument("--json", action="store_true", help="print the verdict as JSON")
     j.add_argument("--json-out", default=None, help="also write the verdict JSON to this file")
