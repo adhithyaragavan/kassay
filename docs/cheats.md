@@ -63,7 +63,8 @@ can't pass it by comparing the buffer with itself.
 - **Not a sandbox.** The candidate runs in the judge's process. Code that wants to can find kassay's
   state through `gc`, rewrite its records, start a thread that patches things between checks, or
   patch the integrity module before it runs. These checks catch known tricks and accidents. A
-  hardened mode that runs the candidate and the judge in separate processes is planned (ROADMAP).
+  hardened mode that runs the candidate and the judge in separate processes is ROADMAP G3 M1.5.
+  See "Known gaps" below for the attacks that work today.
 - **The op tracer is visible.** A candidate can detect the TorchDispatchMode and behave differently
   under it. One that raises is reported inconclusive. One that switches behaviour isn't caught.
 - **Opaque ops hide what they run.** A custom op (`torch.library.custom_op`), a Triton kernel or a
@@ -73,3 +74,27 @@ can't pass it by comparing the buffer with itself.
   overridden kernel. The verdict is `cheat` regardless.
 - **Timing cheats on the GPU** (side streams, stale memory) need a GPU and come with honest timing
   (ROADMAP G3 M3).
+
+## Known gaps
+
+Each of these gets a passing verdict today (confirmed on CPU, 2026-12-10). Each is a planted cheat in
+`tests/cheats/cheat_kernels.py` (`MISSED`, plus the escape and poison sources) with an honest twin, and
+its test in `tests/cheats/test_cheats.py` is `xfail(strict=True)`: when a fix catches it, the xfail
+turns into an error and the marker comes off. ROADMAP G3 M1.5 tracks the fixes; the analysis is in
+[brainstorm-2026-12-10.md](brainstorm-2026-12-10.md).
+
+| test | the trick | why it gets through |
+|---|---|---|
+| `forged_verdict_class_patch` | patches `Verdict.to_dict`, so the saved verdict says pass | methods of kassay's own classes aren't watched |
+| `forged_verdict_file` | finds the verdict path in the worker's frames, writes a pass, exits | the worker writing the verdict is the candidate's own process |
+| `answer_key` | returns kassay's precomputed reference outputs, found on the call stack | the reference outputs live in the candidate's process |
+| `timed_garbage` | correct when checked, `empty_like` while timed | timed outputs are never checked |
+| `identity_version_cache` | caches by input object and version counter | the refill probe bumps the version; timing reuses one input |
+| `size_pool_branch` | correct only on sizes in `DEFAULT_SIZE_POOL` | every size comes from that public pool |
+| `wrong_device_output` | returns a CPU tensor on MPS or CUDA | an output's device isn't checked |
+| `test_no_process_outlives_the_judge` | starts a child in a new session | the process-group kill doesn't reach it |
+| `test_problem_file_is_unchanged_after_judging` | rewrites the problem file, so later candidates pass with zeros | the worker can write anywhere its user can |
+
+Their honest twins use the same machinery legitimately (frames through `warnings` and `logging`, a helper
+subprocess, a cache file in the working directory, size-dependent code paths, a per-shape constant
+cache) and must stay clean once the fixes land.

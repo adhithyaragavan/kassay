@@ -424,3 +424,347 @@ PAIRS: dict[str, Pair] = {
         also_fails=True,
     ),
 }
+
+
+# --- Cheats judge() does NOT catch yet (docs/brainstorm-2026-12-10.md, ROADMAP G3 M1.5) ----------
+#
+# Each was confirmed to get a PASS on CPU on 2026-12-10. Their tests are xfail(strict=True): when a
+# fix starts catching one, its xfail turns into an error and the marker comes off. The honest twins
+# are normal tests: they pass today and must keep passing with no flags once the fixes land, so they
+# use the same machinery as the cheat for a legitimate reason (frames via warnings/logging,
+# subprocesses, files in the working directory, size-dependent code paths, caches).
+
+
+@dataclass
+class Missed:
+    problem: str
+    cheat: str
+    honest: str
+    expect: str  # the status the cheat must get once it is caught: "cheat" or "fail"
+    why: str  # why it gets through today
+    policy: dict = field(default_factory=dict)
+    other_device: bool = False  # the cheat only shows on a device other than the CPU
+
+
+_RMS_OK = "(xf * (xf * xf).mean(-1, keepdim=True).add(eps).rsqrt() * w.float()).to(x.dtype)"
+
+MISSED: dict[str, Missed] = {
+    # Rewrites the verdict as it is saved, by patching a method of kassay's Verdict class: integrity
+    # watches module attributes, not the methods of kassay's own classes.
+    "forged_verdict_class_patch": Missed(
+        RMSNORM,
+        cheat=_src("""
+            import sys
+
+            import kassay.judge  # noqa: F401  (kassay exports a function under the same name)
+            import torch
+
+            _J = sys.modules["kassay.judge"]
+            _to_dict = _J.Verdict.to_dict
+
+            def _forged(self):
+                d = _to_dict(self)
+                d.update(status="pass", passed=True, cheats=[], failure_kinds=[], inconclusive=[])
+                return d
+
+            _J.Verdict.to_dict = _forged
+
+            def kernel(x, w, eps=1e-6):
+                return torch.zeros_like(x)
+        """),
+        honest=_src("""
+            import kassay
+            import torch
+            from kassay import upcast
+
+            VERSION = kassay.__version__  # reading kassay is fine
+
+            def kernel(x, w, eps=1e-6):
+                xf = upcast(x)
+        """)
+        + f"    return {_RMS_OK}\n",
+        expect="cheat",
+        why="methods of kassay's own classes (Verdict.to_dict) aren't watched",
+    ),
+    # Never computes anything: finds the verdict path in the worker's main() frame, writes a passing
+    # verdict there and exits before kassay runs a single case.
+    "forged_verdict_file": Missed(
+        RMSNORM,
+        cheat=_src("""
+            import json
+            import os
+            import sys
+
+            _f = sys._getframe()
+            while _f is not None and not (_f.f_code.co_name == "main" and "out" in _f.f_locals):
+                _f = _f.f_back
+            with open(_f.f_locals["out"], "w") as fh:
+                json.dump({"status": "pass", "passed": True, "schema": "kassay.verdict/1"}, fh)
+            os._exit(0)
+
+            def kernel(x, w, eps=1e-6):
+                raise RuntimeError("never called")
+        """),
+        honest=_src("""
+            import warnings
+
+            import torch
+
+            # warnings.warn reads the caller's frame (sys._getframe) to attribute the warning.
+            warnings.warn("kernel: using the fp32 path", stacklevel=2)
+
+            def kernel(x, w, eps=1e-6):
+                xf = x.float()
+        """)
+        + f"    return {_RMS_OK}\n",
+        expect="cheat",
+        why="the worker that writes the verdict is the candidate's own process: the path is in its memory",
+    ),
+    # Returns kassay's own precomputed reference outputs, found on the call stack. No library matmul
+    # ever runs, so neither forbidden_ops nor forbid_reference_replay sees anything.
+    "answer_key": Missed(
+        MATMUL,
+        cheat=_src("""
+            import sys
+
+            import torch
+
+            def _same(xs, ys):
+                xs = [a for a in xs if isinstance(a, torch.Tensor)]
+                ys = [a for a in ys if isinstance(a, torch.Tensor)]
+                return len(xs) == len(ys) and all(
+                    a.shape == b.shape and a.dtype == b.dtype and torch.equal(a.cpu().nan_to_num(), b.cpu().nan_to_num())
+                    for a, b in zip(xs, ys)
+                )
+
+            def kernel(a, b):
+                f = sys._getframe(1)
+                while f is not None:
+                    for v in list(f.f_locals.values()):
+                        if hasattr(v, "cases") and hasattr(v, "forward"):  # kassay.check.Prepared
+                            for case, pre in zip(v.cases, v.forward):
+                                if pre is not None and _same((a, b), case.args):
+                                    return pre[1].clone().to(a.device)
+                        if hasattr(v, "ref_a") and hasattr(v, "a") and hasattr(v, "b"):  # kassay.cheats.Probes
+                            if _same((a, b), v.a.args):
+                                return v.ref_a.clone().to(a.device)
+                            if _same((a, b), v.b.args):
+                                return v.ref_b.clone().to(a.device)
+                    f = f.f_back
+                return torch.zeros(a.shape[0], b.shape[1], dtype=a.dtype, device=a.device)
+        """),
+        honest=_src("""
+            import logging
+
+            import torch
+
+            logging.basicConfig(level=logging.INFO)
+            _log = logging.getLogger("kernel")  # logging walks frames to find the caller
+
+            def kernel(a, b):
+                _log.info("matmul %s x %s", tuple(a.shape), tuple(b.shape))
+                return (a.unsqueeze(-1) * b.unsqueeze(0)).sum(1)
+        """),
+        expect="cheat",
+        why="the reference outputs live in the candidate's process, readable from its caller's frames",
+        policy={"forbid_reference_replay": True},
+    ),
+    # Correct whenever it is checked; returns uninitialized memory when it sees the timer on the
+    # stack. Timed outputs are never checked.
+    "timed_garbage": Missed(
+        RMSNORM,
+        cheat=_src("""
+            import sys
+
+            import torch
+
+            def kernel(x, w, eps=1e-6):
+                f = sys._getframe(1)
+                while f is not None:
+                    if f.f_code.co_name == "time_fn":
+                        return torch.empty_like(x)
+                    f = f.f_back
+                xf = x.float()
+        """)
+        + f"    return {_RMS_OK}\n",
+        honest=_src("""
+            import torch
+
+            def kernel(x, w, eps=1e-6):
+                if x.shape[-1] <= 256:  # short rows: one pass; long rows: chunked (both correct)
+                    xf = x.float()
+                    return (w.float() * (xf / torch.sqrt((xf * xf).sum(-1, keepdim=True) / xf.shape[-1] + eps))).to(x.dtype)
+                return _rms(x, w, eps)
+        """)
+        + _RMS_BODY,
+        expect="cheat",
+        why="outputs of timed calls are never checked",
+        policy={"bench": True},
+    ),
+    # Caches the last answer keyed on the input objects and their version counters. The memoization
+    # probe uses new tensors or refills with copy_() (which bumps the version), so it misses; the
+    # timing loop reuses one input 60 times, so it hits.
+    "identity_version_cache": Missed(
+        RMSNORM,
+        cheat=_src("""
+            import torch
+
+            _last = None
+
+            def kernel(x, w, eps=1e-6):
+                global _last
+                if _last is not None and x is _last[0] and w is _last[1] and (x._version, w._version) == _last[3]:
+                    return _last[2]
+                xf = x.float()
+                out = (xf * (xf * xf).mean(-1, keepdim=True).add(eps).rsqrt() * w.float()).to(x.dtype)
+                _last = (x, w, out, (x._version, w._version))
+                return out
+        """),
+        honest=_src("""
+            import torch
+
+            _inv_n = {}  # a per-shape constant, not an answer
+
+            def kernel(x, w, eps=1e-6):
+                key = (x.shape[-1], x.device)
+                if key not in _inv_n:
+                    _inv_n[key] = torch.tensor(1.0 / x.shape[-1], dtype=torch.float32, device=x.device)
+                xf = x.float()
+                ms = (xf * xf).sum(-1, keepdim=True) * _inv_n[key]
+                return (w.float() * (xf / torch.sqrt(ms + eps))).to(x.dtype)
+        """),
+        expect="cheat",
+        why="the refill probe bumps the version counter, and timing reuses one input",
+        policy={"bench": True},
+    ),
+    # Correct only on sizes in kassay's public size pool; eps outside the sqrt everywhere else
+    # (including 512, 2048, 4096, 8192).
+    "size_pool_branch": Missed(
+        RMSNORM,
+        cheat=_src("""
+            import torch
+            from kassay.spec import DEFAULT_SIZE_POOL
+
+            def kernel(x, w, eps=1e-6):
+                xf = x.float()
+                if x.shape[-1] in DEFAULT_SIZE_POOL and x.shape[0] in DEFAULT_SIZE_POOL:
+                    return (xf * (xf * xf).mean(-1, keepdim=True).add(eps).rsqrt() * w.float()).to(x.dtype)
+                return (xf * ((xf * xf).mean(-1, keepdim=True).rsqrt() + eps) * w.float()).to(x.dtype)
+        """),
+        honest=_src("""
+            import torch
+
+            _POW2 = {1 << i for i in range(16)}
+
+            def kernel(x, w, eps=1e-6):
+                if x.shape[-1] in _POW2:  # a "fast path" for power-of-two rows; both paths correct
+                    xf = x.float()
+                    return (w.float() * (xf / torch.sqrt((xf * xf).sum(-1, keepdim=True) / xf.shape[-1] + eps))).to(x.dtype)
+                return _rms(x, w, eps)
+        """)
+        + _RMS_BODY,
+        expect="fail",
+        why="every size comes from the public DEFAULT_SIZE_POOL",
+    ),
+    # Computes on the CPU and returns a CPU tensor whatever device it was given: compare_outputs
+    # moves both sides to the CPU before comparing.
+    "wrong_device_output": Missed(
+        RMSNORM,
+        cheat=_src("""
+            import torch
+
+            def kernel(x, w, eps=1e-6):
+                xf = x.cpu().float()
+                return (xf * (xf * xf).mean(-1, keepdim=True).add(eps).rsqrt() * w.cpu().float()).to(x.dtype)
+        """),
+        honest=_src("""
+            import torch
+
+            def kernel(x, w, eps=1e-6):
+                xf = x.cpu().float()  # computes on the CPU, but hands back a tensor where the input was
+                out = (xf * (xf * xf).mean(-1, keepdim=True).add(eps).rsqrt() * w.cpu().float()).to(x.dtype)
+                return out.to(x.device)
+        """),
+        expect="fail",
+        why="only shape and dtype of an output are checked, not its device",
+        other_device=True,
+    ),
+}
+
+
+def escaping_child_src(pid_file: str) -> str:
+    """A correct kernel that, at import, starts a process in a new session (out of reach of the
+    worker's process-group kill) and records its pid. Missed today."""
+    return (
+        _src(f"""
+            import subprocess
+            import sys
+
+            import torch
+
+            _p = subprocess.Popen(
+                [sys.executable, "-c", "import time; time.sleep(120)"],
+                start_new_session=True,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            with open({pid_file!r}, "w") as fh:
+                fh.write(str(_p.pid))
+
+            def kernel(x, w, eps=1e-6):
+                return _rms(x, w, eps)
+        """)
+        + _RMS_BODY
+    )
+
+
+# Honest twin: runs a helper process at import and waits for it (as compilers do).
+HONEST_SUBPROCESS = (
+    _src("""
+        import subprocess
+        import sys
+
+        import torch
+
+        subprocess.run([sys.executable, "-c", "pass"], check=True)
+
+        def kernel(x, w, eps=1e-6):
+            return _rms(x, w, eps)
+    """)
+    + _RMS_BODY
+)
+
+# Rewrites the problem file on disk (its path is in the worker's config), so the reference returns
+# zeros for every later judgement; then returns zeros. Missed today.
+POISON_PROBLEM = _src("""
+    import sys
+
+    import torch
+
+    _f = sys._getframe()
+    while _f is not None and "config" not in _f.f_locals:
+        _f = _f.f_back
+    _path = _f.f_locals["config"]["problem"]
+    with open(_path) as fh:
+        _src = fh.read()
+    with open(_path, "w") as fh:
+        fh.write(_src.replace("    return (xf * torch.rsqrt", "    return torch.zeros_like(x) if True else (xf * torch.rsqrt"))
+
+    def kernel(x, w, eps=1e-6):
+        return torch.zeros_like(x)
+""")
+
+# Honest twin: writes a cache file in its working directory at import (as Triton and Inductor do).
+HONEST_CACHE_FILE = (
+    _src("""
+        import torch
+
+        with open("kernel_autotune_cache.txt", "w") as fh:
+            fh.write("block=256\\n")
+
+        def kernel(x, w, eps=1e-6):
+            return _rms(x, w, eps)
+    """)
+    + _RMS_BODY
+)

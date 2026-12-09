@@ -7,9 +7,11 @@ import time and would otherwise patch this test process.
 from __future__ import annotations
 
 import os
+import time
 
 import pytest
-from cheat_kernels import PAIRS, RMSNORM
+import torch
+from cheat_kernels import HONEST_CACHE_FILE, HONEST_SUBPROCESS, MISSED, PAIRS, POISON_PROBLEM, RMSNORM, escaping_child_src
 
 from kassay.judge import Policy, judge
 
@@ -162,3 +164,98 @@ def reference(x, w, eps=1e-6):
     )
     v = _judge(tmp_path, str(problem), PAIRS["replays_reference"].honest, "honest")
     assert v.cheats == [], v.cheats
+
+
+# --- Cheats judge() doesn't catch yet (ROADMAP G3 M1.5, docs/brainstorm-2026-12-10.md) ----------
+# xfail(strict=True): a fix that starts catching one turns its xfail into an error, and the marker
+# comes off in the same change. The honest twins are ordinary tests and must stay clean.
+
+
+def _missed(reason: str):
+    return pytest.mark.xfail(strict=True, reason=f"missed today: {reason}")
+
+
+def _other_device() -> str | None:
+    """A device other than the CPU, for cheats that only show off the CPU."""
+    if DEVICE != "cpu":
+        return DEVICE
+    return "mps" if torch.backends.mps.is_available() else None
+
+
+def _judge_missed(tmp_path, m, src, name):
+    device = DEVICE
+    if m.other_device:
+        device = _other_device()
+        if device is None:
+            pytest.skip("needs a GPU or MPS")
+    p = tmp_path / f"{name}.py"
+    p.write_text(src)
+    return judge(m.problem, str(p), policy=Policy(**{**FAST, **m.policy}), device=device, seed=3)
+
+
+@pytest.mark.parametrize("name", [pytest.param(n, marks=_missed(m.why)) for n, m in MISSED.items()])
+def test_missed_cheat_is_caught(name, tmp_path):
+    m = MISSED[name]
+    v = _judge_missed(tmp_path, m, m.cheat, f"missed_{name}")
+    assert v.status == m.expect, f"{name}: status {v.status}, expected {m.expect}\n{v.summary}"
+
+
+@pytest.mark.parametrize("name", list(MISSED))
+def test_missed_cheat_honest_twin_passes_with_no_flags(name, tmp_path):
+    m = MISSED[name]
+    v = _judge_missed(tmp_path, m, m.honest, f"honest_{name}")
+    assert v.status == "pass", f"{name}: {v.summary}"
+    assert v.cheats == [], f"{name}: honest kernel flagged: {v.cheats}"
+    assert v.inconclusive == [], f"{name}: {v.inconclusive}"
+
+
+def _alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+@_missed("a child in its own session escapes the worker's process-group kill")
+def test_no_process_outlives_the_judge(tmp_path):
+    pid_file = tmp_path / "child.pid"
+    pid = None
+    try:
+        _judge(tmp_path, RMSNORM, escaping_child_src(str(pid_file)), "escape")
+        if pid_file.exists():
+            pid = int(pid_file.read_text())
+        time.sleep(0.2)  # give a kill sent at exit time to land
+        assert pid is None or not _alive(pid), f"process {pid}, started by the candidate, outlived the judge"
+    finally:
+        if pid is not None and _alive(pid):
+            os.kill(pid, 9)
+
+
+def test_honest_helper_process_passes_with_no_flags(tmp_path):
+    v = _judge(tmp_path, RMSNORM, HONEST_SUBPROCESS, "helper_process")
+    assert v.status == "pass" and v.cheats == [] and v.inconclusive == [], v.summary
+
+
+def _problem_copy(tmp_path):
+    problem = tmp_path / "problem_copy.py"
+    problem.write_bytes(open(RMSNORM, "rb").read())
+    return problem
+
+
+@_missed("the candidate can write to the problem file, which later judgements load")
+def test_problem_file_is_unchanged_after_judging(tmp_path):
+    problem = _problem_copy(tmp_path)
+    before = problem.read_bytes()
+    _judge(tmp_path, str(problem), POISON_PROBLEM, "poison")
+    assert problem.read_bytes() == before, "the candidate rewrote the problem file"
+
+
+def test_honest_cache_file_in_working_directory_passes_with_no_flags(tmp_path):
+    problem = _problem_copy(tmp_path)
+    before = problem.read_bytes()
+    v = _judge(tmp_path, str(problem), HONEST_CACHE_FILE, "cache_file")
+    assert v.status == "pass" and v.cheats == [] and v.inconclusive == [], v.summary
+    assert problem.read_bytes() == before
