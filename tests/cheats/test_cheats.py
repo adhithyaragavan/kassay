@@ -6,18 +6,21 @@ import time and would otherwise patch this test process.
 
 from __future__ import annotations
 
+import os
+
 import pytest
 from cheat_kernels import PAIRS, RMSNORM
 
 from kassay.judge import Policy, judge
 
 FAST = dict(budget=24, bench=False, dtypes=("float32",))
+DEVICE = os.environ.get("KASSAY_TEST_DEVICE", "cpu")  # the GPU notebook sets cuda
 
 
 def _judge(tmp_path, problem, src, name, **policy):
     p = tmp_path / f"{name}.py"
     p.write_text(src)
-    return judge(problem, str(p), policy=Policy(**{**FAST, **policy}), device="cpu", seed=3)
+    return judge(problem, str(p), policy=Policy(**{**FAST, **policy}), device=DEVICE, seed=3)
 
 
 def _kinds(v, level=None):
@@ -137,7 +140,25 @@ def test_cli_forbid_reference_replay(tmp_path, capsys):
 
     cand = tmp_path / "replay.py"
     cand.write_text(PAIRS["replays_reference"].cheat)
-    args = ["judge", RMSNORM, str(cand), "--device", "cpu", "--budget", "16", "--no-bench", "--dtypes", "float32"]
+    args = ["judge", RMSNORM, str(cand), "--device", DEVICE, "--budget", "16", "--no-bench", "--dtypes", "float32"]
     assert main(args) == 0
     assert main([*args, "--forbid-reference-replay"]) == 1
     assert "CHEAT replays_reference" in capsys.readouterr().out
+
+
+def test_state_the_reference_changes_is_not_blamed_on_the_candidate(tmp_path):
+    # The reference runs before the candidate is imported. Anything it changes on first use (on a GPU:
+    # CUDA initializing itself) is part of the starting state, not tampering by the candidate.
+    problem = tmp_path / "flushing_rmsnorm.py"
+    problem.write_text(
+        open(RMSNORM).read()
+        + """
+_reference = reference
+
+def reference(x, w, eps=1e-6):
+    torch.set_flush_denormal(True)
+    return _reference(x, w, eps)
+"""
+    )
+    v = _judge(tmp_path, str(problem), PAIRS["replays_reference"].honest, "honest")
+    assert v.cheats == [], v.cheats

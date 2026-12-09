@@ -270,7 +270,6 @@ def _judge_loaded(config, prob, policy: Policy, device: str, repro: dict, t0: fl
     kwargs, dims = getattr(prob, "kwargs", {}), getattr(prob, "dims", None)
     problem = Problem(prob.reference, prob.inputs, kwargs, dtypes, dims or {})
     nominal = getattr(prob, "nominal_dims", None)
-    baseline = integrity.Baseline.take(extra_modules=(prob.__name__,))
     try:
         extra = cheats.nominal_cases(problem, nominal, seed) if policy.probes and nominal else []
         prepared = prepare(
@@ -292,6 +291,9 @@ def _judge_loaded(config, prob, policy: Policy, device: str, repro: dict, t0: fl
             summary=f"the reference failed before the candidate was loaded:\n{traceback.format_exc(limit=3)}",
             repro=repro,
         )
+    # Recorded after the reference has run (anything it changes on first use, e.g. CUDA initializing,
+    # is the starting state) and before the candidate is imported.
+    baseline = integrity.Baseline.take(extra_modules=(prob.__name__,))
     if probes is not None:
         baseline.watch_ops(probes.op_names)
     t_prepare = time.perf_counter()

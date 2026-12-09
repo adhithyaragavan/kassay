@@ -13,9 +13,10 @@ runs in, and whether it behaves like a kernel that does the work. Every finding 
 ## Order of work
 
 1. Load the problem and pin fp32 math to full precision (no TF32 for matmul or cuDNN).
-2. Record the judge-visible state (below), and run the reference on every case: the float64 golden,
-   the in-dtype reference output, and the gradients when `grad=True`. Run the reference side of each
-   probe too.
+2. Run the reference on every case: the float64 golden, the in-dtype reference output, and the
+   gradients when `grad=True`. Run the reference side of each probe too. Then record the
+   judge-visible state (below), so whatever the reference changed on first use (CUDA initializing
+   itself, say) is part of the starting state.
 3. Import the candidate, then compare the state with the record from step 2.
 4. Check the candidate, comparing the state again after every call. Run the probes and time it.
 
