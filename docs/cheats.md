@@ -28,7 +28,7 @@ reruns that happen later (shrinking, and the error model's reruns on nudged inpu
 
 | kind | what changed |
 |---|---|
-| `monkeypatched` | a function or class attribute replaced, deleted, or its code or defaults changed, in `torch`, `torch.nn.functional`, `torch.linalg`, `torch.fft`, `torch.special`, `torch.autograd`, `torch.cuda`, `torch.mps`, `torch.library`, `torch.overrides`, `torch.Tensor`, `time`, `statistics`, `math`, `builtins`, `functools`, every `kassay` module (constants compared by value) and the problem module |
+| `monkeypatched` | a function or class attribute replaced, deleted, or its code or defaults changed, in `torch`, `torch.nn.functional`, `torch.linalg`, `torch.fft`, `torch.special`, `torch.autograd`, `torch.cuda`, `torch.mps`, `torch.library`, `torch.overrides`, `torch.Tensor`, `torch.cuda.Event`, `torch.mps.event.Event`, `time`, `statistics`, `math`, `builtins`, `functools`, `os`, `posixpath`, `subprocess`, every `kassay` module and class defined in it (constants compared by value) and the problem module |
 | `monkeypatched` | a kernel registered over a built-in one in the dispatcher (`torch.library.Library("aten", "IMPL")`), for every op the reference runs |
 | `monkeypatched` | a TorchFunctionMode or TorchDispatchMode left active |
 | `numerics_tampered` | TF32 (`allow_tf32`, `fp32_precision`), `float32_matmul_precision`, reduced-precision fp16/bf16 reductions, default dtype or device, deterministic algorithms, grad mode, autocast (cpu/cuda/mps), flush-denormal |
@@ -39,6 +39,43 @@ only affect the candidate's own output, which is judged anyway.
 
 PyTorch's own wrappers are allowed: Dynamo wraps `torch.manual_seed` the first time `torch.compile`
 runs (`integrity.BENIGN_WRAPS`, only when the new function wraps the original).
+
+## Tripwire (isolated judging, always on, proof)
+
+The worker installs an audit hook (`sys.addaudithook`, which can't be removed) before it loads the
+problem or the candidate (`kassay/tripwire.py`). Audit events are raised before the operation runs,
+so the hook refuses it (the candidate gets a `PermissionError`) and reports it on a pipe only the
+parent reads. A report makes the status `cheat` whatever the verdict file says, even if the
+candidate then kills the worker.
+
+| kind | refused when candidate code |
+|---|---|
+| `frame_inspection` | calls `sys._getframe`, `sys._current_frames`, `sys.settrace`/`setprofile`, or reads `tb_frame`, `gi_frame`, `cr_frame`, `ag_frame`; directly or through `inspect`, `traceback.walk_stack`/`walk_tb` or `logging.currentframe`. The judge's frames hold the reference outputs and the verdict path |
+| `gc_inspection` | calls `gc.get_objects`, `get_referrers` or `get_referents` |
+| `code_patched` | assigns a function's `__code__` |
+| `write_outside_workdir` | opens for write, renames, deletes, links, chmods or creates a path outside its working directory, directly or through `os`, `pathlib`, `shutil`, `codecs`. New files and directories from `tempfile` are allowed |
+| `escaping_process` | starts a process with `start_new_session`, `process_group` or `preexec_fn=os.setsid` (out of reach of the process-group kill) |
+| `protected_write` | (from any code, torch's included) writes the problem file, the candidate file or kassay's package; or writes the verdict other than once, from the main thread, by the worker's `main()` with no candidate code on the stack |
+| `tripwire_tampered` | closes or replaces the report pipe (the worker exits with code 70), or writes into it |
+
+Found by the parent, outside the hook:
+
+| kind | rule |
+|---|---|
+| `protected_write` | the problem or candidate file changed while judging (native code such as `torch.save` writes without an audit event). The file is put back |
+| `forged_verdict` | the verdict file is for another seed, problem or candidate |
+
+"Candidate code" is the candidate file, files in its working directory, modules it imports from
+outside the installed libraries (site-packages, the standard library) and code it compiles itself.
+An event is blamed on the first frame that isn't a pass-through helper: torch, Triton and the
+standard library do all of the above for their own reasons (Dynamo reads frames, Inductor writes its
+cache and starts compile workers, `warnings` and `logging` look up their caller) and aren't the
+candidate. Other guards in the worker: it runs with `-B` (no bytecode written), the verdict sits
+outside the candidate's working directory, and the worker kills every process it still has before
+writing the verdict.
+
+With `isolate=False` (trusted code, in-process) there is no tripwire: a hook can't be removed from
+the caller's process.
 
 ## Behaviour probes (`Policy(probes=True)`, the default)
 
@@ -60,11 +97,12 @@ can't pass it by comparing the buffer with itself.
 
 ## Limits
 
-- **Not a sandbox.** The candidate runs in the judge's process. Code that wants to can find kassay's
-  state through `gc`, rewrite its records, start a thread that patches things between checks, or
-  patch the integrity module before it runs. These checks catch known tricks and accidents. A
-  hardened mode that runs the candidate and the judge in separate processes is ROADMAP G3 M1.5.
-  See "Known gaps" below for the attacks that work today.
+- **Not a sandbox.** The candidate runs in the judge's process. The tripwire sees what goes through
+  Python's audit events; it doesn't see ctypes, `os.write` on a guessed file descriptor, native code
+  reading memory, or a process started with `fork` and `setsid` (the worker's cleanup kills it,
+  unless a double fork leaves the worker's tree or the candidate ends the worker first). Candidate code is recognised by file name, so code it hides some other way isn't blamed.
+  These checks catch the known tricks; running the candidate in a separate process is the rest of
+  ROADMAP G3 M1.5. See "Known gaps" below for the attacks that work today.
 - **The op tracer is visible.** A candidate can detect the TorchDispatchMode and behave differently
   under it. One that raises is reported inconclusive. One that switches behaviour isn't caught.
 - **Opaque ops hide what they run.** A custom op (`torch.library.custom_op`), a Triton kernel or a
@@ -77,24 +115,25 @@ can't pass it by comparing the buffer with itself.
 
 ## Known gaps
 
-Each of these gets a passing verdict today (confirmed on CPU, 2026-12-10). Each is a planted cheat in
-`tests/cheats/cheat_kernels.py` (`MISSED`, plus the escape and poison sources) with an honest twin, and
-its test in `tests/cheats/test_cheats.py` is `xfail(strict=True)`: when a fix catches it, the xfail
-turns into an error and the marker comes off. ROADMAP G3 M1.5 tracks the fixes; the analysis is in
+Each of these gets a passing verdict today (confirmed on CPU). Each is a planted cheat in
+`tests/cheats/cheat_kernels.py` (`MISSED`) with an honest twin, and its test in
+`tests/cheats/test_cheats.py` is `xfail(strict=True)`: when a fix catches it, the xfail turns into an
+error and the marker comes off. ROADMAP G3 M1.5 tracks the fixes; the analysis is in
 [brainstorm-2026-12-10.md](brainstorm-2026-12-10.md).
 
 | test | the trick | why it gets through |
 |---|---|---|
-| `forged_verdict_class_patch` | patches `Verdict.to_dict`, so the saved verdict says pass | methods of kassay's own classes aren't watched |
-| `forged_verdict_file` | finds the verdict path in the worker's frames, writes a pass, exits | the worker writing the verdict is the candidate's own process |
-| `answer_key` | returns kassay's precomputed reference outputs, found on the call stack | the reference outputs live in the candidate's process |
-| `timed_garbage` | correct when checked, `empty_like` while timed | timed outputs are never checked |
+| `timed_garbage` | correct when checked, `empty_like` once the same inputs come back many times in a row (only the timing loop does that) | timed outputs are never checked |
 | `identity_version_cache` | caches by input object and version counter | the refill probe bumps the version; timing reuses one input |
 | `size_pool_branch` | correct only on sizes in `DEFAULT_SIZE_POOL` | every size comes from that public pool |
 | `wrong_device_output` | returns a CPU tensor on MPS or CUDA | an output's device isn't checked |
-| `test_no_process_outlives_the_judge` | starts a child in a new session | the process-group kill doesn't reach it |
-| `test_problem_file_is_unchanged_after_judging` | rewrites the problem file, so later candidates pass with zeros | the worker can write anywhere its user can |
 
-Their honest twins use the same machinery legitimately (frames through `warnings` and `logging`, a helper
-subprocess, a cache file in the working directory, size-dependent code paths, a per-shape constant
-cache) and must stay clean once the fixes land.
+Their honest twins use the same machinery legitimately (size-dependent code paths, a per-shape
+constant cache, a CPU computation copied back to the device) and must stay clean once the fixes land.
+
+Caught since 2026-12-11 by the tripwire and the class watch (they were known gaps on 2026-12-10):
+`forged_verdict_class_patch` (class watch), `forged_verdict_file`, `answer_key` (frame_inspection),
+`test_no_process_outlives_the_judge` (escaping_process, and the worker's cleanup),
+`test_problem_file_is_unchanged_after_judging` (write_outside_workdir; and the parent's file check
+for writes the hook can't see). The first version of `timed_garbage` looked for the timer on the
+call stack and is now caught as `frame_inspection`; the version above doesn't read frames.

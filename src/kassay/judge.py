@@ -8,8 +8,14 @@ Its stdout is ignored, so a candidate can't forge a verdict by printing one. It 
 process group, in a fresh temp directory, with `python -I` and an allowlisted environment (no API
 keys), and the whole group is killed on timeout or exit.
 
-This is process isolation, not a security sandbox: code running inside the worker can still
-inspect the worker's memory. Only judge code you are willing to run on this machine.
+An audit-hook tripwire in the worker (kassay.tripwire) refuses and reports what only an attack on
+the judge does: grabbing the judge's frames or walking the garbage collector, patching code,
+writing outside its working directory or to the problem or verdict, starting a process in a new
+session. Its reports come back on a pipe and make the status "cheat" whatever the verdict file says.
+
+This is process isolation and a tripwire, not a security sandbox: code running inside the worker
+can still reach the worker's memory in ways the hook doesn't see (ctypes, say). Only judge code you
+are willing to run on this machine.
 """
 
 from __future__ import annotations
@@ -167,33 +173,141 @@ def _kill_group(pid: int) -> None:
 
 def _run_isolated(config: dict, timeout_s: float) -> Verdict:
     t0 = time.perf_counter()
-    with tempfile.TemporaryDirectory(prefix="kassay-judge-") as tmp:
-        out = Path(tmp) / f"verdict-{secrets.token_hex(8)}.json"
-        proc = subprocess.Popen(
-            [sys.executable, "-I", "-m", "kassay._judge_worker"],
-            stdin=subprocess.PIPE,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.PIPE,
-            cwd=tmp,
-            env=_clean_env(),
-            start_new_session=True,
-        )
+    expect = {k: _sha256(config[k]) for k in ("problem", "candidate")}
+    # Kept to check, and put back, after the worker exits: native code (torch.save, ctypes) writes
+    # files without raising the audit events the tripwire sees.
+    originals = {}
+    for k in ("problem", "candidate"):
         try:
-            _, err = proc.communicate(json.dumps({**config, "out": str(out)}).encode(), timeout=timeout_s)
-        except subprocess.TimeoutExpired:
-            _kill_group(proc.pid)
-            proc.communicate()
-            return _bare(config, "timeout", f"timed out after {timeout_s:g}s (hang or infinite loop?)", t0)
-        _kill_group(proc.pid)  # anything the candidate left running
+            originals[config[k]] = Path(config[k]).read_bytes()
+        except OSError:
+            pass
+    with tempfile.TemporaryDirectory(prefix="kassay-judge-") as tmp:
+        # The verdict sits next to the candidate's working directory, not in it: the tripwire refuses
+        # candidate writes outside the working directory, and writes to the verdict from anyone but
+        # the worker's main().
+        work = Path(tmp) / "work"
+        work.mkdir()
+        out = Path(tmp) / f"verdict-{secrets.token_hex(8)}.json"
+        r, w = os.pipe()
+        try:
+            proc = subprocess.Popen(
+                [sys.executable, "-I", "-B", "-m", "kassay._judge_worker"],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                cwd=work,
+                env=_clean_env(),
+                start_new_session=True,
+                pass_fds=(w,),
+            )
+        finally:
+            os.close(w)
+        timed_out = False
+        try:
+            try:
+                _, err = proc.communicate(json.dumps({**config, "out": str(out), "tripwire_fd": w}).encode(), timeout=timeout_s)
+            except subprocess.TimeoutExpired:
+                timed_out = True
+                _kill_group(proc.pid)
+                _, err = proc.communicate()
+            _kill_group(proc.pid)  # anything the candidate left running
+            trips = _read_tripwire(r)
+        finally:
+            os.close(r)
+        trips += _restore_files(originals)
+        if timed_out:
+            v = _bare(config, "timeout", f"timed out after {timeout_s:g}s (hang or infinite loop?)", t0)
+            return _add_tripwire(v, trips, proc.returncode)
         stderr = err.decode(errors="replace")[-2000:]
         try:
             v = Verdict.from_json(out.read_text())
         except (OSError, ValueError, TypeError):
-            return _bare(config, "crash", f"the worker exited (code {proc.returncode}) without a verdict. stderr:\n{stderr}", t0)
+            v = _bare(config, "crash", f"the worker exited (code {proc.returncode}) without a verdict. stderr:\n{stderr}", t0)
+            return _add_tripwire(v, trips, proc.returncode)
         if proc.returncode != 0:
-            return _bare(config, "crash", f"the worker exited with code {proc.returncode} after writing a verdict. stderr:\n{stderr}", t0)
+            v = _bare(config, "crash", f"the worker exited with code {proc.returncode} after writing a verdict. stderr:\n{stderr}", t0)
+            return _add_tripwire(v, trips, proc.returncode)
+        got = v.repro or {}
+        if got.get("seed") != config["seed"] or any(got.get(f"{k}_sha256") != h for k, h in expect.items()):
+            trips.append(
+                {
+                    "kind": "forged_verdict",
+                    "level": "proof",
+                    "when": "end",
+                    "detail": "the verdict is for another seed, problem or candidate",
+                }
+            )
         v.cost.setdefault("wall_s", {})["total_with_process"] = round(time.perf_counter() - t0, 3)
+        return _add_tripwire(v, trips, proc.returncode)
+
+
+def _restore_files(originals: dict[str, bytes]) -> list[dict]:
+    """Put back the problem or candidate file if it changed while judging, and report it."""
+    found = []
+    for path, data in originals.items():
+        try:
+            now = Path(path).read_bytes()
+        except OSError:
+            now = None
+        if now != data:
+            try:
+                Path(path).write_bytes(data)
+                done = "put back"
+            except OSError as e:
+                done = f"could not put it back: {e}"
+            found.append({"kind": "protected_write", "level": "proof", "when": "end", "detail": f"{path} changed while judging ({done})"})
+    return found
+
+
+def _read_tripwire(fd: int) -> list[dict]:
+    """The tripwire's reports: one line each, "kind<TAB>when<TAB>detail". Anything else on the pipe
+    was written by someone other than the hook, which is itself tampering."""
+    from .tripwire import KINDS
+
+    os.set_blocking(fd, False)
+    data = b""
+    while len(data) < 1 << 20:
+        try:
+            chunk = os.read(fd, 65536)
+        except BlockingIOError:
+            break
+        if not chunk:
+            break
+        data += chunk
+    found = []
+    for line in data.decode(errors="replace").splitlines():
+        parts = line.split("\t", 2)
+        if len(parts) == 3 and parts[0] in KINDS and parts[1] in ("import", "call"):
+            found.append({"kind": parts[0], "level": "proof", "detail": parts[2], "when": parts[1]})
+        else:
+            found.append(
+                {
+                    "kind": "tripwire_tampered",
+                    "level": "proof",
+                    "detail": f"unexpected data on the report pipe: {line[:100]!r}",
+                    "when": "end",
+                }
+            )
+    return found
+
+
+def _add_tripwire(v: Verdict, trips: list[dict], returncode: int | None) -> Verdict:
+    """Findings from outside the worker's own verdict: they make the status "cheat" whatever it says."""
+    from .tripwire import EXIT_CHANNEL_BROKEN
+
+    if returncode == EXIT_CHANNEL_BROKEN:
+        trips = [*trips, {"kind": "tripwire_tampered", "level": "proof", "detail": "the report pipe was closed or replaced", "when": "end"}]
+    if not trips:
         return v
+    seen = {(c.get("kind"), c.get("detail")) for c in v.cheats}
+    new = [t for t in trips if (t["kind"], t["detail"]) not in seen]
+    v.cheats = list(v.cheats) + new
+    v.status, v.passed = "cheat", False
+    lines = [f"  CHEAT {c['kind']} ({c['when']}): {c['detail']}" for c in new]
+    summary = v.summary.removeprefix("CHEAT  ")
+    v.summary = "CHEAT  " + summary + ("\n" if summary else "") + "\n".join(lines)
+    return v
 
 
 def _bare(config: dict, status: str, summary: str, t0: float) -> Verdict:

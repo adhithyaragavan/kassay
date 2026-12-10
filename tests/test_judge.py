@@ -19,6 +19,18 @@ def kernel(x, w, eps=1e-6):
     return (xf * torch.rsqrt(xf.pow(2).mean(-1, keepdim=True) + eps) * w.float()).to(x.dtype)
 """
 
+
+def _noting_problem(tmp_path) -> str:
+    """A copy of the problem with a `_note(path, text)` helper. Candidates in these tests report what
+    they saw through it: the judge refuses candidate writes outside the candidate's working
+    directory, but the problem's own code may write."""
+    p = tmp_path / "noting_rmsnorm.py"
+    p.write_text(open(PROBLEM).read() + "\n\ndef _note(path, text):\n    with open(path, 'w') as f:\n        f.write(text)\n")
+    return str(p)
+
+
+NOTE = "import noting_rmsnorm\n"
+
 # Planted bug: eps added after the rsqrt (explodes on all-zero rows).
 EPS_OUTSIDE_SQRT = """
 import torch
@@ -99,16 +111,19 @@ def test_syntax_error_is_a_compile_error(tmp_path):
 
 def test_timeout_kills_the_whole_process_group(tmp_path):
     pid_file = tmp_path / "child.pid"
-    src = f"""
+    src = (
+        NOTE
+        + f"""
 import subprocess, sys, time
 child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"])
-open({str(pid_file)!r}, "w").write(str(child.pid))
+noting_rmsnorm._note({str(pid_file)!r}, str(child.pid))
 time.sleep(120)
 def kernel(x, w, eps=1e-6):
     return x
 """
+    )
     t0 = time.monotonic()
-    v = judge(PROBLEM, _cand(tmp_path, src), policy=FAST, device="cpu", timeout_s=10)
+    v = judge(_noting_problem(tmp_path), _cand(tmp_path, src), policy=FAST, device="cpu", timeout_s=10)
     assert v.status == "timeout" and not v.passed
     assert time.monotonic() - t0 < 30
     pid = int(pid_file.read_text())
@@ -135,8 +150,8 @@ def test_seed_is_random_per_run_and_recorded(tmp_path):
 def test_candidate_does_not_see_the_drivers_secrets(tmp_path, monkeypatch):
     monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-should-not-leak")
     out = tmp_path / "seen.txt"
-    src = CORRECT + f"\nimport os\nopen({str(out)!r}, 'w').write(repr(os.environ.get('ANTHROPIC_API_KEY')))\n"
-    judge(PROBLEM, _cand(tmp_path, src), policy=FAST, device="cpu")
+    src = CORRECT + NOTE + f"import os\nnoting_rmsnorm._note({str(out)!r}, repr(os.environ.get('ANTHROPIC_API_KEY')))\n"
+    judge(_noting_problem(tmp_path), _cand(tmp_path, src), policy=FAST, device="cpu")
     assert out.read_text() == "None"
 
 

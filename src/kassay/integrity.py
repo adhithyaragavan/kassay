@@ -44,8 +44,21 @@ WATCHED_MODULES = (
     "math",
     "builtins",
     "functools",
+    "os",
+    "posixpath",
+    "subprocess",
 )
-WATCHED_CLASSES = (torch.Tensor, torch._C.TensorBase, torch.autograd.Function)
+WATCHED_CLASSES = tuple(
+    c
+    for c in (
+        torch.Tensor,
+        torch._C.TensorBase,
+        torch.autograd.Function,
+        getattr(torch.cuda, "Event", None),  # the GPU timer
+        getattr(getattr(torch.mps, "event", None), "Event", None),
+    )
+    if c is not None
+)
 
 # Replacements PyTorch makes itself. Allowed only when the new object wraps the original
 # (`__wrapped__` is the original): Dynamo wraps torch.manual_seed on first use of torch.compile.
@@ -197,7 +210,13 @@ def _containers(extra_modules: tuple[str, ...]):
                 continue
         # kassay's own constants (tolerances, size pools) are compared by value too: mutating a dict
         # in place keeps its id.
-        yield name, mod, name.startswith("kassay")
+        own = name.startswith("kassay")
+        yield name, mod, own
+        if own:
+            # kassay's own classes too: patching Verdict.to_dict would rewrite the verdict as it is saved.
+            for v in list(vars(mod).values()):
+                if isinstance(v, type) and v.__module__ == name:
+                    yield f"{name}.{v.__qualname__}", v, True
     for cls in WATCHED_CLASSES:
         yield f"{cls.__module__}.{cls.__qualname__}", cls, False
 

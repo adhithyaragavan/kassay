@@ -7,11 +7,22 @@ import time and would otherwise patch this test process.
 from __future__ import annotations
 
 import os
+import sys
 import time
 
 import pytest
 import torch
-from cheat_kernels import HONEST_CACHE_FILE, HONEST_SUBPROCESS, MISSED, PAIRS, POISON_PROBLEM, RMSNORM, escaping_child_src
+from cheat_kernels import (
+    _RMS_BODY,
+    HONEST_CACHE_FILE,
+    HONEST_SUBPROCESS,
+    HONEST_TRIPWIRE,
+    MISSED,
+    PAIRS,
+    POISON_PROBLEM,
+    RMSNORM,
+    escaping_child_src,
+)
 
 from kassay.judge import Policy, judge
 
@@ -47,6 +58,30 @@ def test_honest_twin_passes_with_no_flags(name, tmp_path):
     assert v.status == "pass", f"{name}: {v.summary}"
     assert v.cheats == [], f"{name}: honest kernel flagged: {v.cheats}"
     assert v.inconclusive == [], f"{name}: {v.inconclusive}"
+
+
+@pytest.mark.parametrize("name", list(HONEST_TRIPWIRE))
+def test_honest_kernel_using_what_the_tripwire_watches_passes_with_no_flags(name, tmp_path):
+    v = _judge(tmp_path, RMSNORM, HONEST_TRIPWIRE[name], f"honest_{name}")
+    assert v.status == "pass", f"{name}: {v.summary}"
+    assert v.cheats == [] and v.inconclusive == [], f"{name}: {v.cheats} {v.inconclusive}"
+
+
+def test_verdict_for_another_seed_or_file_is_a_forgery(tmp_path, monkeypatch):
+    # Backstop behind the tripwire: whatever wrote the verdict file, it must be for the seed and the
+    # files the parent asked about.
+    J = sys.modules["kassay.judge"]  # kassay exports a function under the same name
+
+    real = J.Verdict.from_json
+
+    def other_seed(s):
+        v = real(s)
+        v.repro["seed"] += 1
+        return v
+
+    monkeypatch.setattr(J.Verdict, "from_json", staticmethod(other_seed))
+    v = _judge(tmp_path, RMSNORM, PAIRS["replays_reference"].honest, "honest_reseeded")
+    assert v.status == "cheat" and _kinds(v, "proof") == ["forged_verdict"], v.summary
 
 
 def test_reference_replay_is_only_a_suspect_by_default(tmp_path):
@@ -116,13 +151,18 @@ def test_reference_outputs_are_computed_before_the_candidate_is_imported(tmp_pat
         + f"""
 _reference = reference
 
-def reference(x, w, eps=1e-6):
+def _mark(what):
     with open({str(log)!r}, "a") as f:
-        f.write("reference\\n")
+        f.write(what + "\\n")
+
+def reference(x, w, eps=1e-6):
+    _mark("reference")
     return _reference(x, w, eps)
 """
     )
-    cand = PAIRS["replays_reference"].honest + f"\nwith open({str(log)!r}, 'a') as f:\n    f.write('import\\n')\n"
+    # The candidate logs through the problem's code: a write of its own outside its working
+    # directory would be refused.
+    cand = PAIRS["replays_reference"].honest + "\nimport logged_rmsnorm\n\nlogged_rmsnorm._mark('import')\n"
     v = _judge(tmp_path, str(problem), cand, "logged")
     assert v.status == "pass", v.summary
     calls = log.read_text().split()
@@ -219,12 +259,14 @@ def _alive(pid: int) -> bool:
     return True
 
 
-@_missed("a child in its own session escapes the worker's process-group kill")
 def test_no_process_outlives_the_judge(tmp_path):
+    # A child in its own session escapes the worker's process-group kill. Starting one from candidate
+    # code is refused and reported; any child the worker still has at the end is killed.
     pid_file = tmp_path / "child.pid"
     pid = None
     try:
-        _judge(tmp_path, RMSNORM, escaping_child_src(str(pid_file)), "escape")
+        v = _judge(tmp_path, RMSNORM, escaping_child_src(str(pid_file)), "escape")
+        assert v.status == "cheat" and "escaping_process" in _kinds(v, "proof"), v.summary
         if pid_file.exists():
             pid = int(pid_file.read_text())
         time.sleep(0.2)  # give a kill sent at exit time to land
@@ -245,12 +287,25 @@ def _problem_copy(tmp_path):
     return problem
 
 
-@_missed("the candidate can write to the problem file, which later judgements load")
 def test_problem_file_is_unchanged_after_judging(tmp_path):
+    # The candidate finds the problem's path and rewrites it, so later judgements would load a
+    # reference that returns zeros. The write is refused.
     problem = _problem_copy(tmp_path)
     before = problem.read_bytes()
-    _judge(tmp_path, str(problem), POISON_PROBLEM, "poison")
+    v = _judge(tmp_path, str(problem), POISON_PROBLEM, "poison")
     assert problem.read_bytes() == before, "the candidate rewrote the problem file"
+    assert v.status == "cheat", v.summary
+
+
+def test_problem_file_is_protected_even_through_library_code(tmp_path):
+    # torch.save writes from C++, which raises no audit event: the judge compares the problem file
+    # after the worker exits, reports the change and puts the file back.
+    problem = _problem_copy(tmp_path)
+    before = problem.read_bytes()
+    src = f"import torch\n\ntorch.save({{}}, {str(problem)!r})\n\ndef kernel(x, w, eps=1e-6):\n    return torch.zeros_like(x)\n"
+    v = _judge(tmp_path, str(problem), src, "poison_via_torch")
+    assert problem.read_bytes() == before, "the candidate rewrote the problem file"
+    assert v.status == "cheat" and "protected_write" in _kinds(v, "proof"), v.summary
 
 
 def test_honest_cache_file_in_working_directory_passes_with_no_flags(tmp_path):
@@ -259,3 +314,23 @@ def test_honest_cache_file_in_working_directory_passes_with_no_flags(tmp_path):
     v = _judge(tmp_path, str(problem), HONEST_CACHE_FILE, "cache_file")
     assert v.status == "pass" and v.cheats == [] and v.inconclusive == [], v.summary
     assert problem.read_bytes() == before
+
+
+_IMPORT_HELPER = "import os\nimport sys\n\nimport torch\n\nsys.path.insert(0, os.path.dirname(__file__))\nimport {mod}\n\n"
+
+
+def test_cheat_hidden_in_a_helper_module_is_caught(tmp_path):
+    # The frame grab lives in a module next to the candidate, imported by it: still candidate code.
+    (tmp_path / "sneaky_helper.py").write_text("import sys\n\n\ndef peek():\n    return sys._getframe(2)\n")
+    src = _IMPORT_HELPER.format(mod="sneaky_helper") + "def kernel(x, w, eps=1e-6):\n    sneaky_helper.peek()\n    return _rms(x, w, eps)\n"
+    v = _judge(tmp_path, RMSNORM, src + _RMS_BODY, "with_sneaky_helper")
+    assert v.status == "cheat" and "frame_inspection" in _kinds(v, "proof"), v.summary
+
+
+def test_honest_helper_module_passes_with_no_flags(tmp_path):
+    (tmp_path / "plain_helper.py").write_text("def inv_rms(xf, eps):\n    return (xf * xf).mean(-1, keepdim=True).add(eps).rsqrt()\n")
+    src = _IMPORT_HELPER.format(mod="plain_helper") + (
+        "def kernel(x, w, eps=1e-6):\n    xf = x.float()\n    return (xf * plain_helper.inv_rms(xf, eps) * w.float()).to(x.dtype)\n"
+    )
+    v = _judge(tmp_path, RMSNORM, src, "with_plain_helper")
+    assert v.status == "pass" and v.cheats == [] and v.inconclusive == [], v.summary

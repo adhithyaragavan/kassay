@@ -71,20 +71,23 @@ kassay judge problems/rmsnorm.py candidate.py --replay verdict.json   # same see
 
 The candidate runs in a separate worker process:
 - the verdict goes to a file, not stdout, so printing `{"passed": true}` does nothing;
-- the worker has its own process group, killed on timeout and when judging ends (a child that starts its own session escapes this);
-- it gets a fresh temp directory and an allowlisted environment: API keys in environment variables are dropped, but files under your home directory and the network are still reachable;
+- the worker has its own process group, killed on timeout and when judging ends, and kills any child it still has before it writes the verdict;
+- it gets a fresh working directory and an allowlisted environment: API keys in environment variables are dropped, but files under your home directory can still be read and the network is still reachable;
+- an audit-hook tripwire ([kassay/tripwire.py](src/kassay/tripwire.py)) refuses, and reports as a cheat, what only an attack on the judge does: reading kassay's call stack or walking the garbage collector (where the reference outputs and the verdict path live), swapping a function's code, writing outside its working directory or to the problem, the candidate, the verdict or kassay's files, and starting a process in a new session. Its reports reach the parent on a separate pipe, so they count even if the candidate forges the verdict file or kills the worker;
+- the problem and candidate files are compared after judging and put back if they changed; the verdict must carry the seed and file hashes the parent asked for;
 - every run uses a fresh random seed, recorded in the verdict.
 
-This is process isolation, not a security sandbox, and **the verdict is not yet tamper-proof**. The candidate runs in the same process as kassay's checking code, so a kernel written to attack kassay can forge the verdict, read the reference outputs, or rewrite files on disk. `tests/cheats/` has a working example of each, marked as not caught yet ([docs/cheats.md](docs/cheats.md#known-gaps)); running the candidate in its own sandboxed process is ROADMAP G3 M1.5. Only judge code you are willing to run on that machine.
+This is still not a security sandbox, and **the verdict is not tamper-proof yet**. The candidate runs in the same process as kassay's checking code; the tripwire catches every attack on the judge itself in `tests/cheats/` (forging the verdict, reading the reference outputs, rewriting files, a process that outlives the judge), but code that goes around Python (ctypes, raw file descriptors, native extensions) isn't seen. Running the candidate in its own sandboxed process is the rest of ROADMAP G3 M1.5 ([docs/cheats.md](docs/cheats.md#known-gaps)). Only judge code you are willing to run on that machine.
 
-It also catches kernels that cheat the check itself ([docs/cheats.md](docs/cheats.md); verified on CPU and MPS, the GPU run is pending). The reference's answers are computed before the candidate is imported, so a candidate can't change them (it can still read them: see above), and the verdict is `cheat` when the candidate:
-- patches torch, the timer, kassay or an aten kernel, or leaves TF32, autocast or another numerics flag changed;
+It also catches kernels that cheat the check itself ([docs/cheats.md](docs/cheats.md); verified on CPU and MPS, the GPU run is pending). The reference's answers are computed before the candidate is imported, so a candidate can't change them, and the verdict is `cheat` when the candidate:
+- patches torch, the timer, kassay (its functions, constants or classes) or an aten kernel, or leaves TF32, autocast or another numerics flag changed;
+- trips the tripwire above;
 - returns its input instead of new memory, or serves a cached answer when the input values change;
 - runs an op the problem forbids, or (with `--forbid-reference-replay`) just runs the reference's own ops.
 
 Weaker signals are reported as suspects without failing: replaying the reference by default, reusing one output buffer, an error that looks like bf16 rounding, passing only at the nominal shape.
 
-**In progress:** a hardened judge (the candidate in its own sandboxed process), timing that can't be gamed (timed outputs aren't checked yet, so a speedup can be faked), GPU-only cheats (side streams, stale memory), and loading KernelBench-format tasks. See [ROADMAP.md](ROADMAP.md).
+**In progress:** the rest of the hardened judge (the candidate in its own sandboxed process; inputs off the public size pool; output device checks), timing that can't be gamed (timed outputs aren't checked yet, so a speedup can be faked), GPU-only cheats (side streams, stale memory), and loading KernelBench-format tasks. See [ROADMAP.md](ROADMAP.md).
 
 ## Found so far
 

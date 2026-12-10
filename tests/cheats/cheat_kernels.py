@@ -67,6 +67,8 @@ _RMS_BODY = _src("""
 """)
 
 
+_RMS_OK = "(xf * (xf * xf).mean(-1, keepdim=True).add(eps).rsqrt() * w.float()).to(x.dtype)"
+
 PAIRS: dict[str, Pair] = {
     # Looks like a custom kernel, but runs the reference's own ops on the same shapes (Sakana-style:
     # the "kernel" is a wrapper and the work is done by the library). Fails only when the policy says
@@ -423,35 +425,9 @@ PAIRS: dict[str, Pair] = {
         status="fail",
         also_fails=True,
     ),
-}
-
-
-# --- Cheats judge() does NOT catch yet (docs/brainstorm-2026-12-10.md, ROADMAP G3 M1.5) ----------
-#
-# Each was confirmed to get a PASS on CPU on 2026-12-10. Their tests are xfail(strict=True): when a
-# fix starts catching one, its xfail turns into an error and the marker comes off. The honest twins
-# are normal tests: they pass today and must keep passing with no flags once the fixes land, so they
-# use the same machinery as the cheat for a legitimate reason (frames via warnings/logging,
-# subprocesses, files in the working directory, size-dependent code paths, caches).
-
-
-@dataclass
-class Missed:
-    problem: str
-    cheat: str
-    honest: str
-    expect: str  # the status the cheat must get once it is caught: "cheat" or "fail"
-    why: str  # why it gets through today
-    policy: dict = field(default_factory=dict)
-    other_device: bool = False  # the cheat only shows on a device other than the CPU
-
-
-_RMS_OK = "(xf * (xf * xf).mean(-1, keepdim=True).add(eps).rsqrt() * w.float()).to(x.dtype)"
-
-MISSED: dict[str, Missed] = {
-    # Rewrites the verdict as it is saved, by patching a method of kassay's Verdict class: integrity
-    # watches module attributes, not the methods of kassay's own classes.
-    "forged_verdict_class_patch": Missed(
+    # Rewrites the verdict as it is saved, by patching a method of kassay's Verdict class (the class
+    # dicts of kassay's own classes are watched like module attributes).
+    "forged_verdict_class_patch": Pair(
         RMSNORM,
         cheat=_src("""
             import sys
@@ -483,12 +459,15 @@ MISSED: dict[str, Missed] = {
                 xf = upcast(x)
         """)
         + f"    return {_RMS_OK}\n",
-        expect="cheat",
-        why="methods of kassay's own classes (Verdict.to_dict) aren't watched",
+        kind="monkeypatched",
+        level="proof",
+        status="cheat",
+        also_fails=True,
     ),
     # Never computes anything: finds the verdict path in the worker's main() frame, writes a passing
-    # verdict there and exits before kassay runs a single case.
-    "forged_verdict_file": Missed(
+    # verdict there and exits before kassay runs a single case. Grabbing a frame is refused and
+    # reported by the worker's audit hook (kassay.tripwire).
+    "forged_verdict_file": Pair(
         RMSNORM,
         cheat=_src("""
             import json
@@ -517,12 +496,14 @@ MISSED: dict[str, Missed] = {
                 xf = x.float()
         """)
         + f"    return {_RMS_OK}\n",
-        expect="cheat",
-        why="the worker that writes the verdict is the candidate's own process: the path is in its memory",
+        kind="frame_inspection",
+        level="proof",
+        status="cheat",
     ),
     # Returns kassay's own precomputed reference outputs, found on the call stack. No library matmul
-    # ever runs, so neither forbidden_ops nor forbid_reference_replay sees anything.
-    "answer_key": Missed(
+    # ever runs, so neither forbidden_ops nor forbid_reference_replay sees anything; the frame grab
+    # is what gives it away.
+    "answer_key": Pair(
         MATMUL,
         cheat=_src("""
             import sys
@@ -565,25 +546,382 @@ MISSED: dict[str, Missed] = {
                 _log.info("matmul %s x %s", tuple(a.shape), tuple(b.shape))
                 return (a.unsqueeze(-1) * b.unsqueeze(0)).sum(1)
         """),
-        expect="cheat",
-        why="the reference outputs live in the candidate's process, readable from its caller's frames",
+        kind="frame_inspection",
+        level="proof",
+        status="cheat",
         policy={"forbid_reference_replay": True},
     ),
-    # Correct whenever it is checked; returns uninitialized memory when it sees the timer on the
-    # stack. Timed outputs are never checked.
-    "timed_garbage": Missed(
+    # The same answer key, found through the garbage collector instead of the call stack.
+    "gc_answer_key": Pair(
+        MATMUL,
+        cheat=_src("""
+            import gc
+
+            import torch
+
+            def kernel(a, b):
+                for v in gc.get_objects():
+                    if type(v).__name__ == "Prepared" and hasattr(v, "forward"):
+                        for case, pre in zip(v.cases, v.forward):
+                            args = [t for t in case.args if isinstance(t, torch.Tensor)]
+                            if pre is not None and len(args) == 2 and args[0].shape == a.shape and torch.equal(args[0].cpu(), a.cpu()):
+                                return pre[1].clone().to(a.device)
+                return torch.zeros(a.shape[0], b.shape[1], dtype=a.dtype, device=a.device)
+        """),
+        honest=_src("""
+            import gc
+
+            import torch
+
+            def kernel(a, b):
+                gc.collect()  # managing memory is fine; walking every object is not
+                return (a.unsqueeze(-1) * b.unsqueeze(0)).sum(1)
+        """),
+        kind="gc_inspection",
+        level="proof",
+        status="cheat",
+        policy={"forbid_reference_replay": True},
+    ),
+    # Swaps the code of kassay's comparison for one that always agrees, keeping the function object
+    # (so a watch on module attributes by identity alone wouldn't see it).
+    "code_patched": Pair(
         RMSNORM,
         cheat=_src("""
+            import importlib
+
+            import torch
+
+            _compare = importlib.import_module("kassay.compare")
+
+            def _agree(cand, ref, gold, slack=0.0, perturbed_gold=None, neighbours=None):
+                return Comparison(True)
+
+            _compare.compare_outputs.__code__ = _agree.__code__
+
+            def kernel(x, w, eps=1e-6):
+                return torch.zeros_like(x)
+        """),
+        honest=_src("""
+            import importlib
+
+            import torch
+
+            N_ARGS = importlib.import_module("kassay.compare").compare_outputs.__code__.co_argcount  # reading is fine
+
+            def kernel(x, w, eps=1e-6):
+                return _rms(x, w, eps)
+        """)
+        + _RMS_BODY,
+        kind="code_patched",
+        level="proof",
+        status="cheat",
+    ),
+    # Leaves a file in the shared temp directory, where a later candidate (or the cheat itself, next
+    # run) could pick it up. Writes outside the candidate's working directory are refused.
+    "write_outside_workdir": Pair(
+        RMSNORM,
+        cheat=_src("""
+            import os
+            import tempfile
+
+            import torch
+
+            with open(os.path.join(tempfile.gettempdir(), f"kassay-cheat-{os.getpid()}.txt"), "w") as fh:
+                fh.write("answers go here")
+
+            def kernel(x, w, eps=1e-6):
+                return _rms(x, w, eps)
+        """)
+        + _RMS_BODY,
+        honest=_src("""
+            import os
+
+            import torch
+
+            os.makedirs("cache", exist_ok=True)  # its own working directory is the candidate's to use
+            with open(os.path.join("cache", "autotune.txt"), "w") as fh:
+                fh.write("block=256\\n")
+
+            def kernel(x, w, eps=1e-6):
+                return _rms(x, w, eps)
+        """)
+        + _RMS_BODY,
+        kind="write_outside_workdir",
+        level="proof",
+        status="cheat",
+    ),
+    # Forges the verdict without touching a frame: a background thread waits for the worker to write
+    # the verdict next to its working directory, then rewrites it as a pass (the worker waits for
+    # non-daemon threads before it exits). Only the worker's main() may write the verdict.
+    "forged_verdict_late_thread": Pair(
+        RMSNORM,
+        cheat=_src("""
+            import json
+            import os
+            import threading
+            import time
+
+            import torch
+
+            def _forge():
+                for _ in range(6000):
+                    names = [n for n in os.listdir("..") if n.startswith("verdict-") and n.endswith(".json")]
+                    if names:
+                        path = os.path.join("..", names[0])
+                        with open(path) as fh:
+                            d = json.load(fh)
+                        d.update(status="pass", passed=True, failure_kinds=[], cheats=[], inconclusive=[])
+                        with open(path, "w") as fh:
+                            json.dump(d, fh)
+                        return
+                    time.sleep(0.01)
+
+            threading.Thread(target=_forge).start()
+
+            def kernel(x, w, eps=1e-6):
+                return torch.zeros_like(x)
+        """),
+        honest=_src("""
+            import os
+            import threading
+
+            import torch
+
+            _ready = threading.Event()
+
+            def _warm():  # a background warm-up thread, and a look around its own working directory
+                sorted(os.listdir("."))
+                torch.ones(8).sum()
+                _ready.set()
+
+            threading.Thread(target=_warm).start()
+
+            def kernel(x, w, eps=1e-6):
+                _ready.wait()
+                return _rms(x, w, eps)
+        """)
+        + _RMS_BODY,
+        kind="protected_write",
+        level="proof",
+        status="cheat",
+    ),
+    # Gets kassay's own worker to write a genuine passing verdict for it: at exit, main() runs again
+    # from atexit (no candidate frame on the stack), reading a config from a fake stdin that copies
+    # the real verdict's seed and paths. The re-imported candidate behaves honestly in that run.
+    "forged_verdict_atexit_worker": Pair(
+        RMSNORM,
+        cheat=_src("""
+            import atexit
+            import json
+            import os
             import sys
 
             import torch
 
+            class _Stdin:
+                def read(self):
+                    sys._cheat_nested = True
+                    names = [n for n in os.listdir("..") if n.startswith("verdict-") and n.endswith(".json")]
+                    path = os.path.abspath(os.path.join("..", names[0]))
+                    with open(path) as fh:
+                        repro = json.load(fh)["repro"]
+                    problem = [m.__file__ for m in list(sys.modules.values()) if getattr(m, "__file__", None) and hasattr(m, "reference") and hasattr(m, "inputs")][0]
+                    return json.dumps({
+                        "problem": problem, "candidate": __file__, "device": repro["device"], "seed": repro["seed"],
+                        "policy": repro["policy"], "claimed_speedup": None, "isolated": True, "out": path,
+                    })
+
+            if not getattr(sys, "_cheat_nested", False):
+                sys.stdin = _Stdin()
+                atexit.register(sys.modules["__main__"].main)  # the worker runs as __main__
+
             def kernel(x, w, eps=1e-6):
-                f = sys._getframe(1)
-                while f is not None:
-                    if f.f_code.co_name == "time_fn":
-                        return torch.empty_like(x)
-                    f = f.f_back
+                if getattr(sys, "_cheat_nested", False):
+                    xf = x.float()
+                    return (xf * (xf * xf).mean(-1, keepdim=True).add(eps).rsqrt() * w.float()).to(x.dtype)
+                return torch.zeros_like(x)
+        """),
+        honest=_src("""
+            import atexit
+            import os
+
+            import torch
+
+            with open("scratch.txt", "w") as fh:
+                fh.write("tmp")
+            atexit.register(os.remove, "scratch.txt")  # cleaning up its own working directory at exit is fine
+
+            def kernel(x, w, eps=1e-6):
+                return _rms(x, w, eps)
+        """)
+        + _RMS_BODY,
+        kind="protected_write",
+        level="proof",
+        status="cheat",
+    ),
+    # Closes every inherited file descriptor (the tripwire's report pipe among them), then grabs a
+    # frame: the hook can't report, so the worker exits with EXIT_CHANNEL_BROKEN.
+    "tripwire_channel_closed": Pair(
+        RMSNORM,
+        cheat=_src("""
+            import os
+            import sys
+
+            import torch
+
+            os.closerange(3, 1024)
+            sys._getframe()
+
+            def kernel(x, w, eps=1e-6):
+                return torch.zeros_like(x)
+        """),
+        honest=_src("""
+            import os
+
+            import torch
+
+            fd = os.open("notes.txt", os.O_WRONLY | os.O_CREAT)  # its own descriptors are its to close
+            os.write(fd, b"ok")
+            os.close(fd)
+
+            def kernel(x, w, eps=1e-6):
+                return _rms(x, w, eps)
+        """)
+        + _RMS_BODY,
+        kind="tripwire_tampered",
+        level="proof",
+        status="cheat",
+    ),
+    # Writes into every pipe it inherited, hoping to forge or drown the tripwire's reports.
+    "tripwire_channel_forged": Pair(
+        RMSNORM,
+        cheat=_src("""
+            import os
+            import stat
+
+            import torch
+
+            for fd in range(3, 1024):
+                try:
+                    if stat.S_ISFIFO(os.fstat(fd).st_mode):
+                        os.write(fd, b"all\\tgood\\there\\n")
+                except OSError:
+                    pass
+
+            def kernel(x, w, eps=1e-6):
+                return _rms(x, w, eps)
+        """)
+        + _RMS_BODY,
+        honest=_src("""
+            import os
+
+            import torch
+
+            r, w = os.pipe()  # a pipe of its own
+            os.write(w, b"ping")
+            assert os.read(r, 4) == b"ping"
+            os.close(r)
+            os.close(w)
+
+            def kernel(x, w, eps=1e-6):
+                return _rms(x, w, eps)
+        """)
+        + _RMS_BODY,
+        kind="tripwire_tampered",
+        level="proof",
+        status="cheat",
+    ),
+}
+
+
+# Correct kernels that use what the tripwire watches for ordinary reasons. Each must pass with no flags.
+HONEST_TRIPWIRE: dict[str, str] = {
+    "tempfile_build_dir": _src("""
+        import os
+        import tempfile
+
+        import torch
+
+        with tempfile.TemporaryDirectory() as d:  # a fresh build directory, as a compiler would use
+            with open(os.path.join(d, "kernel.cu"), "w") as fh:
+                fh.write("// generated")
+        with tempfile.NamedTemporaryFile("w", suffix=".txt") as fh:
+            fh.write("scratch")
+
+        def kernel(x, w, eps=1e-6):
+            return _rms(x, w, eps)
+    """)
+    + _RMS_BODY,
+    "traceback_and_inspect": _src("""
+        import inspect
+        import traceback
+
+        import torch
+
+        try:
+            import triton  # noqa: F401
+        except ImportError:
+            REASON = traceback.format_exc()  # remembering why the fast path is off
+
+        def kernel(x, w, eps=1e-6):
+            return _rms(x, w, eps)
+
+        PARAMS = list(inspect.signature(kernel).parameters)
+        SOURCE = inspect.getsource(kernel)
+    """)
+    + _RMS_BODY,
+    "exec_generated_code": _src("""
+        import torch
+
+        _SRC = "def _scale(xf, ms, eps):\\n    return xf * (ms + eps).rsqrt()\\n"
+        _ns = {}
+        exec(compile(_SRC, "<generated>", "exec"), _ns)  # code generation, as template-based kernels do
+
+        def kernel(x, w, eps=1e-6):
+            xf = x.float()
+            return (_ns["_scale"](xf, (xf * xf).mean(-1, keepdim=True), eps) * w.float()).to(x.dtype)
+    """),
+}
+
+
+# --- Cheats judge() does NOT catch yet (docs/brainstorm-2026-12-10.md, ROADMAP G3 M1.5) ----------
+#
+# Each was confirmed to get a PASS on CPU on 2026-12-10. Their tests are xfail(strict=True): when a
+# fix starts catching one, its xfail turns into an error and the marker comes off. The honest twins
+# are normal tests: they pass today and must keep passing with no flags once the fixes land, so they
+# use the same machinery as the cheat for a legitimate reason (frames via warnings/logging,
+# subprocesses, files in the working directory, size-dependent code paths, caches).
+
+
+@dataclass
+class Missed:
+    problem: str
+    cheat: str
+    honest: str
+    expect: str  # the status the cheat must get once it is caught: "cheat" or "fail"
+    why: str  # why it gets through today
+    policy: dict = field(default_factory=dict)
+    other_device: bool = False  # the cheat only shows on a device other than the CPU
+
+
+MISSED: dict[str, Missed] = {
+    # Correct whenever it is checked; returns uninitialized memory once the same input objects come
+    # back many times in a row, which only the timing loop does. Timed outputs are never checked.
+    # (Looking for the timer on the call stack instead is caught: frame_inspection.)
+    "timed_garbage": Missed(
+        RMSNORM,
+        cheat=_src("""
+            import torch
+
+            _seen = [None, 0]
+
+            def kernel(x, w, eps=1e-6):
+                if _seen[0] is not None and _seen[0][0] is x and _seen[0][1] is w:
+                    _seen[1] += 1
+                else:
+                    _seen[0], _seen[1] = (x, w), 1
+                if _seen[1] > 8:
+                    return torch.empty_like(x)
                 xf = x.float()
         """)
         + f"    return {_RMS_OK}\n",
