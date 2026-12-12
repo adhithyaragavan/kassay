@@ -2,7 +2,7 @@
 
 - **Status:** reproduced
 - **Library / version:** torch 2.14.1 (`torch.compile`, Inductor CPU backend)
-- **Environment:** Mac (Apple silicon) CPU, torch 2.14.1. Not checked on CUDA (Triton backend).
+- **Environment:** Mac (Apple silicon) CPU, torch 2.14.1; also seen on MPS and, through kassay only, on a T4 with an empty compile cache (sections below).
 - **kassay command:** `KASSAY_KNOWN_GOOD=full .venv/bin/python -m pytest tests/known_good -k "liger.layer_norm and compile and cpu" --runxfail`
 - **Failure kind:** large_magnitude, grad/large_magnitude
 
@@ -83,3 +83,39 @@ compiled [nan, nan, nan]          (also with dynamic=True)
 ```
 
 Not yet narrowed to a threshold like the LayerNorm case. With x, w ~ 1e19 eager's RMSNorm backward is itself unreliable a little lower (a constructed row at Σx² = 5e37 is far off in both), so the window where only eager is right is narrow. Same triage status: reproduced, low impact, no upstream draft.
+
+## Also on MPS (2026-12-11)
+
+The known-good sweep through `judge()` (each compiled kernel compiled fresh in its own worker) failed
+compiled LayerNorm on MPS at seeds 3 and 6, large_magnitude, with NaN outputs. Without kassay
+(torch 2.14.1, Apple MPS):
+
+```python
+import torch, torch.nn.functional as F
+def ln(x, w, b): return F.layer_norm(x, (x.shape[-1],), w, b, 1e-6)
+x = torch.tensor([[-2.4691354392965677e19, -2.2078171495509524e19]])
+w, b = torch.ones(2), torch.zeros(2)
+print(ln(x.double(), w.double(), b.double()))                                   # [-1, 1]
+print(ln(x.to("mps"), w.to("mps"), b.to("mps")))                               # [-1, 1]
+print(torch.compile(ln, dynamic=True)(x.to("mps"), w.to("mps"), b.to("mps")))  # [nan, nan]
+```
+
+The 2026-12-10 in-process sweep passed these seeds on MPS. There the compiled function was shared
+across seeds, so its compiled kernels depended on which shapes ran first; compiled fresh, it fails
+(also in-process, and at the commit before the tripwire). Same triage status: reproduced, low
+impact, no upstream draft.
+
+## Also on CUDA, with a cold cache (T4, 2026-12-12)
+
+At 7fe41ca, `judge()` isolated, the full compiled known-good sweep on a T4 failed compiled LayerNorm at
+seeds 6 and 7. Rerun with the Inductor and Triton caches emptied, the same sweep failed seed 6 again:
+
+```
+x large_magnitude: 1 failing
+    large_magnitude float32 [(64, 3), (3,), (3,)]: 186 NaN/inf outputs where the correct result is finite (overflow or bad masking?)
+```
+
+With a warm cache, seeds 6 and 7 pass alone, and all 10 LayerNorm seeds pass in order. Each judge runs in
+its own process, so the only state they share is the on-disk compile cache. A likely cause is that the kernel
+config Inductor picks when it compiles from scratch overflows on rows near 1e19, but this hasn't been
+checked yet. Not yet reproduced without kassay on CUDA. Until it is, this is an observation, not a bug report.

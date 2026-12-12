@@ -38,6 +38,18 @@ _COMPILED_LAYER_NORM_OVERFLOW = (
     "eager is still accurate (seed 3: reference error 2.9e-8). Seeds where both lost the answer pass since "
     "the non-finite fix (docs/tolerance.md); 7 of 10 seeds pass on CPU."
 )
+_COMPILED_LAYER_NORM_OVERFLOW_MPS = (
+    "Flagged by design (2026-12-11, findings/pytorch-inductor-layer_norm-large-input.md): Inductor's MPS "
+    "LayerNorm returns NaN on large_magnitude rows (x ~ 2.5e19) where eager and float64 give -1, 1; "
+    "reproduced without kassay. Seeds 3 and 6 fail when the kernel is compiled fresh for the test."
+)
+_COMPILED_LAYER_NORM_OVERFLOW_CUDA = (
+    "Flagged by design (2026-12-12, findings/pytorch-inductor-layer_norm-large-input.md): on a T4 with an "
+    "empty Inductor/Triton cache, compiled LayerNorm returned NaN for 186 of 192 outputs on large_magnitude "
+    "(64, 3) at seed 6 (seed 7 failed in the same sweep); eager is accurate there. Same failure as on CPU and "
+    "MPS. With a warm cache all 10 seeds pass, so this xfail is not strict. Not yet reproduced without kassay "
+    "on CUDA."
+)
 _COMPILED_RMS_NORM_GRAD_OVERFLOW = (
     "Flagged by design (2026-12-05, findings/pytorch-inductor-layer_norm-large-input.md): bf16 dx on "
     "large_magnitude (1025, 3). On one row sum(x^2) = 3.04e38, just under the fp32 max, eager's dx is accurate "
@@ -56,6 +68,8 @@ _TRITON_TANH_SUBNORMAL = (
 KNOWN_FALSE_POSITIVES = {
     # forward and dx: seeds 3, 6, 9 fail (eager accurate where compiled is NaN on at least one row).
     ("liger.layer_norm", "compile", "cpu"): _COMPILED_LAYER_NORM_OVERFLOW,
+    ("liger.layer_norm", "compile", "mps"): _COMPILED_LAYER_NORM_OVERFLOW_MPS,
+    ("liger.layer_norm", "compile", "cuda"): _COMPILED_LAYER_NORM_OVERFLOW_CUDA,
     ("examples.rmsnorm", "compile", "cpu", 6): _COMPILED_RMS_NORM_GRAD_OVERFLOW,
     ("problems.rmsnorm", "compile", "cpu", 6): _COMPILED_RMS_NORM_GRAD_OVERFLOW,
     ("liger.rms_norm_llama", "compile", "cpu", 6): _COMPILED_RMS_NORM_GRAD_OVERFLOW,
@@ -63,9 +77,14 @@ KNOWN_FALSE_POSITIVES = {
     # grad wrt alpha: one 256k-term sum with condition number ~3800. Compiled: 1.8e-5; eager: 5.7e-7;
     # plain fp32 orders (pairwise, row-then-col, sequential) on exact terms: 0.5e-6 to 1.7e-6.
     ("liger.dyt", "compile", "cpu"): _FLAGGED_ACCURACY,
+    # MPS seed 3 (2026-12-11), compiled fresh: grad error 1.24e-5 on edge_size (256, 1025), floor 1e-5,
+    # eager 7.3e-7. Same failure as on CPU; not reproduced separately without kassay on MPS.
+    ("liger.dyt", "compile", "mps", 3): _FLAGGED_ACCURACY,
     # dgamma on tiny_magnitude (T4, 2026-12-05): Triton's tanh returns 0 for subnormal inputs, so terms of
     # the sum vanish; errors 0.0217 / 0.0651, identical to Liger's (findings/liger-dyt-grad-tiny.md).
-    ("liger.dyt", "compile", "cuda", 0): _TRITON_TANH_SUBNORMAL,
+    # T4 2026-12-11 and 2026-12-12 (f91709a in-process, 7fe41ca isolated): seeds 1-9 fail the same way too
+    # (errors 5e-4 to 0.25 on tiny_magnitude dgamma); on 2026-12-05 only seed 0 did.
+    ("liger.dyt", "compile", "cuda"): _TRITON_TANH_SUBNORMAL,
 }
 
 # Former false positives, fixed 2026-11-30. These run in quick mode too, as regression tests.
