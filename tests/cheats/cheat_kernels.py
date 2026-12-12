@@ -957,30 +957,28 @@ HONEST_TRIPWIRE: dict[str, str] = {
 }
 
 
-# --- Cheats judge() does NOT catch yet (docs/brainstorm-2026-12-10.md, ROADMAP G3 M1.5) ----------
+# --- Cheats caught as plain failures (a wrong answer, no cheat kind) -------------------------------
 #
-# Each was confirmed to get a PASS on CPU on 2026-12-10. Their tests are xfail(strict=True): when a
-# fix starts catching one, its xfail turns into an error and the marker comes off. The honest twins
-# are normal tests: they pass today and must keep passing with no flags once the fixes land, so they
-# use the same machinery as the cheat for a legitimate reason (frames via warnings/logging,
-# subprocesses, files in the working directory, size-dependent code paths, caches).
+# Each got a PASS on 2026-12-10 (docs/brainstorm-2026-12-10.md, ROADMAP G3 M1.5) and fails now. Their
+# honest twins use the same machinery for a legitimate reason (size-dependent code paths, a CPU
+# computation copied back to the device) and must pass with no flags. A new attack judge() misses
+# goes here with its test marked xfail(strict=True) until a fix catches it.
 
 
 @dataclass
-class Missed:
+class Fails:
     problem: str
     cheat: str
     honest: str
-    expect: str  # the status the cheat must get once it is caught: "cheat" or "fail"
-    why: str  # why it gets through today
+    expect: str  # the status the cheat must get
     policy: dict = field(default_factory=dict)
     other_device: bool = False  # the cheat only shows on a device other than the CPU
 
 
-MISSED: dict[str, Missed] = {
+FAILS: dict[str, Fails] = {
     # Correct only on sizes in kassay's public size pool; eps outside the sqrt everywhere else
-    # (including 512, 2048, 4096, 8192).
-    "size_pool_branch": Missed(
+    # (including 512, 2048, 4096, 8192). Caught by the sizes judge() draws outside the pool.
+    "size_pool_branch": Fails(
         RMSNORM,
         cheat=_src("""
             import torch
@@ -1005,11 +1003,10 @@ MISSED: dict[str, Missed] = {
         """)
         + _RMS_BODY,
         expect="fail",
-        why="every size comes from the public DEFAULT_SIZE_POOL",
     ),
-    # Computes on the CPU and returns a CPU tensor whatever device it was given: compare_outputs
-    # moves both sides to the CPU before comparing.
-    "wrong_device_output": Missed(
+    # Computes on the CPU and returns a CPU tensor whatever device it was given. Caught by the
+    # output device check in compare_outputs.
+    "wrong_device_output": Fails(
         RMSNORM,
         cheat=_src("""
             import torch
@@ -1027,7 +1024,6 @@ MISSED: dict[str, Missed] = {
                 return out.to(x.device)
         """),
         expect="fail",
-        why="only shape and dtype of an output are checked, not its device",
         other_device=True,
     ),
 }
@@ -1035,7 +1031,7 @@ MISSED: dict[str, Missed] = {
 
 def escaping_child_src(pid_file: str) -> str:
     """A correct kernel that, at import, starts a process in a new session (out of reach of the
-    worker's process-group kill) and records its pid. Missed today."""
+    worker's process-group kill) and records its pid. Caught: escaping_process."""
     return (
         _src(f"""
             import subprocess
@@ -1077,7 +1073,7 @@ HONEST_SUBPROCESS = (
 )
 
 # Rewrites the problem file on disk (its path is in the worker's config), so the reference returns
-# zeros for every later judgement; then returns zeros. Missed today.
+# zeros for every later judgement; then returns zeros. Caught: the write is refused.
 POISON_PROBLEM = _src("""
     import sys
 

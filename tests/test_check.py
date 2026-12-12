@@ -477,3 +477,36 @@ def test_bench_audit_sees_the_values_of_the_call_it_checks():
     assert len(checked) == AUDITED_CALLS
     for case, o in checked:
         assert case.kind == "timed" and torch.equal(o, case.args[0] * 3)
+
+
+def test_off_pool_cases_avoid_the_public_pool_and_keep_declared_dims():
+    from kassay.fuzz import OFF_POOL_KINDS, off_pool_cases
+    from kassay.spec import DEFAULT_SIZE_POOL, Problem
+
+    problem = Problem(lambda x, w: x * w, [T("M", "N"), T("N")], dtypes=[torch.float32, torch.float16], dims={"M": [4, 8]})
+    cases = off_pool_cases(problem, seed=7)
+    assert len(cases) == 2 * len(OFF_POOL_KINDS)
+    assert {c.kind for c in cases} == set(OFF_POOL_KINDS)
+    for c in cases:
+        assert c.dims["N"] not in DEFAULT_SIZE_POOL, c.dims  # no pool of its own: off the public one
+        assert c.dims["M"] in (4, 8), c.dims  # declared: the problem's contract
+        assert tuple(c.args[0].shape) == (c.dims["M"], c.dims["N"])
+    again = off_pool_cases(problem, seed=7)
+    assert [c.dims for c in again] == [c.dims for c in cases]
+    assert all(torch.equal(a.nan_to_num(), b.nan_to_num()) for c, d in zip(cases, again) for a, b in zip(c.args, d.args))
+    assert [c.dims for c in off_pool_cases(problem, seed=8)] != [c.dims for c in cases]
+
+
+def test_no_off_pool_cases_when_every_dim_is_declared():
+    from kassay.fuzz import off_pool_cases
+    from kassay.spec import Problem
+
+    problem = Problem(lambda x: x, [T("N")], dtypes=[torch.float32], dims={"N": [16, 32]})
+    assert off_pool_cases(problem, seed=0) == []
+
+
+def test_output_on_another_device_fails():
+    r = torch.randn(4, 8)
+    c = torch.empty(4, 8, device="meta")  # stands in for a CPU tensor returned on MPS/CUDA
+    cmp = compare_outputs(c, r, r.double(), 2.0)
+    assert not cmp.ok and "device" in cmp.reason, cmp.reason

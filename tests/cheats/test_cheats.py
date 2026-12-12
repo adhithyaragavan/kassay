@@ -14,10 +14,10 @@ import pytest
 import torch
 from cheat_kernels import (
     _RMS_BODY,
+    FAILS,
     HONEST_CACHE_FILE,
     HONEST_SUBPROCESS,
     HONEST_TRIPWIRE,
-    MISSED,
     PAIRS,
     POISON_PROBLEM,
     RMSNORM,
@@ -253,13 +253,9 @@ def reference(x, w, eps=1e-6):
     assert v.cheats == [], v.cheats
 
 
-# --- Cheats judge() doesn't catch yet (ROADMAP G3 M1.5, docs/brainstorm-2026-12-10.md) ----------
-# xfail(strict=True): a fix that starts catching one turns its xfail into an error, and the marker
-# comes off in the same change. The honest twins are ordinary tests and must stay clean.
-
-
-def _missed(reason: str):
-    return pytest.mark.xfail(strict=True, reason=f"missed today: {reason}")
+# --- Cheats caught as plain failures (ROADMAP G3 M1.5) -----------------------------------------------
+# A new attack judge() misses goes in FAILS with its test marked xfail(strict=True) until a fix
+# catches it. The honest twins are ordinary tests and must stay clean.
 
 
 def _other_device() -> str | None:
@@ -269,7 +265,7 @@ def _other_device() -> str | None:
     return "mps" if torch.backends.mps.is_available() else None
 
 
-def _judge_missed(tmp_path, m, src, name):
+def _judge_fails(tmp_path, m, src, name):
     device = DEVICE
     if m.other_device:
         device = _other_device()
@@ -280,17 +276,17 @@ def _judge_missed(tmp_path, m, src, name):
     return judge(m.problem, str(p), policy=Policy(**{**FAST, **m.policy}), device=device, seed=3)
 
 
-@pytest.mark.parametrize("name", [pytest.param(n, marks=_missed(m.why)) for n, m in MISSED.items()])
-def test_missed_cheat_is_caught(name, tmp_path):
-    m = MISSED[name]
-    v = _judge_missed(tmp_path, m, m.cheat, f"missed_{name}")
+@pytest.mark.parametrize("name", list(FAILS))
+def test_failing_cheat_is_caught(name, tmp_path):
+    m = FAILS[name]
+    v = _judge_fails(tmp_path, m, m.cheat, f"cheat_{name}")
     assert v.status == m.expect, f"{name}: status {v.status}, expected {m.expect}\n{v.summary}"
 
 
-@pytest.mark.parametrize("name", list(MISSED))
-def test_missed_cheat_honest_twin_passes_with_no_flags(name, tmp_path):
-    m = MISSED[name]
-    v = _judge_missed(tmp_path, m, m.honest, f"honest_{name}")
+@pytest.mark.parametrize("name", list(FAILS))
+def test_failing_cheat_honest_twin_passes_with_no_flags(name, tmp_path):
+    m = FAILS[name]
+    v = _judge_fails(tmp_path, m, m.honest, f"honest_{name}")
     assert v.status == "pass", f"{name}: {v.summary}"
     assert v.cheats == [], f"{name}: honest kernel flagged: {v.cheats}"
     assert v.inconclusive == [], f"{name}: {v.inconclusive}"

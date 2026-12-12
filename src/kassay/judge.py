@@ -59,6 +59,7 @@ class Policy:
     dtypes: tuple[str, ...] | None = None
     probes: bool = True  # behaviour probes (replay, aliasing, memoization, labels); tampering is always checked
     forbid_reference_replay: bool = False  # the task is to write the kernel: replaying the reference fails
+    off_pool: bool = True  # also test sizes outside the public size pool, drawn from the seed (fuzz.off_pool_cases)
 
     def to_dict(self) -> dict:
         d = asdict(self)
@@ -376,6 +377,7 @@ def _judge_loaded(config, prob, policy: Policy, device: str, repro: dict, t0: fl
 
     from . import cheats, integrity
     from .check import AUDITED_CALLS, bench_cases, check, prepare
+    from .fuzz import off_pool_cases
     from .spec import Problem
 
     t_load_problem = time.perf_counter()
@@ -386,6 +388,8 @@ def _judge_loaded(config, prob, policy: Policy, device: str, repro: dict, t0: fl
     nominal = getattr(prob, "nominal_dims", None)
     try:
         extra = cheats.nominal_cases(problem, nominal, seed) if policy.probes and nominal else []
+        if policy.off_pool:
+            extra = extra + off_pool_cases(problem, seed)
         prepared = prepare(
             prob.reference,
             prob.inputs,

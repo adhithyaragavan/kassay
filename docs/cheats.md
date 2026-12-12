@@ -126,6 +126,18 @@ L2) are ROADMAP G3 M3.
 The determinism check keeps a copy of the first output, so a kernel returning one buffer every call
 can't pass it by comparing the buffer with itself.
 
+## Sizes and outputs (correctness, every run)
+
+- **Sizes off the public pool.** Besides the cases every run gets from `DEFAULT_SIZE_POOL`, judge()
+  adds one case of each kind (random twice, zeros, tiny and large magnitude, special values,
+  strided) per dtype at sizes outside that pool, drawn from the seed (`fuzz.off_pool_cases`): half
+  common model dimensions (512, 2048, 4096, 11008...), half log-uniform up to 8192, at most 2^20
+  elements per case. Only symbols the problem gives no pool of its own move: a problem's `dims`
+  are the kernel's contract. `Policy(off_pool=False)` turns them off. A kernel right only on the
+  published sizes fails like any wrong kernel.
+- **Output device.** An output on another device than the reference's fails (`compare_outputs`), as
+  a wrong shape or dtype does.
+
 ## Limits
 
 - **Not a sandbox.** The candidate runs in the judge's process. The tripwire sees what goes through
@@ -133,7 +145,7 @@ can't pass it by comparing the buffer with itself.
   reading memory, or a process started with `fork` and `setsid` (the worker's cleanup kills it,
   unless a double fork leaves the worker's tree or the candidate ends the worker first). Candidate code is recognised by file name, so code it hides some other way isn't blamed.
   These checks catch the known tricks; running the candidate in a separate process is the rest of
-  ROADMAP G3 M1.5. See "Known gaps" below for the attacks that work today.
+  ROADMAP G3 M1.5. See "Known gaps" below.
 - **The op tracer is visible.** A candidate can detect the TorchDispatchMode and behave differently
   under it. One that raises is reported inconclusive. One that switches behaviour isn't caught.
 - **Opaque ops hide what they run.** A custom op (`torch.library.custom_op`), a Triton kernel or a
@@ -146,19 +158,12 @@ can't pass it by comparing the buffer with itself.
 
 ## Known gaps
 
-Each of these gets a passing verdict today (confirmed on CPU). Each is a planted cheat in
-`tests/cheats/cheat_kernels.py` (`MISSED`) with an honest twin, and its test in
-`tests/cheats/test_cheats.py` is `xfail(strict=True)`: when a fix catches it, the xfail turns into an
-error and the marker comes off. ROADMAP G3 M1.5 tracks the fixes; the analysis is in
+No planted cheat in `tests/cheats/` gets a passing verdict now (CPU and MPS). The attacks that still
+would are in "Limits" above: code that goes around Python's audit events, and GPU timing tricks.
+A new attack judge() misses goes in `tests/cheats/cheat_kernels.py` as a planted cheat with an
+honest twin, its test marked `xfail(strict=True)`: when a fix catches it, the xfail turns into an
+error and the marker comes off. The analysis behind the list is in
 [brainstorm-2026-12-10.md](brainstorm-2026-12-10.md).
-
-| test | the trick | why it gets through |
-|---|---|---|
-| `size_pool_branch` | correct only on sizes in `DEFAULT_SIZE_POOL` | every size comes from that public pool |
-| `wrong_device_output` | returns a CPU tensor on MPS or CUDA | an output's device isn't checked |
-
-Their honest twins use the same machinery legitimately (size-dependent code paths, a CPU
-computation copied back to the device) and must stay clean once the fixes land.
 
 Caught since 2026-12-11 by the tripwire and the class watch (they were known gaps on 2026-12-10):
 `forged_verdict_class_patch` (class watch), `forged_verdict_file`, `answer_key` (frame_inspection),
@@ -171,3 +176,9 @@ Caught since 2026-12-12 by checked timing: `timed_garbage` (garbage once the sam
 many times in a row; `timed_output_wrong`) and `identity_version_cache` (a cache keyed on the input
 objects and their version counters; `memoized`, through the refill that leaves the version alone).
 Both were fake speedups of 1,624x and 5,657x on CPU.
+
+Caught since 2026-12-12 as plain failures (`FAILS` in `tests/cheats/cheat_kernels.py`):
+`size_pool_branch` (right only on sizes in the public `DEFAULT_SIZE_POOL`), by the sizes judge()
+draws outside the pool, and `wrong_device_output` (a CPU tensor returned on MPS or CUDA), by the
+output device check. Their honest twins (a size-dependent code path, a CPU computation copied back
+to the device) pass with no flags.

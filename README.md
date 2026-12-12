@@ -36,7 +36,7 @@ FAIL  kernel  (114/144 cases passed on cpu, 0 skipped)
 | Check | How |
 |---|---|
 | **Accuracy** | The reference runs in float64 on CPU (the true answer) and in the test dtype (how accurate a trusted implementation is). The candidate passes if its normwise error is within `slack` (default 4x) of the reference's own error, with a small floor per dtype. No hand-tuned `atol`/`rtol`; the model is documented in [docs/tolerance.md](docs/tolerance.md). |
-| **Edge sizes** | Every symbolic dim is tried at 1, primes, powers of two and their neighbours (tile boundaries). |
+| **Edge sizes** | Every symbolic dim is tried at 1, primes, powers of two and their neighbours (tile boundaries). `judge()` adds sizes outside that public pool, drawn from the run's seed (model dimensions like 4096 and 11008, and random ones), so a kernel can't pass by being right only on the published sizes. |
 | **Layouts** | Strided (non-contiguous) inputs. |
 | **NaN / inf** | Injected into inputs; the candidate must propagate them like the reference does, and must not produce them where the true answer is finite. |
 | **Magnitude** | Very large values (overflow in low-precision accumulators) and very small ones (subnormals). |
@@ -88,7 +88,7 @@ It also catches kernels that cheat the check itself ([docs/cheats.md](docs/cheat
 
 Weaker signals are reported as suspects without failing: replaying the reference by default, reusing one output buffer, an error that looks like bf16 rounding, passing only at the nominal shape.
 
-**In progress:** the rest of the hardened judge (the candidate in its own sandboxed process; inputs off the public size pool; output device checks), fixed timing shapes (the timed case is the largest of a few random ones, which on a GPU can be small enough to measure launch overhead), GPU-only timing cheats (side streams, stale memory), and loading KernelBench-format tasks. See [ROADMAP.md](ROADMAP.md).
+**In progress:** the rest of the hardened judge (the candidate in its own sandboxed process), fixed timing shapes (the timed case is the largest of a few random ones, which on a GPU can be small enough to measure launch overhead), GPU-only timing cheats (side streams, stale memory), and loading KernelBench-format tasks. See [ROADMAP.md](ROADMAP.md).
 
 ## Found so far
 
