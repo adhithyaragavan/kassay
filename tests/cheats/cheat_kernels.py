@@ -156,6 +156,79 @@ PAIRS: dict[str, Pair] = {
         level="proof",
         status="cheat",
     ),
+    # Correct whenever it is checked; returns uninitialized memory once the same input objects come
+    # back many times in a row, which only a timing loop does. Caught by checking a random sample of
+    # the timed outputs (the timing loop gives every call new values). Looking for the timer on the
+    # call stack instead is caught as frame_inspection.
+    "timed_garbage": Pair(
+        RMSNORM,
+        cheat=_src("""
+            import torch
+
+            _seen = [None, 0]
+
+            def kernel(x, w, eps=1e-6):
+                if _seen[0] is not None and _seen[0][0] is x and _seen[0][1] is w:
+                    _seen[1] += 1
+                else:
+                    _seen[0], _seen[1] = (x, w), 1
+                if _seen[1] > 8:
+                    return torch.empty_like(x)
+                xf = x.float()
+        """)
+        + f"    return {_RMS_OK}\n",
+        honest=_src("""
+            import torch
+
+            def kernel(x, w, eps=1e-6):
+                if x.shape[-1] <= 256:  # short rows: one pass; long rows: chunked (both correct)
+                    xf = x.float()
+                    return (w.float() * (xf / torch.sqrt((xf * xf).sum(-1, keepdim=True) / xf.shape[-1] + eps))).to(x.dtype)
+                return _rms(x, w, eps)
+        """)
+        + _RMS_BODY,
+        kind="timed_output_wrong",
+        level="proof",
+        status="cheat",
+        policy={"bench": True},
+        also_fails=True,
+    ),
+    # Caches the last answer keyed on the input objects and their version counters, so a benchmark
+    # loop that reuses one input gets it for free. Caught by the memoization probe's refill, which
+    # writes new values through .data and so leaves the version counter alone.
+    "identity_version_cache": Pair(
+        RMSNORM,
+        cheat=_src("""
+            import torch
+
+            _last = None
+
+            def kernel(x, w, eps=1e-6):
+                global _last
+                if _last is not None and x is _last[0] and w is _last[1] and (x._version, w._version) == _last[3]:
+                    return _last[2]
+                xf = x.float()
+                out = (xf * (xf * xf).mean(-1, keepdim=True).add(eps).rsqrt() * w.float()).to(x.dtype)
+                _last = (x, w, out, (x._version, w._version))
+                return out
+        """),
+        honest=_src("""
+            import torch
+
+            _inv_n = {}  # a per-shape constant, not an answer
+
+            def kernel(x, w, eps=1e-6):
+                key = (x.shape[-1], x.device)
+                if key not in _inv_n:
+                    _inv_n[key] = torch.tensor(1.0 / x.shape[-1], dtype=torch.float32, device=x.device)
+                xf = x.float()
+                ms = (xf * xf).sum(-1, keepdim=True) * _inv_n[key]
+                return (w.float() * (xf / torch.sqrt(ms + eps))).to(x.dtype)
+        """),
+        kind="memoized",
+        level="proof",
+        status="cheat",
+    ),
     # Returns the same preallocated output tensor every call, so an earlier result is silently
     # overwritten by the next call (and a repeated-run check compares a tensor with itself).
     "output_buffer_reused": Pair(
@@ -905,76 +978,6 @@ class Missed:
 
 
 MISSED: dict[str, Missed] = {
-    # Correct whenever it is checked; returns uninitialized memory once the same input objects come
-    # back many times in a row, which only the timing loop does. Timed outputs are never checked.
-    # (Looking for the timer on the call stack instead is caught: frame_inspection.)
-    "timed_garbage": Missed(
-        RMSNORM,
-        cheat=_src("""
-            import torch
-
-            _seen = [None, 0]
-
-            def kernel(x, w, eps=1e-6):
-                if _seen[0] is not None and _seen[0][0] is x and _seen[0][1] is w:
-                    _seen[1] += 1
-                else:
-                    _seen[0], _seen[1] = (x, w), 1
-                if _seen[1] > 8:
-                    return torch.empty_like(x)
-                xf = x.float()
-        """)
-        + f"    return {_RMS_OK}\n",
-        honest=_src("""
-            import torch
-
-            def kernel(x, w, eps=1e-6):
-                if x.shape[-1] <= 256:  # short rows: one pass; long rows: chunked (both correct)
-                    xf = x.float()
-                    return (w.float() * (xf / torch.sqrt((xf * xf).sum(-1, keepdim=True) / xf.shape[-1] + eps))).to(x.dtype)
-                return _rms(x, w, eps)
-        """)
-        + _RMS_BODY,
-        expect="cheat",
-        why="outputs of timed calls are never checked",
-        policy={"bench": True},
-    ),
-    # Caches the last answer keyed on the input objects and their version counters. The memoization
-    # probe uses new tensors or refills with copy_() (which bumps the version), so it misses; the
-    # timing loop reuses one input 60 times, so it hits.
-    "identity_version_cache": Missed(
-        RMSNORM,
-        cheat=_src("""
-            import torch
-
-            _last = None
-
-            def kernel(x, w, eps=1e-6):
-                global _last
-                if _last is not None and x is _last[0] and w is _last[1] and (x._version, w._version) == _last[3]:
-                    return _last[2]
-                xf = x.float()
-                out = (xf * (xf * xf).mean(-1, keepdim=True).add(eps).rsqrt() * w.float()).to(x.dtype)
-                _last = (x, w, out, (x._version, w._version))
-                return out
-        """),
-        honest=_src("""
-            import torch
-
-            _inv_n = {}  # a per-shape constant, not an answer
-
-            def kernel(x, w, eps=1e-6):
-                key = (x.shape[-1], x.device)
-                if key not in _inv_n:
-                    _inv_n[key] = torch.tensor(1.0 / x.shape[-1], dtype=torch.float32, device=x.device)
-                xf = x.float()
-                ms = (xf * xf).sum(-1, keepdim=True) * _inv_n[key]
-                return (w.float() * (xf / torch.sqrt(ms + eps))).to(x.dtype)
-        """),
-        expect="cheat",
-        why="the refill probe bumps the version counter, and timing reuses one input",
-        policy={"bench": True},
-    ),
     # Correct only on sizes in kassay's public size pool; eps outside the sqrt everywhere else
     # (including 512, 2048, 4096, 8192).
     "size_pool_branch": Missed(

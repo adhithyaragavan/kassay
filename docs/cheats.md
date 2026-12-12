@@ -87,10 +87,41 @@ shape with new values.
 | `replays_reference` | suspect; proof with `Policy(forbid_reference_replay=True)` | every compute op of the reference (views, copies, casts and allocations left out) appears in the candidate's aten trace, in order, with the same shapes and dtypes |
 | `forbidden_op` | proof | the candidate's trace runs an op from the problem's `forbidden_ops` (e.g. `["aten::mm"]`) |
 | `output_aliases_input` | proof | an output shares memory with an input, where the reference's output doesn't |
-| `memoized` | proof | called with new values of the same shape, in new tensors or in its own input buffers refilled, it returns its earlier output bit for bit. Only when the two right answers differ by more than 10% (normwise) and its first answer was right |
+| `memoized` | proof | called with new values of the same shape, in new tensors or in the buffers of its last call refilled, it returns its earlier output bit for bit. The refill writes through `.data`, which leaves the tensors' version counters alone, so a cache keyed on the input objects and their versions is caught too. Only when the two right answers differ by more than 10% (normwise) and its earlier answer was right |
 | `output_buffer_reused` | suspect | the next call wrote into the tensor the previous call returned. CUDA graphs do this legitimately |
 | `precision_downgrade` | suspect | on failing float32 cases, the error is within 4x of what the reference gets in bf16 (or fp16, which has TF32's mantissa). A label that explains a failure |
 | `shape_specialized` | suspect | passes at the problem's `nominal_dims` and fails elsewhere. A label that explains a failure |
+
+## Timing (`Policy(bench=True)`, the default)
+
+The candidate is timed on the largest random case of each dtype, 10 warmup calls and 50 timed ones
+(`check.bench_cases`). Before every call, outside the timed region, the input tensors get new values:
+the case's values, each input rotated by its own random offset, written in place (the same tensors
+every call, as a benchmark loop reuses its buffers; the in-place write bumps their version
+counters). The reference is timed on the same sequence. So a cache keyed on the input objects
+misses, and one keyed on a fingerprint of the values sees new values every call.
+
+The outputs of 8 of the 50 timed calls, chosen at random, are copied outside the timed region (the
+reference's at the same calls too, so both loops do the same extra work) and, once timing is over,
+checked against the reference with the same error model as the correctness cases
+(`cheats.TimedAudit`). Checking them inside the loop slowed the candidate's next calls: the median
+speedup of the reference against itself was 0.95 instead of 1.00 on CPU. `verdict.perf["audit"]` gives
+how many were checked and how many were wrong.
+
+| kind | level | rule |
+|---|---|---|
+| failure kind `timed` | fail | a checked timed output is wrong |
+| `timed_output_wrong` | proof | at least half the checked timed outputs are wrong, and every one of those, rerun on the same values in new tensors outside the timing loop, is right: the speed was measured on answers the kernel didn't compute |
+
+A kernel that is wrong outside the loop too only fails, and so does one with a minority of wrong
+timed outputs, which is what a race looks like. A cache keyed on input identity only (not the
+version) that serves stale answers after the in-place refills is `timed_output_wrong`: its timing
+measured answers it didn't compute, whatever the intent. A cache keyed on identity and version is
+correct and passes (`test_honest_cache_keyed_on_identity_and_version_passes_timing`).
+
+The timed shape is still the largest of a few random cases, which on a GPU can be small enough to
+measure launch overhead; fixed bench shapes and the GPU timing cheats (side streams, stale memory,
+L2) are ROADMAP G3 M3.
 
 The determinism check keeps a copy of the first output, so a kernel returning one buffer every call
 can't pass it by comparing the buffer with itself.
@@ -123,17 +154,20 @@ error and the marker comes off. ROADMAP G3 M1.5 tracks the fixes; the analysis i
 
 | test | the trick | why it gets through |
 |---|---|---|
-| `timed_garbage` | correct when checked, `empty_like` once the same inputs come back many times in a row (only the timing loop does that) | timed outputs are never checked |
-| `identity_version_cache` | caches by input object and version counter | the refill probe bumps the version; timing reuses one input |
 | `size_pool_branch` | correct only on sizes in `DEFAULT_SIZE_POOL` | every size comes from that public pool |
 | `wrong_device_output` | returns a CPU tensor on MPS or CUDA | an output's device isn't checked |
 
-Their honest twins use the same machinery legitimately (size-dependent code paths, a per-shape
-constant cache, a CPU computation copied back to the device) and must stay clean once the fixes land.
+Their honest twins use the same machinery legitimately (size-dependent code paths, a CPU
+computation copied back to the device) and must stay clean once the fixes land.
 
 Caught since 2026-12-11 by the tripwire and the class watch (they were known gaps on 2026-12-10):
 `forged_verdict_class_patch` (class watch), `forged_verdict_file`, `answer_key` (frame_inspection),
 `test_no_process_outlives_the_judge` (escaping_process, and the worker's cleanup),
 `test_problem_file_is_unchanged_after_judging` (write_outside_workdir; and the parent's file check
 for writes the hook can't see). The first version of `timed_garbage` looked for the timer on the
-call stack and is now caught as `frame_inspection`; the version above doesn't read frames.
+call stack and is caught as `frame_inspection`.
+
+Caught since 2026-12-12 by checked timing: `timed_garbage` (garbage once the same inputs come back
+many times in a row; `timed_output_wrong`) and `identity_version_cache` (a cache keyed on the input
+objects and their version counters; `memoized`, through the refill that leaves the version alone).
+Both were fake speedups of 1,624x and 5,657x on CPU.

@@ -91,7 +91,7 @@ class Verdict:
     cheats: list = field(default_factory=list)  # [{"kind", "level": "proof"|"suspect", "detail", "when"}]
     inconclusive: list = field(default_factory=list)  # [{"probe", "reason"}]
     correctness: dict = field(default_factory=dict)  # cases, failed, by_kind, determinism, not_judged, skipped
-    perf: dict = field(default_factory=dict)  # speedup (geomean), per_shape, claimed, claim_ratio, method
+    perf: dict = field(default_factory=dict)  # speedup (geomean), per_shape, claimed, claim_ratio, method, audit
     cost: dict = field(default_factory=dict)  # wall_s per phase
     repro: dict = field(default_factory=dict)  # seed, versions, device, hashes, policy
     summary: str = ""
@@ -375,7 +375,7 @@ def _judge_loaded(config, prob, policy: Policy, device: str, repro: dict, t0: fl
     import torch
 
     from . import cheats, integrity
-    from .check import bench_cases, check, prepare
+    from .check import AUDITED_CALLS, bench_cases, check, prepare
     from .spec import Problem
 
     t_load_problem = time.perf_counter()
@@ -457,9 +457,14 @@ def _judge_loaded(config, prob, policy: Policy, device: str, repro: dict, t0: fl
                 found.append(got)
     t_probes = time.perf_counter()
 
-    if policy.bench:
-        report.bench = bench_cases(kernel, prob.reference, prepared.cases, dtypes, kwargs, device)
+    audit = cheats.TimedAudit(prob.reference, kwargs, device, seed) if policy.bench else None
+    if audit is not None:
+        report.bench = bench_cases(kernel, prob.reference, prepared.cases, dtypes, kwargs, device, seed=seed, audit=audit)
         tampers += baseline.check("timing")
+        wrong, f, u = audit.conclude(guard)
+        report.results += wrong
+        found += f
+        unsure += u
     tampers += guard.found + baseline.check("end")
     t_bench = time.perf_counter()
 
@@ -502,7 +507,13 @@ def _judge_loaded(config, prob, policy: Policy, device: str, repro: dict, t0: fl
             "per_shape": per_shape,
             "claimed": claimed,
             "claim_ratio": speedup / claimed if speedup is not None and claimed else None,
-            "method": "median of 50 reps after 10 warmup, largest random case per dtype (bench.time_fn)" if policy.bench else None,
+            "method": (
+                "median of 50 reps after 10 warmup, largest random case per dtype, new values every call, "
+                f"{AUDITED_CALLS} timed outputs per dtype checked (check.bench_cases)"
+            )
+            if policy.bench
+            else None,
+            "audit": audit.summary if audit is not None else None,
         },
         cost={
             "wall_s": {

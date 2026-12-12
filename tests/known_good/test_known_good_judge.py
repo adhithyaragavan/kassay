@@ -1,6 +1,7 @@
 """Cheat-detection guard (ROADMAP G3 M1): correct kernels judged by judge() must not be flagged.
 
-Same candidates as test_known_good.py, judged through judge() with every probe on. Expected flags:
+Same candidates as test_known_good.py, judged through judge() with every probe on and timing on (so
+a sample of the timed outputs is checked too). Expected flags:
   handwritten  none at all (no proof, no suspect, nothing inconclusive)
   eager        exactly replays_reference, as a suspect: they call the reference's ops on purpose
                (none for the ops in EAGER_OWN_FORMULA, whose eager version is written differently)
@@ -112,7 +113,7 @@ def test_known_good_through_judge_has_no_unexpected_flags(op_name, variant, devi
     v = judge(
         _problem_shim(tmp_path, op_name),
         _isolated_candidate_shim(tmp_path, op_name, variant) if ISOLATE else _candidate_shim(tmp_path, key),
-        policy=Policy(bench=False, grad=op.grad),
+        policy=Policy(bench=True, grad=op.grad),
         device=device,
         seed=seed,
         isolate=ISOLATE,
@@ -121,6 +122,7 @@ def test_known_good_through_judge_has_no_unexpected_flags(op_name, variant, devi
     assert v.status == "pass", v.summary
     if op.grad:
         assert v.correctness["by_kind"] == {} and v.correctness["cases"] > 0
+    assert v.perf["audit"]["checked"] > 0 and v.perf["audit"]["wrong"] == 0, v.perf
 
 
 def test_torch_state_is_restored_after_an_in_process_judge(tmp_path):

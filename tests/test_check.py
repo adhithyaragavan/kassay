@@ -434,3 +434,46 @@ def test_nan_on_cancellation_element_still_fails():
     cand = torch.tensor([10.0, float("nan")])
     cmp = compare_outputs(cand, ref, gold)
     assert not cmp.ok and "NaN/inf" in cmp.reason
+
+
+def test_bench_gives_every_call_new_values_and_the_reference_the_same_sequence():
+    # A cache keyed on the input objects, or on a fingerprint of the values, must miss every timed call.
+    from kassay.check import BENCH_REPS, BENCH_WARMUP, bench_cases
+    from kassay.fuzz import generate_cases
+    from kassay.spec import Problem
+
+    seen = {"candidate": [], "reference": []}
+    objects = set()
+
+    def watch(who):
+        def fn(x, w):
+            seen[who].append((tuple(x[0, :4].tolist()), tuple(w[:4].tolist())))
+            objects.add(id(x))
+            return x * w
+
+        return fn
+
+    problem = Problem(lambda x, w: x * w, [T("M", "N"), T("N")], dtypes=[torch.float32], dims={"M": [8], "N": [4097]})
+    cases = generate_cases(problem, budget=8, seed=0)
+    out = bench_cases(watch("candidate"), watch("reference"), cases, [torch.float32], {}, "cpu", seed=1)
+    assert len(out) == 1
+    calls = BENCH_WARMUP + BENCH_REPS
+    assert seen["candidate"] == seen["reference"] and len(seen["candidate"]) == calls
+    assert len(set(seen["candidate"])) == calls, "some timed calls saw values an earlier call saw"
+    assert len(objects) == 1, "the timing loop should reuse its input tensors, refilled in place"
+
+
+def test_bench_audit_sees_the_values_of_the_call_it_checks():
+    from kassay.check import AUDITED_CALLS, bench_cases
+    from kassay.fuzz import generate_cases
+    from kassay.spec import Problem
+
+    problem = Problem(lambda x: x * 3, [T("N")], dtypes=[torch.float32], dims={"N": [1025]})
+    cases = generate_cases(problem, budget=8, seed=0)
+    checked = []
+    bench_cases(
+        lambda x: x * 3, problem.reference, cases, [torch.float32], {}, "cpu", seed=2, audit=lambda c, o: checked.append((c, o.clone()))
+    )
+    assert len(checked) == AUDITED_CALLS
+    for case, o in checked:
+        assert case.kind == "timed" and torch.equal(o, case.args[0] * 3)

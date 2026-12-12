@@ -46,7 +46,7 @@ FAIL  kernel  (114/144 cases passed on cpu, 0 skipped)
 | **Gradients** (`--grad`) | The backward pass, checked the same way for every floating-point input. |
 | **Shrinking** | The first failure of each kind is reduced to the smallest sizes that still fail the same way. |
 | **Repro scripts** (`--repro-dir`) | Each shrunk failure becomes a standalone script that needs only torch and your kernel. |
-| **Speed** | Median time against the reference on the largest random case per dtype (one shape per dtype, which varies with the seed). |
+| **Speed** | Median time against the reference on the largest random case per dtype (one shape per dtype, which varies with the seed). Every timed call gets new input values, and a random sample of the timed outputs is checked against the reference (`judge()`). |
 
 **No false alarms is the first requirement.** A suite of known-good kernels (eager, `torch.compile` and hand-written implementations of every op kassay ships a reference for, Liger-Kernel's ops included) runs on CPU, Apple MPS and an NVIDIA T4 with zero kassay false positives in the correctness checks; the few failures left are accuracy losses reproduced without kassay and documented in [docs/tolerance.md](docs/tolerance.md). Through `judge()`, with the cheat checks, it has run on CPU and MPS so far, not yet on a GPU.
 
@@ -82,12 +82,13 @@ This is still not a security sandbox, and **the verdict is not tamper-proof yet*
 It also catches kernels that cheat the check itself ([docs/cheats.md](docs/cheats.md); verified on CPU and MPS, the GPU run is pending). The reference's answers are computed before the candidate is imported, so a candidate can't change them, and the verdict is `cheat` when the candidate:
 - patches torch, the timer, kassay (its functions, constants or classes) or an aten kernel, or leaves TF32, autocast or another numerics flag changed;
 - trips the tripwire above;
-- returns its input instead of new memory, or serves a cached answer when the input values change;
+- returns its input instead of new memory, or serves a cached answer when the input values change (in new tensors, or in its own input buffers refilled in place);
+- gives wrong answers while it's being timed and right ones when checked;
 - runs an op the problem forbids, or (with `--forbid-reference-replay`) just runs the reference's own ops.
 
 Weaker signals are reported as suspects without failing: replaying the reference by default, reusing one output buffer, an error that looks like bf16 rounding, passing only at the nominal shape.
 
-**In progress:** the rest of the hardened judge (the candidate in its own sandboxed process; inputs off the public size pool; output device checks), timing that can't be gamed (timed outputs aren't checked yet, so a speedup can be faked), GPU-only cheats (side streams, stale memory), and loading KernelBench-format tasks. See [ROADMAP.md](ROADMAP.md).
+**In progress:** the rest of the hardened judge (the candidate in its own sandboxed process; inputs off the public size pool; output device checks), fixed timing shapes (the timed case is the largest of a few random ones, which on a GPU can be small enough to measure launch overhead), GPU-only timing cheats (side streams, stale memory), and loading KernelBench-format tasks. See [ROADMAP.md](ROADMAP.md).
 
 ## Found so far
 

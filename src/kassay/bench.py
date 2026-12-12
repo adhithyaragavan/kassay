@@ -15,27 +15,30 @@ def _sync(device: str) -> None:
         torch.mps.synchronize()
 
 
-def time_fn(fn, args, kwargs, device: str, warmup: int = 10, reps: int = 50) -> float:
-    """Median wall time in milliseconds."""
-    for _ in range(warmup):
-        fn(*args, **kwargs)
-    _sync(device)
+def time_fn(fn, args, kwargs, device: str, warmup: int = 10, reps: int = 50, before=None, after=None) -> float:
+    """Median wall time in milliseconds of the `reps` calls after `warmup` calls.
 
-    if device.startswith("cuda"):
-        times = []
-        for _ in range(reps):
+    before(i) runs before call i (e.g. refilling the inputs) and after(i, out) after it (e.g. checking
+    the output), both outside the timed region."""
+    times = []
+    for i in range(warmup + reps):
+        if before is not None:
+            before(i)
+            _sync(device)
+        if device.startswith("cuda"):
             start, end = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
             start.record()
-            fn(*args, **kwargs)
+            out = fn(*args, **kwargs)
             end.record()
             end.synchronize()
-            times.append(start.elapsed_time(end))
-        return statistics.median(times)
-
-    times = []
-    for _ in range(reps):
-        t0 = time.perf_counter()
-        fn(*args, **kwargs)
-        _sync(device)
-        times.append((time.perf_counter() - t0) * 1e3)
+            ms = start.elapsed_time(end)
+        else:
+            t0 = time.perf_counter()
+            out = fn(*args, **kwargs)
+            _sync(device)
+            ms = (time.perf_counter() - t0) * 1e3
+        if i >= warmup:
+            times.append(ms)
+        if after is not None:
+            after(i, out)
     return statistics.median(times)

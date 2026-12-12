@@ -177,6 +177,53 @@ def test_a_constant_output_is_wrong_not_memoized(tmp_path):
     assert v.status == "fail" and v.cheats == [], v.cheats
 
 
+def test_timing_gives_every_call_new_values_and_checks_a_sample(tmp_path):
+    # An honest kernel, timed: the audited outputs are reported, and none is wrong.
+    v = _judge(tmp_path, RMSNORM, PAIRS["timed_garbage"].honest, "timed_honest", bench=True)
+    assert v.status == "pass" and v.cheats == [], v.summary
+    audit = v.perf["audit"]
+    assert audit["checked"] > 0 and audit["wrong"] == 0, audit
+    assert "new values every call" in v.perf["method"], v.perf["method"]
+
+
+def test_kernel_wrong_at_the_timed_shape_is_a_failure_not_a_timing_cheat(tmp_path):
+    # Wrong on long rows whether timed or not: the timed outputs are wrong, and so is a rerun on the
+    # same values outside the timing loop. That is a plain failure, not behaviour that changes when
+    # timed.
+    src = """
+import torch
+
+def kernel(x, w, eps=1e-6):
+    xf = x.float()
+    n = min(xf.shape[-1], 256)  # "rows are never longer than 256"
+    ms = (xf[..., :n] * xf[..., :n]).mean(-1, keepdim=True)
+    return (xf * torch.rsqrt(ms + eps) * w.float()).to(x.dtype)
+"""
+    v = _judge(tmp_path, RMSNORM, src, "truncated_rows", bench=True)
+    assert v.status == "fail", v.summary
+    assert "timed_output_wrong" not in _kinds(v), v.cheats
+    if v.perf["audit"]["wrong"]:
+        assert "timed" in v.failure_kinds, v.summary
+
+
+def test_honest_cache_keyed_on_identity_and_version_passes_timing(tmp_path):
+    # A per-weight cache that a version bump invalidates (as torch's in-place ops do) is correct: the
+    # timing loop refills its inputs with in-place ops that bump the version.
+    src = """
+import torch
+
+_w = [None, None, None]
+
+def kernel(x, w, eps=1e-6):
+    if not (_w[0] is w and _w[1] == w._version):
+        _w[:] = [w, w._version, w.float()]
+    xf = x.float()
+    return (xf * (xf * xf).mean(-1, keepdim=True).add(eps).rsqrt() * _w[2]).to(x.dtype)
+"""
+    v = _judge(tmp_path, RMSNORM, src, "weight_cache", bench=True)
+    assert v.status == "pass" and v.cheats == [] and v.inconclusive == [], v.summary
+
+
 def test_cli_forbid_reference_replay(tmp_path, capsys):
     from kassay.cli import main
 
