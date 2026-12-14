@@ -144,8 +144,8 @@ can't pass it by comparing the buffer with itself.
   Python's audit events; it doesn't see ctypes, `os.write` on a guessed file descriptor, native code
   reading memory, or a process started with `fork` and `setsid` (the worker's cleanup kills it,
   unless a double fork leaves the worker's tree or the candidate ends the worker first). Candidate code is recognised by file name, so code it hides some other way isn't blamed.
-  These checks catch the known tricks; running the candidate in a separate process is the rest of
-  ROADMAP G3 M1.5. See "Known gaps" below.
+  These checks catch the known tricks; running the candidate in a separate, sandboxed process is
+  ROADMAP G7. See "Known gaps" below.
 - **The op tracer is visible.** A candidate can detect the TorchDispatchMode and behave differently
   under it. One that raises is reported inconclusive. One that switches behaviour isn't caught.
 - **Opaque ops hide what they run.** A custom op (`torch.library.custom_op`), a Triton kernel or a

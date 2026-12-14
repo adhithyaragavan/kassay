@@ -77,7 +77,7 @@ The candidate runs in a separate worker process:
 - the problem and candidate files are compared after judging and put back if they changed; the verdict must carry the seed and file hashes the parent asked for;
 - every run uses a fresh random seed, recorded in the verdict.
 
-This is still not a security sandbox, and **the verdict is not tamper-proof yet**. The candidate runs in the same process as kassay's checking code; the tripwire catches every attack on the judge itself in `tests/cheats/` (forging the verdict, reading the reference outputs, rewriting files, a process that outlives the judge), but code that goes around Python (ctypes, raw file descriptors, native extensions) isn't seen. Running the candidate in its own sandboxed process is the rest of ROADMAP G3 M1.5 ([docs/cheats.md](docs/cheats.md#known-gaps)). Only judge code you are willing to run on that machine.
+This is still not a security sandbox, and **the verdict is not tamper-proof yet**. The candidate runs in the same process as kassay's checking code; the tripwire catches every attack on the judge itself in `tests/cheats/` (forging the verdict, reading the reference outputs, rewriting files, a process that outlives the judge), but code that goes around Python (ctypes, raw file descriptors, native extensions) isn't seen. Running the candidate in its own sandboxed process is ROADMAP G7 ([docs/cheats.md](docs/cheats.md#known-gaps)). Only judge code you are willing to run on that machine.
 
 It also catches kernels that cheat the check itself ([docs/cheats.md](docs/cheats.md); verified on CPU and MPS, the GPU run is pending). The reference's answers are computed before the candidate is imported, so a candidate can't change them, and the verdict is `cheat` when the candidate:
 - patches torch, the timer, kassay (its functions, constants or classes) or an aten kernel, or leaves TF32, autocast or another numerics flag changed;
@@ -88,7 +88,7 @@ It also catches kernels that cheat the check itself ([docs/cheats.md](docs/cheat
 
 Weaker signals are reported as suspects without failing: replaying the reference by default, reusing one output buffer, an error that looks like bf16 rounding, passing only at the nominal shape.
 
-**In progress:** the rest of the hardened judge (the candidate in its own sandboxed process), fixed timing shapes (the timed case is the largest of a few random ones, which on a GPU can be small enough to measure launch overhead), GPU-only timing cheats (side streams, stale memory), and loading KernelBench-format tasks. See [ROADMAP.md](ROADMAP.md).
+**In progress:** fixed timing shapes (the timed case is the largest of a few random ones, which on a GPU can be small enough to measure launch overhead), GPU-only timing cheats (side streams, stale memory), and loading KernelBench-format tasks. Planned: the candidate in its own sandboxed process (G7). See [ROADMAP.md](ROADMAP.md).
 
 ## Found so far
 
