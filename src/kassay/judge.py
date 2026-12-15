@@ -523,6 +523,7 @@ def _judge_loaded(config, prob, policy: Policy, device: str, repro: dict, t0: fl
             "dtype": b.dtype,
             "shape": b.shape,
             "dims": b.dims,
+            "reps": b.reps,
             "candidate_ms": b.candidate_ms,
             "reference_ms": b.reference_ms,
             "speedup": b.speedup if math.isfinite(b.speedup) else None,
@@ -554,7 +555,8 @@ def _judge_loaded(config, prob, policy: Policy, device: str, repro: dict, t0: fl
             "claimed": claimed,
             "claim_ratio": speedup / claimed if speedup is not None and claimed else None,
             "method": (
-                "median (with p10, p90) of 50 reps after 10 warmup, at the problem's bench_dims (else nominal_dims, "
+                "median (with p10, p90) of 50-1000 reps (about 0.1 s of calls) after 10 warmup, candidate and reference "
+                "interleaved in ABBA order, at the problem's bench_dims (else nominal_dims, "
                 "else the largest random case per dtype), new values every call, "
                 f"{AUDITED_CALLS} timed outputs per shape checked; on CUDA, wall time between device-wide syncs "
                 "after an L2 flush (check.bench_cases, bench.py)"

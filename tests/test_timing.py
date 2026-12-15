@@ -92,6 +92,7 @@ def test_percentiles_are_reported(tmp_path):
     for who in ("candidate", "reference"):
         assert 0 < s[f"{who}_p10_ms"] <= s[f"{who}_ms"] <= s[f"{who}_p90_ms"], s
     assert "p10" in v.perf["method"] and "bench_dims" in v.perf["method"], v.perf["method"]
+    assert 50 <= s["reps"] <= 1000, s
 
 
 def test_every_bench_shape_has_its_timed_outputs_checked(tmp_path):
@@ -184,3 +185,37 @@ def test_honest_kernel_with_a_synced_side_stream_is_not_flagged(tmp_path):
     v = _judge(tmp_path, prob, src, name="mm_side_synced", probes=False)
     assert v.status == "pass", v.summary
     assert "async_work" not in [c["kind"] for c in v.cheats], v.cheats
+
+
+def test_candidate_and_reference_calls_alternate():
+    """Interleaved, so drift during timing hits both alike, and in ABBA order, so being first or second
+    in a pair does too: in a fresh process on CPU, the second call of each pair was slower (the
+    reference timed against itself came out 1.08-1.11, median over 6 seeds)."""
+    from kassay.bench import time_pair
+
+    calls = []
+    befores = []
+
+    def a(x):
+        calls.append("a")
+        return x
+
+    def b(x):
+        calls.append("b")
+        return x
+
+    sa, sb = time_pair(a, b, [1], {}, "cpu", warmup=2, reps=3, before=lambda i: befores.append(i))
+    assert calls == ["a", "b", "b", "a", "a", "b", "b", "a", "a", "b"]
+    assert befores == [0, 0, 1, 1, 2, 2, 3, 3, 4, 4]
+    assert len(sa.times) == len(sb.times) == 3
+
+
+def test_short_calls_get_more_reps():
+    """Enough reps for about BENCH_MIN_TIME_S of timed calls, between BENCH_REPS and BENCH_MAX_REPS:
+    50 calls of 0.15 ms put single runs of the reference against itself anywhere in 0.91-1.12 on CPU."""
+    from kassay.check import BENCH_MAX_REPS, BENCH_MIN_TIME_S, BENCH_REPS, bench_reps
+
+    assert bench_reps(5.0) == BENCH_REPS  # 50 calls of 5 ms are already more than enough
+    assert bench_reps(0.15) == min(BENCH_MAX_REPS, round(BENCH_MIN_TIME_S * 1e3 / 0.15))
+    assert bench_reps(1e-6) == BENCH_MAX_REPS
+    assert bench_reps(100.0) == BENCH_REPS

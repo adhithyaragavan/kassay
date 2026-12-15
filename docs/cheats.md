@@ -95,8 +95,13 @@ shape with new values.
 ## Timing (`Policy(bench=True)`, the default)
 
 The candidate is timed at the problem's `bench_dims` (a dict of sizes, or a list of them, at every
-dtype), else at its `nominal_dims`, else on the largest random case of each dtype; 10 warmup calls
-and 50 timed ones (`check.bench_cases`). Each shape reports the median time and the 10th and 90th
+dtype), else at its `nominal_dims`, else on the largest random case of each dtype; 10 warmup calls,
+then enough timed ones for about 0.1 s of calls (50 to 1000, `check.bench_reps`), with the candidate's
+and the reference's calls interleaved in ABBA order (`bench.time_pair`) so drift during timing, and
+being first or second in a pair, hits both alike. Timed one loop after the other, a reference timed
+against itself in a fresh worker process came out about 1.1x on CPU; with 50 reps of 0.15 ms calls,
+single runs spread over 0.91-1.12. Now: 0.986-1.015 on CPU and 0.992-1.012 on MPS (6 seeds each,
+RMSNorm 256 x 4096, isolated). The checks below use the same calls (`check.bench_cases`). Each shape reports the median time and the 10th and 90th
 percentiles, and the speedup is the geometric mean of the median ratios over the shapes. A problem
 used for RL rewards or a leaderboard should set `bench_dims` to the sizes it cares about: the largest
 of a few random cases varies with the seed (from (7, 1025) to (4097, 1000) for RMSNorm), and a small
