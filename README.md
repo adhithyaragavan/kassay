@@ -31,6 +31,8 @@ FAIL  kernel  (114/144 cases passed on cpu, 0 skipped)
 
 (Trimmed; the full output also fails edge sizes, strided inputs, NaN propagation and tiny values.)
 
+Guides: [quickstart](docs/quickstart.md), [writing a reference](docs/writing-a-reference.md), [reading a verdict](docs/verdict.md).
+
 ## What it checks
 
 | Check | How |
