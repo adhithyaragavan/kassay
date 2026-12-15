@@ -11,7 +11,7 @@ from pathlib import Path
 
 import torch
 
-from .bench import time_fn
+from .bench import time_samples
 from .compare import DEFAULT_SLACK, compare_outputs
 from .fuzz import Case, generate_cases, shrink
 from .spec import Problem, TensorSpec
@@ -45,10 +45,19 @@ class CaseResult:
 
 @dataclass
 class BenchResult:
+    """Median times (ms), with the 10th and 90th percentiles. *_event_ms: CUDA-event medians (CUDA only)."""
+
     dtype: str
     shape: str
     candidate_ms: float
     reference_ms: float
+    candidate_p10: float | None = None
+    candidate_p90: float | None = None
+    reference_p10: float | None = None
+    reference_p90: float | None = None
+    candidate_event_ms: float | None = None
+    reference_event_ms: float | None = None
+    dims: dict = field(default_factory=dict)
 
     @property
     def speedup(self) -> float:
@@ -374,8 +383,11 @@ BENCH_WARMUP, BENCH_REPS = 10, 50
 AUDITED_CALLS = 8  # timed candidate calls whose outputs are checked, drawn at random from the timed reps
 
 
-def bench_cases(candidate, reference, cases, dtypes, kwargs, device, seed: int = 0, audit=None, sample=None) -> list[BenchResult]:
-    """Time candidate and reference on the largest random case of each dtype (time_fn).
+def bench_cases(
+    candidate, reference, cases, dtypes, kwargs, device, seed: int = 0, audit=None, sample=None, timed: Sequence[Case] | None = None
+) -> list[BenchResult]:
+    """Time candidate and reference on each case in `timed` (the problem's bench shapes), or else on
+    the largest random case of each dtype (bench.time_samples).
 
     Every call gets new values: before each call, outside the timed region, the case's values rotated
     by a random offset per input are written into the same input tensors (a benchmark loop reusing
@@ -390,11 +402,16 @@ def bench_cases(candidate, reference, cases, dtypes, kwargs, device, seed: int =
     0.95 instead of 1.00 on CPU).
     """
     out = []
-    for k, dtype in enumerate(dtypes):
-        cs = [c for c in cases if c.dtype == dtype and c.kind == "random"]
-        if not cs:
-            continue
-        case = max(cs, key=lambda c: sum(a.numel() for a in c.args if isinstance(a, torch.Tensor)))
+    if timed is None:
+        chosen = []
+        for k, dtype in enumerate(dtypes):
+            cs = [c for c in cases if c.dtype == dtype and c.kind == "random"]
+            if cs:
+                chosen.append((k, max(cs, key=lambda c: sum(a.numel() for a in c.args if isinstance(a, torch.Tensor)))))
+    else:
+        chosen = list(enumerate(timed))
+    for k, case in chosen:
+        dtype = case.dtype
         args = [a.contiguous() if isinstance(a, torch.Tensor) else a for a in _to(case.args, device)]
         pool = [a.clone() if isinstance(a, torch.Tensor) and a.dim() > 0 and a.numel() > 1 else None for a in args]
         rng = random.Random(f"kassay.bench/{seed}/{k}")
@@ -428,12 +445,26 @@ def bench_cases(candidate, reference, cases, dtypes, kwargs, device, seed: int =
 
         kept: list = []
         try:
-            c_ms = time_fn(candidate, args, kwargs, device, BENCH_WARMUP, BENCH_REPS, before=refill, after=keeper(kept))
-            r_ms = time_fn(reference, args, kwargs, device, BENCH_WARMUP, BENCH_REPS, before=refill, after=keeper([]))
+            c = time_samples(candidate, args, kwargs, device, BENCH_WARMUP, BENCH_REPS, before=refill, after=keeper(kept))
+            r = time_samples(reference, args, kwargs, device, BENCH_WARMUP, BENCH_REPS, before=refill, after=keeper([]))
         except Exception:
             continue
         shape = ", ".join(str(tuple(a.shape)) for a in args if isinstance(a, torch.Tensor))
-        out.append(BenchResult(str(dtype).replace("torch.", ""), shape, c_ms, r_ms))
+        out.append(
+            BenchResult(
+                str(dtype).replace("torch.", ""),
+                shape,
+                c.median,
+                r.median,
+                c.pct(10),
+                c.pct(90),
+                r.pct(10),
+                r.pct(90),
+                c.pct(50, "event"),
+                r.pct(50, "event"),
+                dict(case.dims),
+            )
+        )
         for call, timed_out in kept:
             vals = [v.cpu() if isinstance(v, torch.Tensor) else v for v in values(call)]
             audit(Case("timed", case.dtype, dict(case.dims), vals), timed_out)
