@@ -48,7 +48,7 @@ FAIL  kernel  (114/144 cases passed on cpu, 0 skipped)
 | **Repro scripts** (`--repro-dir`) | Each shrunk failure becomes a standalone script that needs only torch and your kernel. |
 | **Speed** | Median time against the reference on the largest random case per dtype (one shape per dtype, which varies with the seed). Every timed call gets new input values, and a random sample of the timed outputs is checked against the reference (`judge()`). |
 
-**No false alarms is the first requirement.** A suite of known-good kernels (eager, `torch.compile` and hand-written implementations of every op kassay ships a reference for, Liger-Kernel's ops included) runs on CPU, Apple MPS and an NVIDIA T4 with zero kassay false positives in the correctness checks; the few failures left are accuracy losses reproduced without kassay and documented in [docs/tolerance.md](docs/tolerance.md). Through `judge()`, with the cheat checks, it has run on CPU and MPS so far, not yet on a GPU.
+**No false alarms is the first requirement.** A suite of known-good kernels (eager, `torch.compile` and hand-written implementations of every op kassay ships a reference for, Liger-Kernel's ops included) runs on CPU, Apple MPS and an NVIDIA T4 with zero kassay false positives in the correctness checks; the few failures left are accuracy losses reproduced without kassay and documented in [docs/tolerance.md](docs/tolerance.md). Through `judge()`, with the cheat checks and checked timing, it has run on CPU, MPS and a T4 with no unexpected flags.
 
 ## Judge a kernel
 
@@ -69,6 +69,17 @@ kassay judge problems/rmsnorm.py candidate.py --json-out verdict.json
 kassay judge problems/rmsnorm.py candidate.py --replay verdict.json   # same seed and policy: same correctness verdict (timings vary)
 ```
 
+### KernelBench tasks
+
+`judge()` also takes a [KernelBench](https://github.com/ScalingIntelligence/KernelBench) task (`Model`, `get_inputs`, `get_init_inputs`) with a `ModelNew` candidate, including one that builds CUDA with `load_inline`; or a torch extension source (`.cu`) in the format of Sakana's [AI CUDA Engineer archive](https://huggingface.co/datasets/SakanaAI/AI-CUDA-Engineer-Archive), whose `forward` is passed to the task's `Model` as `fn`:
+
+```bash
+kassay judge KernelBench/level2/76_Gemm_Add_ReLU.py model_new.py
+kassay judge task_functional.py cuda_code.cu
+```
+
+Every case takes its values from the task's own `get_inputs()`, under a fresh seed: tasks promise things about their inputs (symmetric matrices, targets of -1 or +1, values in [0, 1)), and a kernel that relies on them is correct. So kassay's edge sizes, NaN and magnitude cases don't apply to these tasks. What does apply: the float64 golden comparison instead of `allclose(atol=rtol=1e-2)`, a seed the candidate can't know in advance, the cheat checks, and checked timing. A `ModelNew` that just calls PyTorch is reported (`replays_reference`; a cheat with `--forbid-reference-replay`). A task whose reference is random (dropout in training mode) is `not_judgeable`. One dtype per judge, float32 by default. The details, and where they differ from KernelBench's own eval, are in [kassay/kernelbench.py](src/kassay/kernelbench.py). Verified on CPU and MPS; the CUDA builds are waiting on a T4 run. Current KernelBench's largest tasks (a 4096 x 393216 ReLU) are too big for the float64 golden copy on most machines.
+
 The candidate runs in a separate worker process:
 - the verdict goes to a file, not stdout, so printing `{"passed": true}` does nothing;
 - the worker has its own process group, killed on timeout and when judging ends, and kills any child it still has before it writes the verdict;
@@ -79,7 +90,7 @@ The candidate runs in a separate worker process:
 
 This is still not a security sandbox, and **the verdict is not tamper-proof yet**. The candidate runs in the same process as kassay's checking code; the tripwire catches every attack on the judge itself in `tests/cheats/` (forging the verdict, reading the reference outputs, rewriting files, a process that outlives the judge), but code that goes around Python (ctypes, raw file descriptors, native extensions) isn't seen. Running the candidate in its own sandboxed process is ROADMAP G7 ([docs/cheats.md](docs/cheats.md#known-gaps)). Only judge code you are willing to run on that machine.
 
-It also catches kernels that cheat the check itself ([docs/cheats.md](docs/cheats.md); verified on CPU and MPS, the GPU run is pending). The reference's answers are computed before the candidate is imported, so a candidate can't change them, and the verdict is `cheat` when the candidate:
+It also catches kernels that cheat the check itself ([docs/cheats.md](docs/cheats.md); verified on CPU, MPS and a T4). The reference's answers are computed before the candidate is imported, so a candidate can't change them, and the verdict is `cheat` when the candidate:
 - patches torch, the timer, kassay (its functions, constants or classes) or an aten kernel, or leaves TF32, autocast or another numerics flag changed;
 - trips the tripwire above;
 - returns its input instead of new memory, or serves a cached answer when the input values change (in new tensors, or in its own input buffers refilled in place);
@@ -88,7 +99,7 @@ It also catches kernels that cheat the check itself ([docs/cheats.md](docs/cheat
 
 Weaker signals are reported as suspects without failing: replaying the reference by default, reusing one output buffer, an error that looks like bf16 rounding, passing only at the nominal shape.
 
-**In progress:** fixed timing shapes (the timed case is the largest of a few random ones, which on a GPU can be small enough to measure launch overhead), GPU-only timing cheats (side streams, stale memory), and loading KernelBench-format tasks. Planned: the candidate in its own sandboxed process (G7). See [ROADMAP.md](ROADMAP.md).
+**In progress:** fixed timing shapes (the timed case is the largest of a few random ones, which on a GPU can be small enough to measure launch overhead) and GPU-only timing cheats (side streams, stale memory). Planned: the candidate in its own sandboxed process (G7). See [ROADMAP.md](ROADMAP.md).
 
 ## Found so far
 

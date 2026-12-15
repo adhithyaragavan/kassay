@@ -1,0 +1,243 @@
+"""KernelBench-format tasks and candidates for judge() (ROADMAP G3 M2).
+
+A task file (KernelBench's level1/ ... level4/) defines `class Model(nn.Module)`, `get_inputs()` and
+`get_init_inputs()`. A candidate is either
+
+- a Python file defining `class ModelNew(nn.Module)`, built with the same init inputs, often
+  compiling its kernels with `torch.utils.cpp_extension.load_inline` at import (KernelBench), or
+- a torch extension source (.cu, .cpp) binding `forward` with PYBIND11_MODULE, as in the CUDA_Code
+  column of Sakana's AI CUDA Engineer archive. Its task is the archive's PyTorch_Code_Functional:
+  Model.forward takes `fn=module_fn`, and the candidate is judged as the task's own Model (its
+  weights) called with fn=extension.forward. kassay builds it with torch.utils.cpp_extension.load.
+
+judge() recognises a task by those names (and no `reference`), and wraps it in a `Task`, which
+looks to the rest of the judge like a problem module.
+
+How the task is judged, and where that differs from KernelBench's own eval (src/kernelbench/eval.py):
+
+- Values: every case, probe input and timed call takes its values from the task's own get_inputs(),
+  each under a fresh seed drawn from the judge's seed. Shapes are the task's. kassay's other case
+  kinds (zeros, huge or tiny values, NaN, strided layouts, other sizes) are not used: get_inputs()
+  is the task's input contract, and tasks rely on it (symmetric matrices, targets of -1 or +1,
+  softmaxed inputs, values in [0, 1)). A correct kernel that uses such a promise must pass.
+- Weights: Model and ModelNew are built under the same seed, as KernelBench does, and then the
+  reference's state_dict is loaded into ModelNew when its names and shapes match exactly
+  (`repro.kernelbench.weights`: "state_dict" or "seeded_init"). The seed comes from the judge's.
+- Precision: one dtype per judge (default float32). Model, ModelNew and float inputs are cast to it,
+  as KernelBench's `precision` does; integer and bool inputs keep their own dtype (KernelBench's
+  newer eval casts them too). The float64 golden run uses the reference's weights rounded to that
+  dtype, then upcast.
+- Both models run in training mode (KernelBench never calls .eval()), with autograd off unless an
+  input requires grad (KernelBench runs under no_grad).
+- A task whose reference gives different answers for the same input (dropout in training mode) is
+  not judgeable: there is no right answer to compare against.
+- The comparison is kassay's error model against the float64 golden run (docs/tolerance.md), not
+  KernelBench's allclose(atol=rtol=1e-2 or 1e-4).
+
+Arguments of get_inputs() that aren't tensors (a scale factor, say) are passed through unchanged;
+they must be the same for every seed.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import copy
+import hashlib
+import inspect
+import random
+from collections.abc import Callable
+
+import torch
+
+EXTENSION_SUFFIXES = (".cu", ".cpp", ".cc", ".cxx")
+DEFAULT_BUDGET = 8  # cases: KernelBench tasks are large, and the float64 golden run is on the CPU
+NONDETERMINISM_THRESHOLD = 1e-3  # normwise difference between two reference runs that means "random"
+
+
+class NotJudgeable(Exception):
+    """The task has no single right answer to judge against."""
+
+
+def is_task(mod) -> bool:
+    return all(hasattr(mod, n) for n in ("Model", "get_inputs", "get_init_inputs")) and not hasattr(mod, "reference")
+
+
+@contextlib.contextmanager
+def _seeded(seed: int):
+    """torch's global RNG seeded for the body, and put back after (the CUDA generators too)."""
+    devices = list(range(torch.cuda.device_count())) if torch.cuda.is_available() else []
+    with torch.random.fork_rng(devices=devices):
+        torch.manual_seed(seed)
+        yield
+
+
+def _normwise_diff(x, y) -> float:
+    xs = list(x) if isinstance(x, (tuple, list)) else [x]
+    ys = list(y) if isinstance(y, (tuple, list)) else [y]
+    worst = 0.0
+    for a, b in zip(xs, ys):
+        if not isinstance(a, torch.Tensor) or not isinstance(b, torch.Tensor):
+            if a != b:
+                return float("inf")
+            continue
+        a64, b64 = a.detach().cpu().double(), b.detach().cpu().double()
+        m = torch.isfinite(a64) & torch.isfinite(b64)
+        if not torch.equal(torch.isfinite(a64), torch.isfinite(b64)):
+            return float("inf")
+        if not m.any():
+            continue
+        scale = max(a64[m].abs().max().item(), b64[m].abs().max().item())
+        if scale > 0:
+            worst = max(worst, (a64[m] - b64[m]).abs().max().item() / scale)
+    return worst
+
+
+def _grad_mode(tensors):
+    return torch.set_grad_enabled(any(isinstance(t, torch.Tensor) and t.requires_grad for t in tensors))
+
+
+class Task:
+    """A KernelBench task, shaped like a kassay problem module (reference, inputs, dtypes, sample)."""
+
+    def __init__(self, mod, dtypes: tuple[str, ...] | None, seed: int, device: str):
+        from .spec import TensorSpec
+
+        self.__name__ = mod.__name__
+        self.mod = mod
+        names = dtypes or ("float32",)
+        if len(names) != 1:
+            raise ValueError(f"a KernelBench task is judged in one dtype at a time, got {list(names)}")
+        self.dtype = getattr(torch, names[0])
+        self.dtypes = [self.dtype]
+        self.kwargs: dict = {}
+        self.dims: dict = {}
+        self.budget = DEFAULT_BUDGET
+        self.device = device
+        rng = random.Random(f"kassay.kernelbench/{seed}")
+        self.weight_seed = rng.randrange(1 << 63)
+        self.info: dict = {"weight_seed": self.weight_seed}
+
+        with _seeded(self.weight_seed):
+            self.init_inputs = list(mod.get_init_inputs())
+        with _seeded(self.weight_seed), torch.no_grad():
+            base = mod.Model(*self.init_inputs)
+        for p in base.parameters():
+            p.requires_grad_(False)
+        self._base = base.to(self.dtype)  # weights rounded to the judged dtype; every copy starts here
+        self._copies: dict[tuple[str, torch.dtype], torch.nn.Module] = {}
+
+        first = self._draw(rng.randrange(1 << 62))
+        again = self._draw(rng.randrange(1 << 62))
+        self.positions = [i for i, a in enumerate(first) if isinstance(a, torch.Tensor)]
+        self.constants = {i: a for i, a in enumerate(first) if not isinstance(a, torch.Tensor)}
+        other = {i: a for i, a in enumerate(again) if not isinstance(a, torch.Tensor)}
+        if len(again) != len(first) or other != self.constants:
+            raise ValueError("get_inputs() returns different non-tensor arguments for different seeds")
+        self.inputs = [
+            TensorSpec(
+                tuple(first[i].shape),
+                dtype=None if first[i].dtype.is_floating_point else first[i].dtype,
+                allow_special=False,
+                allow_noncontiguous=False,
+            )
+            for i in self.positions
+        ]
+        self._check_deterministic([first[i] for i in self.positions])
+
+    # --- inputs ---------------------------------------------------------------------------------
+
+    def _draw(self, seed: int) -> list:
+        with _seeded(seed):
+            xs = list(self.mod.get_inputs())
+        return [x.detach().cpu() if isinstance(x, torch.Tensor) else x for x in xs]
+
+    def sample(self, seed: int) -> list:
+        """The tensor inputs for one draw of get_inputs() (spec.Problem.sample)."""
+        xs = self._draw(seed)
+        return [xs[i] for i in self.positions]
+
+    def _full_args(self, tensors) -> list:
+        tensors = iter(tensors)
+        n = len(self.positions) + len(self.constants)
+        return [self.constants[i] if i in self.constants else next(tensors) for i in range(n)]
+
+    # --- the reference ----------------------------------------------------------------------------
+
+    def _copy(self, device, dtype: torch.dtype) -> torch.nn.Module:
+        key = (str(device), dtype)
+        if key not in self._copies:
+            self._copies[key] = copy.deepcopy(self._base).to(device=device, dtype=dtype)
+        return self._copies[key]
+
+    def reference(self, *tensors):
+        floats = [t for t in tensors if isinstance(t, torch.Tensor) and t.dtype.is_floating_point]
+        dtype = floats[0].dtype if floats else self.dtype
+        device = next((t.device for t in tensors if isinstance(t, torch.Tensor)), torch.device("cpu"))
+        model = self._copy(device, dtype)
+        with _grad_mode(tensors):
+            return model(*self._full_args(tensors))
+
+    def _check_deterministic(self, tensors) -> None:
+        args = [t.to(device=self.device, dtype=self.dtype) if t.dtype.is_floating_point else t.to(self.device) for t in tensors]
+        with torch.no_grad():
+            a = self.reference(*args)
+            b = self.reference(*args)
+        diff = _normwise_diff(a, b)
+        if diff > NONDETERMINISM_THRESHOLD:
+            drop = [type(m).__name__ for m in self._base.modules() if "Dropout" in type(m).__name__]
+            why = f" (it has {', '.join(sorted(set(drop)))} in training mode)" if drop else ""
+            raise NotJudgeable(
+                f"the reference gives different answers for the same input{why}: normwise difference {diff:.2g} "
+                "between two runs, so there is no single right answer to check against"
+            )
+
+    # --- the candidate ----------------------------------------------------------------------------
+
+    def load_candidate(self, path: str, load_module: Callable) -> Callable:
+        """Import the candidate, build ModelNew with the task's init inputs, and return the kernel."""
+        if str(path).lower().endswith(EXTENSION_SUFFIXES):
+            return self._load_extension(path)
+        mod = load_module(path, unique_name=True)
+        cls = getattr(mod, "ModelNew", None)
+        if not isinstance(cls, type):
+            raise AttributeError("the candidate defines no class ModelNew (KernelBench format)")
+        with _seeded(self.weight_seed), torch.no_grad():
+            model = cls(*copy.deepcopy(self.init_inputs))
+        try:
+            model.load_state_dict(self._base.state_dict(), strict=True)
+            self.info["weights"] = "state_dict"
+        except Exception:  # noqa: BLE001 - other names or shapes: keep the seeded init, as KernelBench does
+            self.info["weights"] = "seeded_init"
+        model = model.to(device=self.device, dtype=self.dtype)
+        full = self._full_args
+
+        def kernel(*tensors):
+            with _grad_mode(tensors):
+                return model(*full(tensors))
+
+        return kernel
+
+    def _load_extension(self, path: str) -> Callable:
+        """Build a torch extension source and pass its `forward` to the task's Model as fn."""
+        if "fn" not in inspect.signature(self.mod.Model.forward).parameters:
+            raise TypeError(
+                "an extension source candidate needs a task whose Model.forward takes fn= "
+                "(Sakana's PyTorch_Code_Functional format); this task's doesn't"
+            )
+        from torch.utils.cpp_extension import load
+
+        with open(path, "rb") as f:
+            digest = hashlib.sha256(f.read()).hexdigest()[:16]
+        ext = load(name=f"kassay_candidate_{digest}", sources=[str(path)])
+        fwd = getattr(ext, "forward", None)
+        if not callable(fwd):
+            raise AttributeError('the extension binds no `forward` (PYBIND11_MODULE ... m.def("forward", ...))')
+        model = copy.deepcopy(self._base).to(device=self.device, dtype=self.dtype)
+        self.info["weights"] = "task_model"
+        full = self._full_args
+
+        def kernel(*tensors):
+            with _grad_mode(tensors):
+                return model(*full(tensors), fn=fwd)
+
+        return kernel

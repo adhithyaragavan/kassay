@@ -48,11 +48,18 @@ def _sample_dims(problem: Problem, rng: random.Random, max_numel: int, force: di
     return dims
 
 
-def _make_tensor(spec: TensorSpec, dims: dict[str, int], dtype: torch.dtype, kind: str, gen: torch.Generator) -> torch.Tensor:
+def _make_tensor(
+    spec: TensorSpec, dims: dict[str, int], dtype: torch.dtype, kind: str, gen: torch.Generator, base: torch.Tensor | None = None
+) -> torch.Tensor:
+    """base: the values to start from (Problem.sample), instead of drawing them."""
     dtype = spec.dtype or dtype
     shape = [dims[d] if isinstance(d, str) else d for d in spec.shape]
+    if base is not None and list(base.shape) != shape:
+        raise ValueError(f"sampled input has shape {tuple(base.shape)}, expected {tuple(shape)}")
 
     if not dtype.is_floating_point:
+        if base is not None:
+            return base.to(dtype).clone()
         lo = int(spec.low) if spec.low is not None else -100
         hi = int(spec.high) if spec.high is not None else 100
         if dtype == torch.bool:
@@ -66,6 +73,9 @@ def _make_tensor(spec: TensorSpec, dims: dict[str, int], dtype: torch.dtype, kin
 
     if kind == "zeros":
         x = torch.zeros(alloc_shape, dtype=torch.float64)
+    elif base is not None:
+        x = torch.zeros(alloc_shape, dtype=torch.float64)
+        (x[..., ::2] if noncontig else x).copy_(base)
     elif spec.low is not None and spec.high is not None:
         x = torch.rand(alloc_shape, generator=gen, dtype=torch.float64) * (spec.high - spec.low) + spec.low
     else:
@@ -98,6 +108,9 @@ def generate_cases(problem: Problem, budget: int = 64, seed: int = 0, max_numel:
     """Deterministically generate about `budget` cases spread across dtypes and kinds."""
     rng = random.Random(seed)
     gen = torch.Generator().manual_seed(seed)
+    if problem.sample is not None:
+        n = max(1, budget // max(1, len(problem.dtypes)))
+        return [make_case(problem, "random", dtype, {}, seed=rng.randrange(1 << 62)) for dtype in problem.dtypes for _ in range(n)]
     symbols = sorted({s for spec in problem.inputs for s in spec.symbols()})
 
     plan: list[tuple[str, dict[str, int] | None]] = []
@@ -123,7 +136,8 @@ def generate_cases(problem: Problem, budget: int = 64, seed: int = 0, max_numel:
 def make_case(problem: Problem, kind: str, dtype: torch.dtype, dims: dict[str, int], seed: int = 0) -> Case:
     """One case of the given kind at the given sizes (same layouts and special values as generate_cases)."""
     gen = torch.Generator().manual_seed(seed)
-    return Case(kind, dtype, dict(dims), [_make_tensor(spec, dims, dtype, kind, gen) for spec in problem.inputs])
+    bases = problem.sample(seed) if problem.sample is not None else [None] * len(problem.inputs)
+    return Case(kind, dtype, dict(dims), [_make_tensor(spec, dims, dtype, kind, gen, b) for spec, b in zip(problem.inputs, bases)])
 
 
 # Sizes for off_pool_cases(): common model dimensions missing from DEFAULT_SIZE_POOL.

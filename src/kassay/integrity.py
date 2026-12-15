@@ -212,11 +212,11 @@ def _containers(extra_modules: tuple[str, ...]):
         # in place keeps its id.
         own = name.startswith("kassay")
         yield name, mod, own
-        if own:
-            # kassay's own classes too: patching Verdict.to_dict would rewrite the verdict as it is saved.
-            for v in list(vars(mod).values()):
-                if isinstance(v, type) and v.__module__ == name:
-                    yield f"{name}.{v.__qualname__}", v, True
+        # The classes a module defines too: patching kassay's Verdict.to_dict would rewrite the
+        # verdict as it is saved, and patching a KernelBench task's Model.forward the reference.
+        for v in list(vars(mod).values()):
+            if isinstance(v, type) and v.__module__ == name:
+                yield f"{name}.{v.__qualname__}", v, own
     for cls in WATCHED_CLASSES:
         yield f"{cls.__module__}.{cls.__qualname__}", cls, False
 

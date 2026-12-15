@@ -202,11 +202,12 @@ def prepare(
     seed: int = 0,
     grad: bool = False,
     extra_cases: Sequence[Case] = (),
+    sample: Callable[[int], list] | None = None,
 ) -> Prepared:
     """Generate the cases check() would, plus extra_cases, and run the reference on all of them now."""
     kwargs = kwargs or {}
     device = device or default_device()
-    problem = Problem(reference, inputs, kwargs, dtypes, dims or {})
+    problem = Problem(reference, inputs, kwargs, dtypes, dims or {}, sample=sample)
     cases = generate_cases(problem, budget=budget, seed=seed) + list(extra_cases)
     forward, grads = [], [] if grad else None
     for case in cases:
@@ -271,6 +272,7 @@ def check(
     shrink_failures: bool = True,
     repro_dir: str | Path | None = None,
     prepared: Prepared | None = None,
+    sample: Callable[[int], list] | None = None,
 ) -> Report:
     """Fuzz `candidate` against `reference` and return a Report.
 
@@ -286,10 +288,12 @@ def check(
     prepared: cases and reference outputs from prepare() (same arguments), so the reference isn't
     run again for them while the candidate is loaded. Shrinking and the error model's reruns on
     nudged inputs still call the reference.
+
+    sample: the problem's own input distribution (spec.Problem.sample).
     """
     kwargs = kwargs or {}
     device = device or default_device()
-    problem = Problem(reference, inputs, kwargs, dtypes, dims or {}, name or getattr(candidate, "__name__", "kernel"))
+    problem = Problem(reference, inputs, kwargs, dtypes, dims or {}, name or getattr(candidate, "__name__", "kernel"), sample)
     report = Report(problem.name, device)
     cases = prepared.cases if prepared is not None else generate_cases(problem, budget=budget, seed=seed)
 
@@ -361,7 +365,7 @@ def check(
                 report.determinism = f"FAIL: crashed: {e}"[:200]
 
     if bench:
-        report.bench = bench_cases(candidate, reference, cases, dtypes, kwargs, device, seed=seed)
+        report.bench = bench_cases(candidate, reference, cases, dtypes, kwargs, device, seed=seed, sample=sample)
 
     return report
 
@@ -370,13 +374,14 @@ BENCH_WARMUP, BENCH_REPS = 10, 50
 AUDITED_CALLS = 8  # timed candidate calls whose outputs are checked, drawn at random from the timed reps
 
 
-def bench_cases(candidate, reference, cases, dtypes, kwargs, device, seed: int = 0, audit=None) -> list[BenchResult]:
+def bench_cases(candidate, reference, cases, dtypes, kwargs, device, seed: int = 0, audit=None, sample=None) -> list[BenchResult]:
     """Time candidate and reference on the largest random case of each dtype (time_fn).
 
     Every call gets new values: before each call, outside the timed region, the case's values rotated
     by a random offset per input are written into the same input tensors (a benchmark loop reusing
     its buffers; the in-place write bumps their version counters). Candidate and reference see the
-    same sequence.
+    same sequence. With sample (spec.Problem.sample), the new values are drawn from it instead, so
+    they keep whatever the problem's inputs promise (a rotated symmetric matrix isn't symmetric).
 
     With audit: the outputs of AUDITED_CALLS of the candidate's timed calls, chosen at random, are
     copied outside the timed region (the reference's outputs at the same calls too, so both loops do
@@ -399,6 +404,14 @@ def bench_cases(candidate, reference, cases, dtypes, kwargs, device, seed: int =
 
         def values(i, args=args, pool=pool, shifts=shifts):
             return [torch.roll(p, s) if p is not None else a for a, p, s in zip(args, pool, shifts[i])]
+
+        if sample is not None:
+            draws = [rng.randrange(1 << 62) for _ in range(calls)]
+            pool = [a if isinstance(a, torch.Tensor) else None for a in args]
+
+            def values(i, args=args, draws=draws, dtype=dtype):
+                new = iter(sample(draws[i]))
+                return [_cast_like(next(new), a, dtype) if isinstance(a, torch.Tensor) else a for a in args]
 
         def refill(i, args=args, pool=pool, values=values):
             with torch.no_grad():
@@ -425,6 +438,11 @@ def bench_cases(candidate, reference, cases, dtypes, kwargs, device, seed: int =
             vals = [v.cpu() if isinstance(v, torch.Tensor) else v for v in values(call)]
             audit(Case("timed", case.dtype, dict(case.dims), vals), timed_out)
     return out
+
+
+def _cast_like(v: torch.Tensor, like: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
+    """A sampled value in the case's dtype (floats) or the input's own (ints, bools), on CPU."""
+    return v.to(dtype) if v.dtype.is_floating_point and like.dtype.is_floating_point else v.to(like.dtype)
 
 
 def _failure_class(reason: str) -> str:

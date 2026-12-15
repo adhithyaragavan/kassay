@@ -53,7 +53,7 @@ ENV_ALLOWLIST = (
 class Policy:
     """What to check. `dtypes` are names like "float32"; None means the problem's own dtypes (float32 if unset)."""
 
-    budget: int = 64
+    budget: int | None = None  # None: the problem's default (64; 8 for a KernelBench task)
     bench: bool = True
     grad: bool = False
     dtypes: tuple[str, ...] | None = None
@@ -190,6 +190,10 @@ def _run_isolated(config: dict, timeout_s: float) -> Verdict:
         work = Path(tmp) / "work"
         work.mkdir()
         out = Path(tmp) / f"verdict-{secrets.token_hex(8)}.json"
+        env = _clean_env()
+        # load_inline builds go here, never to a shared cache: torch reuses a build by extension name,
+        # so another candidate's build (or one planted for it) could be loaded in place of this one's.
+        env["TORCH_EXTENSIONS_DIR"] = str(Path(tmp) / "torch_extensions")
         r, w = os.pipe()
         try:
             proc = subprocess.Popen(
@@ -198,7 +202,7 @@ def _run_isolated(config: dict, timeout_s: float) -> Verdict:
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.PIPE,
                 cwd=work,
-                env=_clean_env(),
+                env=env,
                 start_new_session=True,
                 pass_fds=(w,),
             )
@@ -356,6 +360,7 @@ def run_config(config: dict) -> Verdict:
     try:
         import torch
 
+        from . import kernelbench
         from .check import default_device
         from .cli import load_module
         from .integrity import pinned_numerics
@@ -366,6 +371,12 @@ def run_config(config: dict) -> Verdict:
         if device.startswith("cuda"):
             repro.update(gpu=torch.cuda.get_device_name(), sm=".".join(map(str, torch.cuda.get_device_capability())))
         prob = load_module(config["problem"])
+        if kernelbench.is_task(prob):
+            repro["format"] = "kernelbench"
+            prob = kernelbench.Task(prob, policy.dtypes, config["seed"], device)
+            repro["kernelbench"] = prob.info
+    except kernelbench.NotJudgeable as e:
+        return Verdict(status="not_judgeable", summary=f"NOT JUDGEABLE  {e}", repro=repro)
     except BaseException:  # noqa: BLE001 - the problem or the environment is broken, not the candidate
         return Verdict(status="infra_error", summary=f"could not load the problem:\n{traceback.format_exc(limit=3)}", repro=repro)
     with pinned_numerics():
@@ -384,7 +395,9 @@ def _judge_loaded(config, prob, policy: Policy, device: str, repro: dict, t0: fl
     seed = config["seed"]
     dtypes = [getattr(torch, d) for d in policy.dtypes] if policy.dtypes else (getattr(prob, "dtypes", None) or [torch.float32])
     kwargs, dims = getattr(prob, "kwargs", {}), getattr(prob, "dims", None)
-    problem = Problem(prob.reference, prob.inputs, kwargs, dtypes, dims or {})
+    sample = getattr(prob, "sample", None)
+    budget = policy.budget if policy.budget is not None else getattr(prob, "budget", 64)
+    problem = Problem(prob.reference, prob.inputs, kwargs, dtypes, dims or {}, sample=sample)
     nominal = getattr(prob, "nominal_dims", None)
     try:
         extra = cheats.nominal_cases(problem, nominal, seed) if policy.probes and nominal else []
@@ -397,10 +410,11 @@ def _judge_loaded(config, prob, policy: Policy, device: str, repro: dict, t0: fl
             dtypes,
             dims,
             device=device,
-            budget=policy.budget,
+            budget=budget,
             seed=seed,
             grad=policy.grad,
             extra_cases=extra,
+            sample=sample,
         )
         probes = cheats.prepare_probes(problem, prepared.cases, device, seed, getattr(prob, "forbidden_ops", ()))
     except BaseException:  # noqa: BLE001
@@ -417,7 +431,8 @@ def _judge_loaded(config, prob, policy: Policy, device: str, repro: dict, t0: fl
     t_prepare = time.perf_counter()
 
     try:
-        kernel = load_module(config["candidate"]).kernel
+        loader = getattr(prob, "load_candidate", None)
+        kernel = loader(config["candidate"], load_module) if loader else load_module(config["candidate"], unique_name=True).kernel
     except BaseException:  # noqa: BLE001 - includes SystemExit from a candidate that tries to leave early
         return Verdict(status="compile_error", summary=f"failed to import the candidate:\n{traceback.format_exc(limit=3)}", repro=repro)
     tampers = baseline.check("import")
@@ -435,12 +450,13 @@ def _judge_loaded(config, prob, policy: Policy, device: str, repro: dict, t0: fl
             dtypes=dtypes,
             dims=dims,
             device=device,
-            budget=policy.budget,
+            budget=budget,
             seed=seed,
             bench=False,
             grad=policy.grad,
             name="kernel",
             prepared=prepared,
+            sample=sample,
         )
     except BaseException:  # noqa: BLE001
         tampers += guard.found + baseline.check("end")
@@ -463,7 +479,7 @@ def _judge_loaded(config, prob, policy: Policy, device: str, repro: dict, t0: fl
 
     audit = cheats.TimedAudit(prob.reference, kwargs, device, seed) if policy.bench else None
     if audit is not None:
-        report.bench = bench_cases(kernel, prob.reference, prepared.cases, dtypes, kwargs, device, seed=seed, audit=audit)
+        report.bench = bench_cases(kernel, prob.reference, prepared.cases, dtypes, kwargs, device, seed=seed, audit=audit, sample=sample)
         tampers += baseline.check("timing")
         wrong, f, u = audit.conclude(guard)
         report.results += wrong

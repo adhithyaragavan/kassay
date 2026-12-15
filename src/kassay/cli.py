@@ -15,13 +15,20 @@ from .check import check
 from .registry import REGISTRY
 
 
-def load_module(path: str):
+def load_module(path: str, unique_name: bool = False):
+    """Import a file by path, as a module named after its stem. unique_name: if that name is taken
+    (a candidate with the same file name as the task it solves), use another one."""
     p = Path(path).resolve()
-    spec = importlib.util.spec_from_file_location(p.stem, p)
+    name = p.stem
+    if unique_name:
+        n = 1
+        while name in sys.modules:
+            name, n = f"{p.stem}__{n}", n + 1
+    spec = importlib.util.spec_from_file_location(name, p)
     if spec is None or spec.loader is None:
         raise SystemExit(f"cannot import {path}")
     mod = importlib.util.module_from_spec(spec)
-    sys.modules[p.stem] = mod
+    sys.modules[name] = mod
     sys.path.insert(0, str(p.parent))
     # Compiled from the source read now, never from __pycache__: Python reuses bytecode when the
     # source's mtime (whole seconds) and size match, so a file rewritten within a second (one
@@ -183,11 +190,15 @@ def main(argv=None) -> int:
     g.set_defaults(func=cmd_gen)
 
     j = sub.add_parser("judge", help="judge one candidate kernel against a problem file in an isolated worker; prints a verdict")
-    j.add_argument("problem", help="python file defining `reference`, `inputs`, and optionally `kwargs`, `dtypes`, `dims`")
-    j.add_argument("candidate", help="python file defining `kernel` with the reference's signature")
+    j.add_argument(
+        "problem",
+        help="python file defining `reference`, `inputs`, and optionally `kwargs`, `dtypes`, `dims`; "
+        "or a KernelBench task (`Model`, `get_inputs`, `get_init_inputs`)",
+    )
+    j.add_argument("candidate", help="python file defining `kernel` with the reference's signature, or `ModelNew` for a KernelBench task")
     j.add_argument("--device", default=None)
     j.add_argument("--seed", type=int, default=None, help="default: a fresh random seed, recorded in the verdict")
-    j.add_argument("--budget", type=int, default=64)
+    j.add_argument("--budget", type=int, default=None, help="number of test cases (default: 64, 8 for a KernelBench task)")
     j.add_argument("--grad", action="store_true", help="also check gradients")
     j.add_argument("--no-bench", action="store_true", help="skip timing")
     j.add_argument("--dtypes", default=None, help="comma-separated, e.g. float32,float16 (default: the problem's)")
