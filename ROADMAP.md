@@ -66,6 +66,7 @@ kassay is the **referee for AI-written GPU kernels**: it catches kernels that ar
 
 - [ ] Fetch `SakanaAI/AI-CUDA-Engineer-Archive` (CC-BY-4.0) and verify its format (levels 1-2 checked 2026-12-15: parquet, 19 columns; every row's task uses `fn=module_fn`, one task code per task; 1,898 of 25,095 rows have no CUDA_Code; 99% of the rest bind `forward`. Seen once, to triage: level 2 task 1's functional code builds `Conv2d(padding=1)` but its `module_fn` calls `F.conv2d` without padding, so its reference may not be KernelBench's)
 - [ ] Pilot on 20 tasks, then levels 1–2 on a rented H100: best "correct" kernel per task plus a random control
+  Progress 2026-12-15: `study/sakana/sakana.py` (fetch at a pinned revision, sample, write files, resumable run, summary) and `pilot_sample.json` (20 tasks, 40 rows, seed 0); all 20 pilot tasks load and their references run on CPU in float32 and float64. The pilot itself runs on a free T4 (`notebooks/sakana_pilot.ipynb`), not yet run.
 - [ ] `summary.md`: share of Sakana-"correct" kernels kassay fails, by failure kind; cheats by kind; claimed vs measured speedup; exclusions
 - [ ] Every cheat flag and a sample of failures triaged with `findings/README.md` before publishing
 - [ ] Write-up

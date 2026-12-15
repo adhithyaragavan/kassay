@@ -7,8 +7,8 @@ dev:
 	$(PY) -m pip install -q -e '.[dev]'
 
 lint:
-	$(PY) -m ruff check src tests examples audit problems
-	$(PY) -m ruff format --check src tests examples audit problems
+	$(PY) -m ruff check src tests examples audit problems study
+	$(PY) -m ruff format --check src tests examples audit problems study
 
 test:
 	$(PY) -m pytest -q
