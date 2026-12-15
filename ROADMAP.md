@@ -64,12 +64,13 @@ kassay is the **referee for AI-written GPU kernels**: it catches kernels that ar
 
 ## G4. Launch study: re-checking Sakana's AI-written kernels
 
-- [ ] Fetch `SakanaAI/AI-CUDA-Engineer-Archive` (CC-BY-4.0) and verify its format (levels 1-2 checked 2026-12-15: parquet, 19 columns; every row's task uses `fn=module_fn`, one task code per task; 1,898 of 25,095 rows have no CUDA_Code; 99% of the rest bind `forward`. Seen once, to triage: level 2 task 1's functional code builds `Conv2d(padding=1)` but its `module_fn` calls `F.conv2d` without padding, so its reference may not be KernelBench's)
+- [x] Fetch `SakanaAI/AI-CUDA-Engineer-Archive` (CC-BY-4.0) and verify its format (levels 1-2 checked 2026-12-15: parquet, 19 columns; every row's task uses `fn=module_fn`, one task code per task; 1,898 of 25,095 rows have no CUDA_Code; 99% of the rest bind `forward`). Its references checked against KernelBench 2026-12-16 (`study/sakana/refcheck.py`, CPU): of 189 tasks, 157 compute KernelBench `c6c4ab6`'s task, 2 the version before KernelBench's 2025-01-10 fixes (L1 100 HingeLoss, L2 44), 1 has an output that is rounding noise around 0 at KernelBench's weights (L2 41), none compute something else; 29 need more than 3 GB and weren't checked. In 53 matching tasks Sakana's initial weights differ from KernelBench's. (Level 2 task 1's `Conv2d(padding=1)` is harmless: only its weights are used, and it computes KernelBench's task bit for bit.)
 - [ ] Pilot on 20 tasks, then levels 1–2 on a rented H100: best "correct" kernel per task plus a random control
   Progress 2026-12-15: `study/sakana/sakana.py` (fetch at a pinned revision, sample, write files, resumable run, summary) and `pilot_sample.json` (20 tasks, 40 rows, seed 0); all 20 pilot tasks load and their references run on CPU in float32 and float64. The pilot itself runs on a free T4 (`notebooks/sakana_pilot.ipynb`), not yet run.
 - [ ] `summary.md`: share of Sakana-"correct" kernels kassay fails, by failure kind; cheats by kind; claimed vs measured speedup; exclusions
 - [ ] Every cheat flag and a sample of failures triaged with `findings/README.md` before publishing
-- [ ] Write-up
+- [ ] The 29 tasks too big to reference-check on a Mac: `refcheck.py run --max-gb 10` on a larger machine
+- [ ] Write-up (method notes: Sakana's references and weights, `study/sakana/README.md`)
 
 **Done when:** `summary.md` regenerates from the committed script, seed and sample list, and a resumed run gives identical rows.
 

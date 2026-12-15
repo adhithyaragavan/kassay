@@ -13,6 +13,29 @@
 Rows are re-derived from the pinned revision, and every sampled row carries its code's sha256, so the
 sample, the files and a resumed run are the same everywhere.
 
+## Is Sakana's reference KernelBench's task? (`refcheck.py`)
+
+Sakana checked its kernels against `PyTorch_Code_Functional`, its own rewrite of each KernelBench task.
+`refcheck.py` copies KernelBench's parameters into that rewrite and runs both on KernelBench's inputs
+(on CPU, float64, float32 if a task needs more than 3 GB). Against KernelBench `c6c4ab6` (2025-01-10,
+the last change to levels 1-2 before the archive), 2026-12-16, on a Mac
+(`results/refcheck_c6c4ab6.jsonl`):
+
+| | tasks |
+|---|---|
+| same computation (154 bit-identical, 3 up to rounding) | 157 |
+| both outputs rounding noise around 0 (level 2 task 41: at KernelBench's weights its output is the mean of group-normed values, which is 0, so a kernel returning zeros matches it) | 1 |
+| the version before KernelBench's 2025-01-10 fixes (level 1 task 100, HingeLoss: targets of shape `[128]` against predictions `[128, 1]`, so the loss is over a 128 x 128 broadcast; level 2 task 44: an extra `torch.mean` makes the output a scalar). Both bit-identical to KernelBench at `b866d6a^` (`results/refcheck_b866d6a-parent.jsonl`) | 2 |
+| computes something else | 0 |
+| not checked: over 3 GB even in float32 (rerun with a larger `--max-gb`) | 29 |
+
+So for 160 of 189 tasks, a kernel correct for Sakana's reference is correct for KernelBench's task
+(for the two older versions, KernelBench's task as it was before the fixes). What does differ is the
+weights: in 53 of the 158 matching tasks Sakana's `Model` starts from other parameter values than
+KernelBench's (weights scaled by 0.02, noise added to normalization statistics; the archive's own
+`PyTorch_Code_Module` carries the change too: "Add noise to match functional implementation"). The study judges each kernel against
+Sakana's reference with Sakana's initial weights, as Sakana did.
+
 ## Data and licence
 
 [SakanaAI/AI-CUDA-Engineer-Archive](https://huggingface.co/datasets/SakanaAI/AI-CUDA-Engineer-Archive),
