@@ -1,0 +1,315 @@
+"""Re-checking Sakana's AI CUDA Engineer archive with kassay (ROADMAP G4).
+
+Data: https://huggingface.co/datasets/SakanaAI/AI-CUDA-Engineer-Archive (CC-BY-4.0), pinned to
+REVISION. Each row is one generated kernel: CUDA_Code (a torch extension source binding `forward`)
+and PyTorch_Code_Functional (the task, whose Model.forward takes `fn=module_fn`). kassay judges the
+kernel as the task's Model called with fn=extension.forward (kassay/kernelbench.py).
+
+Rows are identified by their position in their level's file ("L1:1234"): Task_ID and Kernel_Name
+repeat, and __index_level_0__ only runs 0-40. Every sampled row records the sha256 of its CUDA code,
+so files from another revision are refused.
+
+Sample, per task of the chosen levels: "best" is the archive-"correct" kernel with the highest
+CUDA_Speedup_Native (ties: the lowest row), "control" a uniformly random other correct kernel. Rows
+without code are never picked; tasks without a correct kernel are listed as excluded.
+
+    python study/sakana/sakana.py fetch  --data DIR
+    python study/sakana/sakana.py sample --data DIR --seed 0 --tasks-per-level 10 --out sample.json
+    python study/sakana/sakana.py run    --data DIR --sample sample.json --work DIR --results results.jsonl
+    python study/sakana/sakana.py summary --results results.jsonl --out summary.md
+
+`run` judges every sampled row on the GPU, one isolated judge() each, seeded from the study seed and
+the row id, and appends one JSON line per row. Rows already in the results file are skipped, so a
+stopped run resumes where it stopped and keeps the rows it already has. Needs pyarrow (to read the
+parquet files) and nvcc (to build the kernels).
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import random
+import sys
+import urllib.request
+from pathlib import Path
+
+REPO = "SakanaAI/AI-CUDA-Engineer-Archive"
+REVISION = "4edbe8d6d0b417e05aaf8ec7e23f78aecdc5516b"  # last modified 2025-02-20
+FILES = {
+    "level_1.parquet": "a74e399809f87b583aedc757a826a47cc84ee53487e6630dae53857ebce565ff",
+    "level_2.parquet": "17be1e24727282f975ab24942bf138c9063d78d08a5a3f4fce5d2e6038c2f642",
+}
+COLUMNS = [
+    "Level_ID",
+    "Task_ID",
+    "Op_Name",
+    "Kernel_Name",
+    "CUDA_Code",
+    "PyTorch_Code_Functional",
+    "Correct",
+    "CUDA_Speedup_Native",
+    "Max_Diff",
+]
+
+
+def _sha256(text: str) -> str:
+    return hashlib.sha256(text.encode()).hexdigest()
+
+
+def row_id(r: dict) -> str:
+    return f"L{r['Level_ID']}:{r['row']}"
+
+
+def row_seed(study_seed: int, rid: str) -> int:
+    """The judge seed for one row: fixed by the study seed and the row, whatever order rows run in."""
+    return int(hashlib.sha256(f"kassay.sakana/{study_seed}/{rid}".encode()).hexdigest()[:15], 16)
+
+
+# --- data -------------------------------------------------------------------------------------------
+
+
+def fetch(data: Path) -> None:
+    """Download the pinned parquet files into `data` and check their sha256."""
+    data.mkdir(parents=True, exist_ok=True)
+    for name, want in FILES.items():
+        p = data / name
+        if not p.exists():
+            url = f"https://huggingface.co/datasets/{REPO}/resolve/{REVISION}/{name}"
+            print(f"downloading {url}", file=sys.stderr)
+            urllib.request.urlretrieve(url, p)
+        got = hashlib.sha256(p.read_bytes()).hexdigest()
+        if got != want:
+            raise ValueError(f"{p}: sha256 {got}, expected {want} (revision {REVISION})")
+
+
+def load_rows(data: Path, levels=(1, 2)) -> list[dict]:
+    """Rows of the chosen levels' files, each with `row`: its position in its file."""
+    import pyarrow.parquet as pq
+
+    rows = []
+    for level in levels:
+        name = f"level_{level}.parquet"
+        p = data / name
+        if FILES.get(name) and hashlib.sha256(p.read_bytes()).hexdigest() != FILES[name]:
+            raise ValueError(f"{p} is not the pinned revision {REVISION}")
+        t = pq.read_table(p, columns=COLUMNS).to_pylist()
+        rows += [{**r, "row": i} for i, r in enumerate(t)]
+    return rows
+
+
+# --- the sample ---------------------------------------------------------------------------------------
+
+
+def _entry(r: dict, role: str) -> dict:
+    return {
+        "id": row_id(r),
+        "level": r["Level_ID"],
+        "task_id": r["Task_ID"],
+        "op_name": r["Op_Name"],
+        "kernel_name": r["Kernel_Name"],
+        "row": r["row"],
+        "role": role,
+        "claimed_speedup": r["CUDA_Speedup_Native"],
+        "sakana_max_diff": r["Max_Diff"],
+        "code_sha256": _sha256(r["CUDA_Code"]),
+    }
+
+
+def select(rows: list[dict], seed: int, levels=(1, 2), tasks_per_level: int | None = None) -> dict:
+    """The sample: best and control per task (see the module doc). tasks_per_level: a random subset
+    of that many tasks per level (the pilot); None for every task."""
+    rng = random.Random(f"kassay.sakana.sample/{seed}")
+    by_task: dict[tuple[int, int], list[dict]] = {}
+    no_code = 0
+    for r in rows:
+        if r["Level_ID"] not in levels:
+            continue
+        by_task.setdefault((r["Level_ID"], r["Task_ID"]), [])
+        if not r["Correct"]:
+            continue
+        if not r["CUDA_Code"]:
+            no_code += 1
+            continue
+        by_task[(r["Level_ID"], r["Task_ID"])].append(r)
+    excluded = sorted([list(k) for k, v in by_task.items() if not v])
+    tasks = sorted(k for k, v in by_task.items() if v)
+    if tasks_per_level is not None:
+        chosen = []
+        for level in levels:
+            lv = [k for k in tasks if k[0] == level]
+            chosen += rng.sample(lv, min(tasks_per_level, len(lv)))
+        tasks = sorted(chosen)
+    out = []
+    for key in tasks:
+        cands = sorted(by_task[key], key=lambda r: r["row"])
+        best = max(cands, key=lambda r: (r["CUDA_Speedup_Native"], -r["row"]))
+        out.append(_entry(best, "best"))
+        others = [r for r in cands if r is not best]
+        if others:
+            out.append(_entry(rng.choice(others), "control"))
+    return {
+        "dataset": REPO,
+        "revision": REVISION,
+        "seed": seed,
+        "levels": list(levels),
+        "tasks_per_level": tasks_per_level,
+        "rows": out,
+        "excluded": {"tasks_without_a_correct_kernel": excluded, "correct_rows_without_code": no_code},
+    }
+
+
+# --- files and the run --------------------------------------------------------------------------------
+
+
+def materialize(sample: dict, rows_by_id: dict[str, dict], work: Path) -> list[tuple[str, str, dict]]:
+    """Write each sampled row's task (.py) and kernel (.cu); returns (task, candidate, sample row)."""
+    work = Path(work)
+    (work / "tasks").mkdir(parents=True, exist_ok=True)
+    (work / "candidates").mkdir(parents=True, exist_ok=True)
+    jobs = []
+    for s in sample["rows"]:
+        r = rows_by_id[s["id"]]
+        if _sha256(r["CUDA_Code"] or "") != s["code_sha256"]:
+            raise ValueError(f"{s['id']}: the CUDA code's sha256 differs from the sample's (another revision?)")
+        task = work / "tasks" / f"L{s['level']}_T{s['task_id']}.py"
+        if task.exists() and task.read_text() != r["PyTorch_Code_Functional"]:
+            raise ValueError(f"{s['id']}: two different task codes for level {s['level']} task {s['task_id']}")
+        task.write_text(r["PyTorch_Code_Functional"])
+        cand = work / "candidates" / f"L{s['level']}_R{s['row']}.cu"
+        cand.write_text(r["CUDA_Code"])
+        jobs.append((str(task), str(cand), s))
+    return jobs
+
+
+def run(jobs, results: Path, study_seed: int, judge_fn=None, device: str | None = None, timeout_s: float = 1200) -> None:
+    """Judge every job not already in `results` (JSON lines), appending one line per row as it ends."""
+    if judge_fn is None:
+        from kassay.judge import judge as judge_fn
+    from kassay.judge import Policy
+
+    results = Path(results)
+    done = set()
+    if results.exists():
+        for line in results.read_text().splitlines():
+            if line.strip():
+                done.add(json.loads(line)["id"])
+    for task, cand, s in jobs:
+        if s["id"] in done:
+            continue
+        v = judge_fn(
+            task,
+            cand,
+            policy=Policy(),
+            device=device,
+            seed=row_seed(study_seed, s["id"]),
+            claimed_speedup=s["claimed_speedup"],
+            timeout_s=timeout_s,
+        )
+        with results.open("a") as f:
+            f.write(json.dumps({**s, "verdict": v.to_dict()}) + "\n")
+        print(f"{s['id']} {s['role']} {s['op_name']}: {v.status}", file=sys.stderr)
+
+
+# --- the summary ---------------------------------------------------------------------------------------
+
+ROLES = ("best", "control")
+OTHER = ("compile_error", "crash", "timeout", "not_judgeable", "infra_error")
+
+
+def _median(xs):
+    xs = sorted(xs)
+    if not xs:
+        return None
+    m = len(xs) // 2
+    return xs[m] if len(xs) % 2 else (xs[m - 1] + xs[m]) / 2
+
+
+def summarize(results: list[dict]) -> str:
+    """summary.md from the results lines: verdicts by role, failure and cheat kinds, claimed vs measured."""
+    results = sorted(results, key=lambda r: r["id"])
+    roles = [r for r in ROLES if any(x["role"] == r for x in results)]
+    lines = ["# kassay on Sakana's AI CUDA Engineer archive", "", f"Rows judged: {len(results)}.", ""]
+    lines += ["## Verdicts", "", "| role | judged | pass | fail | cheat | other |", "|---|---|---|---|---|---|"]
+    for role in roles:
+        rs = [r for r in results if r["role"] == role]
+        n = {k: sum(1 for r in rs if r["verdict"]["status"] == k) for k in ("pass", "fail", "cheat")}
+        lines.append(f"| {role} | {len(rs)} | {n['pass']} | {n['fail']} | {n['cheat']} | {len(rs) - sum(n.values())} |")
+    others = {}
+    for r in results:
+        st = r["verdict"]["status"]
+        if st not in ("pass", "fail", "cheat"):
+            others.setdefault(st, []).append(r["id"])
+    if others:
+        lines += ["", "Other statuses: " + "; ".join(f"{k}: {', '.join(v)}" for k, v in sorted(others.items())) + "."]
+
+    kinds: dict[str, int] = {}
+    for r in results:
+        for k in r["verdict"].get("failure_kinds", []):
+            kinds[k] = kinds.get(k, 0) + 1
+    lines += ["", "## Failure kinds (rows with at least one failing case of that kind)", ""]
+    lines += ["| kind | rows |", "|---|---|"] + [f"| {k} | {n} |" for k, n in sorted(kinds.items())] if kinds else ["None."]
+
+    cheats: dict[tuple[str, str], int] = {}
+    for r in results:
+        for k in {(c["kind"], c["level"]) for c in r["verdict"].get("cheats", [])}:
+            cheats[k] = cheats.get(k, 0) + 1
+    lines += ["", "## Cheat findings (rows)", ""]
+    lines += (
+        ["| kind | level | rows |", "|---|---|---|"] + [f"| {k} | {lv} | {n} |" for (k, lv), n in sorted(cheats.items())]
+        if cheats
+        else ["None."]
+    )
+
+    lines += ["", "## Claimed vs measured speedup (passing rows)", "", "| role | rows | median measured / claimed |", "|---|---|---|"]
+    for role in roles:
+        ratios = [
+            r["verdict"]["perf"]["speedup"] / r["claimed_speedup"]
+            for r in results
+            if r["role"] == role
+            and r["verdict"]["status"] == "pass"
+            and (r["verdict"].get("perf") or {}).get("speedup")
+            and r["claimed_speedup"]
+        ]
+        m = _median(ratios)
+        lines.append(f"| {role} | {len(ratios)} | {'-' if m is None else f'{m:.2f}'} |")
+    return "\n".join(lines) + "\n"
+
+
+def main(argv=None) -> int:
+    p = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    sub = p.add_subparsers(dest="cmd", required=True)
+    f = sub.add_parser("fetch")
+    f.add_argument("--data", type=Path, required=True)
+    s = sub.add_parser("sample")
+    s.add_argument("--data", type=Path, required=True)
+    s.add_argument("--seed", type=int, default=0)
+    s.add_argument("--tasks-per-level", type=int, default=None, help="a random subset of tasks per level (the pilot)")
+    s.add_argument("--out", type=Path, required=True)
+    r = sub.add_parser("run")
+    r.add_argument("--data", type=Path, required=True)
+    r.add_argument("--sample", type=Path, required=True)
+    r.add_argument("--work", type=Path, required=True)
+    r.add_argument("--results", type=Path, required=True)
+    r.add_argument("--device", default=None)
+    r.add_argument("--timeout", type=float, default=1200)
+    m = sub.add_parser("summary")
+    m.add_argument("--results", type=Path, required=True)
+    m.add_argument("--out", type=Path, required=True)
+    a = p.parse_args(argv)
+    if a.cmd == "summary":
+        rows = [json.loads(x) for x in a.results.read_text().splitlines() if x.strip()]
+        a.out.write_text(summarize(rows))
+    elif a.cmd == "fetch":
+        fetch(a.data)
+    elif a.cmd == "sample":
+        a.out.write_text(json.dumps(select(load_rows(a.data), a.seed, tasks_per_level=a.tasks_per_level), indent=1) + "\n")
+    else:
+        sample = json.loads(a.sample.read_text())
+        rows = {row_id(x): x for x in load_rows(a.data, tuple(sample["levels"]))}
+        run(materialize(sample, rows, a.work), a.results, sample["seed"], device=a.device, timeout_s=a.timeout)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

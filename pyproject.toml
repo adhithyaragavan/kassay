@@ -16,6 +16,7 @@ keywords = ["gpu", "cuda", "triton", "kernels", "testing", "verification", "llm"
 gen = ["anthropic"]
 triton = ["triton"]
 dev = ["pytest", "ruff"]
+study = ["pyarrow"]
 
 [project.scripts]
 kassay = "kassay.cli:main"
