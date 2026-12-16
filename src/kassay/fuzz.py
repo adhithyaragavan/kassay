@@ -126,6 +126,46 @@ def make_case(problem: Problem, kind: str, dtype: torch.dtype, dims: dict[str, i
     return Case(kind, dtype, dict(dims), [_make_tensor(spec, dims, dtype, kind, gen) for spec in problem.inputs])
 
 
+# Sizes for off_pool_cases(): common model dimensions missing from DEFAULT_SIZE_POOL.
+MODEL_SIZES: tuple[int, ...] = (96, 384, 512, 768, 1536, 2048, 2560, 3072, 4096, 5120, 8192, 11008, 14336)
+OFF_POOL_KINDS = ("random", "random", "zeros", "tiny_magnitude", "large_magnitude", "special_values", "noncontiguous")
+OFF_POOL_MAX_NUMEL = 1 << 20
+
+
+def _off_pool_size(rng: random.Random) -> int:
+    if rng.random() < 0.5:
+        return rng.choice(MODEL_SIZES)
+    while True:
+        n = int(2 ** rng.uniform(1, 13))  # log-uniform over 2..8192
+        if n not in DEFAULT_SIZE_POOL:
+            return n
+
+
+def off_pool_cases(problem: Problem, seed: int, max_numel: int = OFF_POOL_MAX_NUMEL) -> list[Case]:
+    """Cases at sizes outside the public DEFAULT_SIZE_POOL, drawn from the seed: model dimensions
+    and log-uniform random sizes, one case of each kind in OFF_POOL_KINDS per dtype, so a kernel
+    can't pass by being right only on the published sizes.
+
+    Only symbols with no pool of their own move off the pool: a problem's `dims` are part of the
+    kernel's contract (as in shrink()). Returns [] if every symbol has one."""
+    symbols = sorted({s for spec in problem.inputs for s in spec.symbols()})
+    open_symbols = [s for s in symbols if s not in problem.dims]
+    if not open_symbols:
+        return []
+    rng = random.Random(f"kassay.off_pool/{seed}")
+    cases = []
+    for k, dtype in enumerate(problem.dtypes):
+        for j, kind in enumerate(OFF_POOL_KINDS):
+            for _ in range(200):
+                dims = {s: rng.choice(list(problem.dims[s])) if s in problem.dims else _off_pool_size(rng) for s in symbols}
+                if _numel(problem, dims) <= max_numel:
+                    break
+            else:
+                continue
+            cases.append(make_case(problem, kind, dtype, dims, seed=(seed * 1_000_003 + 101 * k + j) % (1 << 62)))
+    return cases
+
+
 def shrink(problem: Problem, case: Case, still_fails: Callable[[Case], bool], seed: int = 0, max_attempts: int = 32) -> Case:
     """Greedily lower each symbolic dim to the smallest size in its pool for which the case still fails.
 

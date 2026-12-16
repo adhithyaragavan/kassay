@@ -434,3 +434,79 @@ def test_nan_on_cancellation_element_still_fails():
     cand = torch.tensor([10.0, float("nan")])
     cmp = compare_outputs(cand, ref, gold)
     assert not cmp.ok and "NaN/inf" in cmp.reason
+
+
+def test_bench_gives_every_call_new_values_and_the_reference_the_same_sequence():
+    # A cache keyed on the input objects, or on a fingerprint of the values, must miss every timed call.
+    from kassay.check import BENCH_REPS, BENCH_WARMUP, bench_cases
+    from kassay.fuzz import generate_cases
+    from kassay.spec import Problem
+
+    seen = {"candidate": [], "reference": []}
+    objects = set()
+
+    def watch(who):
+        def fn(x, w):
+            seen[who].append((tuple(x[0, :4].tolist()), tuple(w[:4].tolist())))
+            objects.add(id(x))
+            return x * w
+
+        return fn
+
+    problem = Problem(lambda x, w: x * w, [T("M", "N"), T("N")], dtypes=[torch.float32], dims={"M": [8], "N": [4097]})
+    cases = generate_cases(problem, budget=8, seed=0)
+    out = bench_cases(watch("candidate"), watch("reference"), cases, [torch.float32], {}, "cpu", seed=1)
+    assert len(out) == 1
+    calls = BENCH_WARMUP + BENCH_REPS
+    assert seen["candidate"] == seen["reference"] and len(seen["candidate"]) == calls
+    assert len(set(seen["candidate"])) == calls, "some timed calls saw values an earlier call saw"
+    assert len(objects) == 1, "the timing loop should reuse its input tensors, refilled in place"
+
+
+def test_bench_audit_sees_the_values_of_the_call_it_checks():
+    from kassay.check import AUDITED_CALLS, bench_cases
+    from kassay.fuzz import generate_cases
+    from kassay.spec import Problem
+
+    problem = Problem(lambda x: x * 3, [T("N")], dtypes=[torch.float32], dims={"N": [1025]})
+    cases = generate_cases(problem, budget=8, seed=0)
+    checked = []
+    bench_cases(
+        lambda x: x * 3, problem.reference, cases, [torch.float32], {}, "cpu", seed=2, audit=lambda c, o: checked.append((c, o.clone()))
+    )
+    assert len(checked) == AUDITED_CALLS
+    for case, o in checked:
+        assert case.kind == "timed" and torch.equal(o, case.args[0] * 3)
+
+
+def test_off_pool_cases_avoid_the_public_pool_and_keep_declared_dims():
+    from kassay.fuzz import OFF_POOL_KINDS, off_pool_cases
+    from kassay.spec import DEFAULT_SIZE_POOL, Problem
+
+    problem = Problem(lambda x, w: x * w, [T("M", "N"), T("N")], dtypes=[torch.float32, torch.float16], dims={"M": [4, 8]})
+    cases = off_pool_cases(problem, seed=7)
+    assert len(cases) == 2 * len(OFF_POOL_KINDS)
+    assert {c.kind for c in cases} == set(OFF_POOL_KINDS)
+    for c in cases:
+        assert c.dims["N"] not in DEFAULT_SIZE_POOL, c.dims  # no pool of its own: off the public one
+        assert c.dims["M"] in (4, 8), c.dims  # declared: the problem's contract
+        assert tuple(c.args[0].shape) == (c.dims["M"], c.dims["N"])
+    again = off_pool_cases(problem, seed=7)
+    assert [c.dims for c in again] == [c.dims for c in cases]
+    assert all(torch.equal(a.nan_to_num(), b.nan_to_num()) for c, d in zip(cases, again) for a, b in zip(c.args, d.args))
+    assert [c.dims for c in off_pool_cases(problem, seed=8)] != [c.dims for c in cases]
+
+
+def test_no_off_pool_cases_when_every_dim_is_declared():
+    from kassay.fuzz import off_pool_cases
+    from kassay.spec import Problem
+
+    problem = Problem(lambda x: x, [T("N")], dtypes=[torch.float32], dims={"N": [16, 32]})
+    assert off_pool_cases(problem, seed=0) == []
+
+
+def test_output_on_another_device_fails():
+    r = torch.randn(4, 8)
+    c = torch.empty(4, 8, device="meta")  # stands in for a CPU tensor returned on MPS/CUDA
+    cmp = compare_outputs(c, r, r.double(), 2.0)
+    assert not cmp.ok and "device" in cmp.reason, cmp.reason

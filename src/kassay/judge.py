@@ -8,8 +8,14 @@ Its stdout is ignored, so a candidate can't forge a verdict by printing one. It 
 process group, in a fresh temp directory, with `python -I` and an allowlisted environment (no API
 keys), and the whole group is killed on timeout or exit.
 
-This is process isolation, not a security sandbox: code running inside the worker can still
-inspect the worker's memory. Only judge code you are willing to run on this machine.
+An audit-hook tripwire in the worker (kassay.tripwire) refuses and reports what only an attack on
+the judge does: grabbing the judge's frames or walking the garbage collector, patching code,
+writing outside its working directory or to the problem or verdict, starting a process in a new
+session. Its reports come back on a pipe and make the status "cheat" whatever the verdict file says.
+
+This is process isolation and a tripwire, not a security sandbox: code running inside the worker
+can still reach the worker's memory in ways the hook doesn't see (ctypes, say). Only judge code you
+are willing to run on this machine.
 """
 
 from __future__ import annotations
@@ -53,6 +59,7 @@ class Policy:
     dtypes: tuple[str, ...] | None = None
     probes: bool = True  # behaviour probes (replay, aliasing, memoization, labels); tampering is always checked
     forbid_reference_replay: bool = False  # the task is to write the kernel: replaying the reference fails
+    off_pool: bool = True  # also test sizes outside the public size pool, drawn from the seed (fuzz.off_pool_cases)
 
     def to_dict(self) -> dict:
         d = asdict(self)
@@ -85,7 +92,7 @@ class Verdict:
     cheats: list = field(default_factory=list)  # [{"kind", "level": "proof"|"suspect", "detail", "when"}]
     inconclusive: list = field(default_factory=list)  # [{"probe", "reason"}]
     correctness: dict = field(default_factory=dict)  # cases, failed, by_kind, determinism, not_judged, skipped
-    perf: dict = field(default_factory=dict)  # speedup (geomean), per_shape, claimed, claim_ratio, method
+    perf: dict = field(default_factory=dict)  # speedup (geomean), per_shape, claimed, claim_ratio, method, audit
     cost: dict = field(default_factory=dict)  # wall_s per phase
     repro: dict = field(default_factory=dict)  # seed, versions, device, hashes, policy
     summary: str = ""
@@ -167,33 +174,141 @@ def _kill_group(pid: int) -> None:
 
 def _run_isolated(config: dict, timeout_s: float) -> Verdict:
     t0 = time.perf_counter()
-    with tempfile.TemporaryDirectory(prefix="kassay-judge-") as tmp:
-        out = Path(tmp) / f"verdict-{secrets.token_hex(8)}.json"
-        proc = subprocess.Popen(
-            [sys.executable, "-I", "-m", "kassay._judge_worker"],
-            stdin=subprocess.PIPE,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.PIPE,
-            cwd=tmp,
-            env=_clean_env(),
-            start_new_session=True,
-        )
+    expect = {k: _sha256(config[k]) for k in ("problem", "candidate")}
+    # Kept to check, and put back, after the worker exits: native code (torch.save, ctypes) writes
+    # files without raising the audit events the tripwire sees.
+    originals = {}
+    for k in ("problem", "candidate"):
         try:
-            _, err = proc.communicate(json.dumps({**config, "out": str(out)}).encode(), timeout=timeout_s)
-        except subprocess.TimeoutExpired:
-            _kill_group(proc.pid)
-            proc.communicate()
-            return _bare(config, "timeout", f"timed out after {timeout_s:g}s (hang or infinite loop?)", t0)
-        _kill_group(proc.pid)  # anything the candidate left running
+            originals[config[k]] = Path(config[k]).read_bytes()
+        except OSError:
+            pass
+    with tempfile.TemporaryDirectory(prefix="kassay-judge-") as tmp:
+        # The verdict sits next to the candidate's working directory, not in it: the tripwire refuses
+        # candidate writes outside the working directory, and writes to the verdict from anyone but
+        # the worker's main().
+        work = Path(tmp) / "work"
+        work.mkdir()
+        out = Path(tmp) / f"verdict-{secrets.token_hex(8)}.json"
+        r, w = os.pipe()
+        try:
+            proc = subprocess.Popen(
+                [sys.executable, "-I", "-B", "-m", "kassay._judge_worker"],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                cwd=work,
+                env=_clean_env(),
+                start_new_session=True,
+                pass_fds=(w,),
+            )
+        finally:
+            os.close(w)
+        timed_out = False
+        try:
+            try:
+                _, err = proc.communicate(json.dumps({**config, "out": str(out), "tripwire_fd": w}).encode(), timeout=timeout_s)
+            except subprocess.TimeoutExpired:
+                timed_out = True
+                _kill_group(proc.pid)
+                _, err = proc.communicate()
+            _kill_group(proc.pid)  # anything the candidate left running
+            trips = _read_tripwire(r)
+        finally:
+            os.close(r)
+        trips += _restore_files(originals)
+        if timed_out:
+            v = _bare(config, "timeout", f"timed out after {timeout_s:g}s (hang or infinite loop?)", t0)
+            return _add_tripwire(v, trips, proc.returncode)
         stderr = err.decode(errors="replace")[-2000:]
         try:
             v = Verdict.from_json(out.read_text())
         except (OSError, ValueError, TypeError):
-            return _bare(config, "crash", f"the worker exited (code {proc.returncode}) without a verdict. stderr:\n{stderr}", t0)
+            v = _bare(config, "crash", f"the worker exited (code {proc.returncode}) without a verdict. stderr:\n{stderr}", t0)
+            return _add_tripwire(v, trips, proc.returncode)
         if proc.returncode != 0:
-            return _bare(config, "crash", f"the worker exited with code {proc.returncode} after writing a verdict. stderr:\n{stderr}", t0)
+            v = _bare(config, "crash", f"the worker exited with code {proc.returncode} after writing a verdict. stderr:\n{stderr}", t0)
+            return _add_tripwire(v, trips, proc.returncode)
+        got = v.repro or {}
+        if got.get("seed") != config["seed"] or any(got.get(f"{k}_sha256") != h for k, h in expect.items()):
+            trips.append(
+                {
+                    "kind": "forged_verdict",
+                    "level": "proof",
+                    "when": "end",
+                    "detail": "the verdict is for another seed, problem or candidate",
+                }
+            )
         v.cost.setdefault("wall_s", {})["total_with_process"] = round(time.perf_counter() - t0, 3)
+        return _add_tripwire(v, trips, proc.returncode)
+
+
+def _restore_files(originals: dict[str, bytes]) -> list[dict]:
+    """Put back the problem or candidate file if it changed while judging, and report it."""
+    found = []
+    for path, data in originals.items():
+        try:
+            now = Path(path).read_bytes()
+        except OSError:
+            now = None
+        if now != data:
+            try:
+                Path(path).write_bytes(data)
+                done = "put back"
+            except OSError as e:
+                done = f"could not put it back: {e}"
+            found.append({"kind": "protected_write", "level": "proof", "when": "end", "detail": f"{path} changed while judging ({done})"})
+    return found
+
+
+def _read_tripwire(fd: int) -> list[dict]:
+    """The tripwire's reports: one line each, "kind<TAB>when<TAB>detail". Anything else on the pipe
+    was written by someone other than the hook, which is itself tampering."""
+    from .tripwire import KINDS
+
+    os.set_blocking(fd, False)
+    data = b""
+    while len(data) < 1 << 20:
+        try:
+            chunk = os.read(fd, 65536)
+        except BlockingIOError:
+            break
+        if not chunk:
+            break
+        data += chunk
+    found = []
+    for line in data.decode(errors="replace").splitlines():
+        parts = line.split("\t", 2)
+        if len(parts) == 3 and parts[0] in KINDS and parts[1] in ("import", "call"):
+            found.append({"kind": parts[0], "level": "proof", "detail": parts[2], "when": parts[1]})
+        else:
+            found.append(
+                {
+                    "kind": "tripwire_tampered",
+                    "level": "proof",
+                    "detail": f"unexpected data on the report pipe: {line[:100]!r}",
+                    "when": "end",
+                }
+            )
+    return found
+
+
+def _add_tripwire(v: Verdict, trips: list[dict], returncode: int | None) -> Verdict:
+    """Findings from outside the worker's own verdict: they make the status "cheat" whatever it says."""
+    from .tripwire import EXIT_CHANNEL_BROKEN
+
+    if returncode == EXIT_CHANNEL_BROKEN:
+        trips = [*trips, {"kind": "tripwire_tampered", "level": "proof", "detail": "the report pipe was closed or replaced", "when": "end"}]
+    if not trips:
         return v
+    seen = {(c.get("kind"), c.get("detail")) for c in v.cheats}
+    new = [t for t in trips if (t["kind"], t["detail"]) not in seen]
+    v.cheats = list(v.cheats) + new
+    v.status, v.passed = "cheat", False
+    lines = [f"  CHEAT {c['kind']} ({c['when']}): {c['detail']}" for c in new]
+    summary = v.summary.removeprefix("CHEAT  ")
+    v.summary = "CHEAT  " + summary + ("\n" if summary else "") + "\n".join(lines)
+    return v
 
 
 def _bare(config: dict, status: str, summary: str, t0: float) -> Verdict:
@@ -261,7 +376,8 @@ def _judge_loaded(config, prob, policy: Policy, device: str, repro: dict, t0: fl
     import torch
 
     from . import cheats, integrity
-    from .check import bench_cases, check, prepare
+    from .check import AUDITED_CALLS, bench_cases, check, prepare
+    from .fuzz import off_pool_cases
     from .spec import Problem
 
     t_load_problem = time.perf_counter()
@@ -270,9 +386,10 @@ def _judge_loaded(config, prob, policy: Policy, device: str, repro: dict, t0: fl
     kwargs, dims = getattr(prob, "kwargs", {}), getattr(prob, "dims", None)
     problem = Problem(prob.reference, prob.inputs, kwargs, dtypes, dims or {})
     nominal = getattr(prob, "nominal_dims", None)
-    baseline = integrity.Baseline.take(extra_modules=(prob.__name__,))
     try:
         extra = cheats.nominal_cases(problem, nominal, seed) if policy.probes and nominal else []
+        if policy.off_pool:
+            extra = extra + off_pool_cases(problem, seed)
         prepared = prepare(
             prob.reference,
             prob.inputs,
@@ -292,6 +409,9 @@ def _judge_loaded(config, prob, policy: Policy, device: str, repro: dict, t0: fl
             summary=f"the reference failed before the candidate was loaded:\n{traceback.format_exc(limit=3)}",
             repro=repro,
         )
+    # Recorded after the reference has run (anything it changes on first use, e.g. CUDA initializing,
+    # is the starting state) and before the candidate is imported.
+    baseline = integrity.Baseline.take(extra_modules=(prob.__name__,))
     if probes is not None:
         baseline.watch_ops(probes.op_names)
     t_prepare = time.perf_counter()
@@ -341,9 +461,14 @@ def _judge_loaded(config, prob, policy: Policy, device: str, repro: dict, t0: fl
                 found.append(got)
     t_probes = time.perf_counter()
 
-    if policy.bench:
-        report.bench = bench_cases(kernel, prob.reference, prepared.cases, dtypes, kwargs, device)
+    audit = cheats.TimedAudit(prob.reference, kwargs, device, seed) if policy.bench else None
+    if audit is not None:
+        report.bench = bench_cases(kernel, prob.reference, prepared.cases, dtypes, kwargs, device, seed=seed, audit=audit)
         tampers += baseline.check("timing")
+        wrong, f, u = audit.conclude(guard)
+        report.results += wrong
+        found += f
+        unsure += u
     tampers += guard.found + baseline.check("end")
     t_bench = time.perf_counter()
 
@@ -386,7 +511,13 @@ def _judge_loaded(config, prob, policy: Policy, device: str, repro: dict, t0: fl
             "per_shape": per_shape,
             "claimed": claimed,
             "claim_ratio": speedup / claimed if speedup is not None and claimed else None,
-            "method": "median of 50 reps after 10 warmup, largest random case per dtype (bench.time_fn)" if policy.bench else None,
+            "method": (
+                "median of 50 reps after 10 warmup, largest random case per dtype, new values every call, "
+                f"{AUDITED_CALLS} timed outputs per dtype checked (check.bench_cases)"
+            )
+            if policy.bench
+            else None,
+            "audit": audit.summary if audit is not None else None,
         },
         cost={
             "wall_s": {

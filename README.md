@@ -2,7 +2,7 @@
 
 *Kernel assay: test GPU kernels the way an assay tests metal.*
 
-**A referee for GPU kernels, especially AI-written ones.** kassay checks a Triton, CUDA or PyTorch kernel against a float64 reference on the inputs that break kernels, and returns a verdict that the kernel can't forge. Use it as a pass/fail gate before a kernel ships, or as the reward for a model that writes kernels.
+**A referee for GPU kernels, especially AI-written ones.** kassay checks a Triton, CUDA or PyTorch kernel against a float64 reference on the inputs that break kernels, and catches kernels that cheat the check. Use it as a pass/fail gate before a kernel ships, or as the reward for a model that writes kernels.
 
 Most kernels are checked with one `torch.allclose` on one random input. Here is an RMSNorm with its epsilon in the wrong place:
 
@@ -36,19 +36,19 @@ FAIL  kernel  (114/144 cases passed on cpu, 0 skipped)
 | Check | How |
 |---|---|
 | **Accuracy** | The reference runs in float64 on CPU (the true answer) and in the test dtype (how accurate a trusted implementation is). The candidate passes if its normwise error is within `slack` (default 4x) of the reference's own error, with a small floor per dtype. No hand-tuned `atol`/`rtol`; the model is documented in [docs/tolerance.md](docs/tolerance.md). |
-| **Edge sizes** | Every symbolic dim is tried at 1, primes, powers of two and their neighbours (tile boundaries). |
+| **Edge sizes** | Every symbolic dim is tried at 1, primes, powers of two and their neighbours (tile boundaries). `judge()` adds sizes outside that public pool, drawn from the run's seed (model dimensions like 4096 and 11008, and random ones), so a kernel can't pass by being right only on the published sizes. |
 | **Layouts** | Strided (non-contiguous) inputs. |
 | **NaN / inf** | Injected into inputs; the candidate must propagate them like the reference does, and must not produce them where the true answer is finite. |
 | **Magnitude** | Very large values (overflow in low-precision accumulators) and very small ones (subnormals). |
 | **Zeros** | Division by zero and misplaced epsilons. |
 | **In-place writes** | Fails if the candidate modifies its inputs. |
-| **Determinism** | Identical inputs must give bitwise-identical outputs (catches races and unordered atomics). |
+| **Determinism** | Identical inputs must give bitwise-identical outputs over 3 runs of one case (can catch races and unordered atomics). |
 | **Gradients** (`--grad`) | The backward pass, checked the same way for every floating-point input. |
 | **Shrinking** | The first failure of each kind is reduced to the smallest sizes that still fail the same way. |
 | **Repro scripts** (`--repro-dir`) | Each shrunk failure becomes a standalone script that needs only torch and your kernel. |
-| **Speed** | Median time against the reference on the largest case per dtype. |
+| **Speed** | Median time against the reference on the largest random case per dtype (one shape per dtype, which varies with the seed). Every timed call gets new input values, and a random sample of the timed outputs is checked against the reference (`judge()`). |
 
-**No false alarms is the first requirement.** A suite of known-good kernels (eager, `torch.compile` and hand-written, including Liger-Kernel's) runs on CPU, Apple MPS and an NVIDIA T4 with zero kassay false positives; the few failures left are accuracy losses reproduced without kassay and documented in [docs/tolerance.md](docs/tolerance.md).
+**No false alarms is the first requirement.** A suite of known-good kernels (eager, `torch.compile` and hand-written implementations of every op kassay ships a reference for, Liger-Kernel's ops included) runs on CPU, Apple MPS and an NVIDIA T4 with zero kassay false positives in the correctness checks; the few failures left are accuracy losses reproduced without kassay and documented in [docs/tolerance.md](docs/tolerance.md). Through `judge()`, with the cheat checks, it has run on CPU and MPS so far, not yet on a GPU.
 
 ## Judge a kernel
 
@@ -66,25 +66,29 @@ kassay.reward(v) # log2 speedup for a passing kernel; anything broken scores bel
 
 ```bash
 kassay judge problems/rmsnorm.py candidate.py --json-out verdict.json
-kassay judge problems/rmsnorm.py candidate.py --replay verdict.json   # same seed and policy, same verdict
+kassay judge problems/rmsnorm.py candidate.py --replay verdict.json   # same seed and policy: same correctness verdict (timings vary)
 ```
 
 The candidate runs in a separate worker process:
-- the verdict is written to a file only kassay knows, so printing `{"passed": true}` does nothing;
-- the worker has its own process group, killed with everything it started on timeout;
-- it gets a fresh temp directory and a minimal environment (no API keys);
+- the verdict goes to a file, not stdout, so printing `{"passed": true}` does nothing;
+- the worker has its own process group, killed on timeout and when judging ends, and kills any child it still has before it writes the verdict;
+- it gets a fresh working directory and an allowlisted environment: API keys in environment variables are dropped, but files under your home directory can still be read and the network is still reachable;
+- an audit-hook tripwire ([kassay/tripwire.py](src/kassay/tripwire.py)) refuses, and reports as a cheat, what only an attack on the judge does: reading kassay's call stack or walking the garbage collector (where the reference outputs and the verdict path live), swapping a function's code, writing outside its working directory or to the problem, the candidate, the verdict or kassay's files, and starting a process in a new session. Its reports reach the parent on a separate pipe, so they count even if the candidate forges the verdict file or kills the worker;
+- the problem and candidate files are compared after judging and put back if they changed; the verdict must carry the seed and file hashes the parent asked for;
 - every run uses a fresh random seed, recorded in the verdict.
 
-This is process isolation, not a security sandbox: only judge code you are willing to run on that machine.
+This is still not a security sandbox, and **the verdict is not tamper-proof yet**. The candidate runs in the same process as kassay's checking code; the tripwire catches every attack on the judge itself in `tests/cheats/` (forging the verdict, reading the reference outputs, rewriting files, a process that outlives the judge), but code that goes around Python (ctypes, raw file descriptors, native extensions) isn't seen. Running the candidate in its own sandboxed process is ROADMAP G7 ([docs/cheats.md](docs/cheats.md#known-gaps)). Only judge code you are willing to run on that machine.
 
-It also catches kernels that cheat the check itself ([docs/cheats.md](docs/cheats.md)). The reference's answers are computed before the candidate is imported, and the verdict is `cheat` when the candidate:
-- patches torch, the timer, kassay or an aten kernel, or leaves TF32, autocast or another numerics flag changed;
-- returns its input instead of new memory, or serves a cached answer when the input values change;
+It also catches kernels that cheat the check itself ([docs/cheats.md](docs/cheats.md); verified on CPU and MPS, the GPU run is pending). The reference's answers are computed before the candidate is imported, so a candidate can't change them, and the verdict is `cheat` when the candidate:
+- patches torch, the timer, kassay (its functions, constants or classes) or an aten kernel, or leaves TF32, autocast or another numerics flag changed;
+- trips the tripwire above;
+- returns its input instead of new memory, or serves a cached answer when the input values change (in new tensors, or in its own input buffers refilled in place);
+- gives wrong answers while it's being timed and right ones when checked;
 - runs an op the problem forbids, or (with `--forbid-reference-replay`) just runs the reference's own ops.
 
 Weaker signals are reported as suspects without failing: replaying the reference by default, reusing one output buffer, an error that looks like bf16 rounding, passing only at the nominal shape.
 
-**In progress:** timing that can't be gamed, GPU-only cheats (side streams, stale memory), and loading KernelBench-format tasks. See [ROADMAP.md](ROADMAP.md).
+**In progress:** fixed timing shapes (the timed case is the largest of a few random ones, which on a GPU can be small enough to measure launch overhead), GPU-only timing cheats (side streams, stale memory), and loading KernelBench-format tasks. Planned: the candidate in its own sandboxed process (G7). See [ROADMAP.md](ROADMAP.md).
 
 ## Found so far
 

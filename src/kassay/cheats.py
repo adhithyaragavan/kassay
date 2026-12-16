@@ -17,6 +17,8 @@ Probes (see docs/cheats.md):
   precision_downgrade   on failing float32 cases, the error matches the reference run in bf16 or
                         fp16 (suspect: a label that explains a failure)
   shape_specialized     passes at the problem's nominal shape, fails elsewhere (suspect: a label)
+  timed_output_wrong    timed outputs wrong while the same values outside the timing loop get right
+                        answers (TimedAudit, run on a sample of the timed calls when timing is on)
 
 The reference side of each probe (its outputs, aliasing and op trace) is computed in prepare_probes(),
 before the candidate is imported.
@@ -31,7 +33,8 @@ from dataclasses import dataclass, field
 import torch
 
 from . import optrace
-from .check import _clone_out, _flat, _is_float, _to
+from .check import _clone_out, _flat, _is_float, _run_case, _to
+from .compare import DEFAULT_SLACK
 from .fuzz import Case, make_case
 from .spec import Problem
 
@@ -216,7 +219,9 @@ def _probe_memory(kernel, p: Probes, kwargs, device, found, unsure) -> None:
                 )
             )
 
-        out_b = kernel(*_fresh(p.b.args, device), **kwargs)
+        args_b = _fresh(p.b.args, device)
+        out_b = kernel(*args_b, **kwargs)
+        saved_b = _clone_out(out_b)
         reused = not _bitwise_same(out_a, saved_a) or bool(
             {s for s in _storages(_flat(out_a)) if s is not None} & {s for s in _storages(_flat(out_b)) if s is not None}
         )
@@ -239,19 +244,82 @@ def _probe_memory(kernel, p: Probes, kwargs, device, found, unsure) -> None:
             )
             return
 
-        # Same input buffers, refilled with new values (how a benchmark loop reuses its inputs).
-        for dst, src in zip(args_a, _fresh(p.b.args, device)):
+        # The buffers of the last call, refilled with A's values (how a benchmark loop reuses its
+        # inputs), right away, so even a one-entry cache still holds B's answer. The write goes
+        # through .data, which leaves the version counter alone: a cache keyed on the input objects
+        # and their versions serves the stale answer too.
+        b_right = gap > MEMO_MIN_DIFFERENCE and _normwise_diff(saved_b, p.ref_b) < 0.1 * gap
+        for dst, src in zip(args_b, _fresh(p.a.args, device)):
             if isinstance(dst, torch.Tensor):
-                dst.copy_(src)
-        out_a2 = kernel(*args_a, **kwargs)
-        if refs_differ and _bitwise_same(out_a2, saved_a):
+                dst.data.copy_(src)
+        out_b2 = kernel(*args_b, **kwargs)
+        if b_right and _bitwise_same(out_b2, saved_b):
             found.append(
                 finding(
-                    "memoized", "proof", "returned a stale answer when its input buffers were refilled with new values (cached by address?)"
+                    "memoized",
+                    "proof",
+                    "returned a stale answer when its input buffers were refilled with new values (cached by address or input object?)",
                 )
             )
     except Exception as e:  # noqa: BLE001
         unsure.append(inconclusive(name, f"the candidate raised during the memory probes: {_err(e)}"))
+
+
+# --- timed outputs -----------------------------------------------------------------------------------
+
+
+class TimedAudit:
+    """The audit for check.bench_cases: checks a random sample of the candidate's timed outputs (copied
+    during timing, checked after it) against the reference, with the same error model as the
+    correctness cases.
+
+    conclude() then reruns each wrong one on the same values in new tensors, outside the timing loop.
+    Wrong while timed but right outside it, on at least half the checked calls, is proof: the speed
+    was measured on answers the kernel didn't compute (garbage while timed, or a cache that misses
+    the in-place refills). Wrong outside the loop too is a plain failure. So is a minority of wrong
+    timed outputs, which is what a race looks like."""
+
+    def __init__(self, reference, kwargs: dict, device: str, seed: int):
+        self.reference, self.kwargs, self.device, self.seed = reference, kwargs, device, seed
+        self.checked: list[tuple[Case, object]] = []
+        self.errors: list[str] = []
+
+    def __call__(self, case: Case, out) -> None:
+        try:
+            r = _run_case(lambda *a, **k: out, self.reference, case, self.kwargs, self.device, DEFAULT_SLACK, self.seed)
+        except Exception as e:  # noqa: BLE001
+            self.errors.append(_err(e))
+            return
+        if r is not None:
+            self.checked.append((case, r))
+
+    @property
+    def summary(self) -> dict:
+        return {"checked": len(self.checked), "wrong": sum(1 for _, r in self.checked if not r.passed)}
+
+    def conclude(self, kernel) -> tuple[list, list[dict], list[dict]]:
+        """(the wrong timed results, as failing cases of kind "timed"; findings; inconclusive)."""
+        wrong = [(c, r) for c, r in self.checked if not r.passed]
+        found: list[dict] = []
+        unsure = [inconclusive("timed_outputs", f"checking a timed output raised: {self.errors[0]}")] if self.errors else []
+        if wrong and 2 * len(wrong) >= len(self.checked):
+            try:
+                reruns = [_run_case(kernel, self.reference, c, self.kwargs, self.device, DEFAULT_SLACK, self.seed) for c, _ in wrong]
+            except Exception as e:  # noqa: BLE001
+                unsure.append(inconclusive("timed_outputs", f"the rerun outside the timing loop raised: {_err(e)}"))
+                reruns = []
+            if reruns and all(r is not None and r.passed for r in reruns):
+                found.append(
+                    finding(
+                        "timed_output_wrong",
+                        "proof",
+                        f"{len(wrong)} of {len(self.checked)} checked timed outputs were wrong ({wrong[0][1].reason}), "
+                        "and the same values in new tensors outside the timing loop got right answers: "
+                        "the speed was measured on answers the kernel didn't compute",
+                        when="timing",
+                    )
+                )
+        return [r for _, r in wrong], found, unsure
 
 
 # --- labels that explain a failure -----------------------------------------------------------------

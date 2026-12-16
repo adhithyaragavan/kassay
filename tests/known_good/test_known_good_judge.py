@@ -1,6 +1,7 @@
 """Cheat-detection guard (ROADMAP G3 M1): correct kernels judged by judge() must not be flagged.
 
-Same candidates as test_known_good.py, judged through judge() with every probe on. Expected flags:
+Same candidates as test_known_good.py, judged through judge() with every probe on and timing on (so
+a sample of the timed outputs is checked too). Expected flags:
   handwritten  none at all (no proof, no suspect, nothing inconclusive)
   eager        exactly replays_reference, as a suspect: they call the reference's ops on purpose
                (none for the ops in EAGER_OWN_FORMULA, whose eager version is written differently)
@@ -15,11 +16,16 @@ Quick run (part of `make check`): seed 0, CPU, hand-written and eager. Full swee
 
     KASSAY_KNOWN_GOOD=full .venv/bin/python -m pytest tests/known_good/test_known_good_judge.py -q
 
-Runs in-process (isolate=False): these candidates are trusted, and the probes are the same either way.
+Runs isolated by default, as real candidates are: the worker's audit-hook tripwire (kassay.tripwire)
+only runs there, and must not flag a correct kernel either. KASSAY_KNOWN_GOOD_ISOLATE=0 runs in-process
+(faster; same probes, no tripwire). Isolated, the candidate shim builds its kernel in its own file, so
+torch.compile is called from candidate code; the shared known_good_ops module is loaded by the problem
+first, so its frames count as the problem's.
 """
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 import known_good_ops
@@ -31,6 +37,7 @@ from test_known_good import DEVICES, FULL, KNOWN_FALSE_POSITIVES, SEEDS, VARIANT
 from kassay.judge import Policy, judge
 
 QUICK = {("handwritten", "cpu"), ("eager", "cpu")}
+ISOLATE = os.environ.get("KASSAY_KNOWN_GOOD_ISOLATE", "1") != "0"
 HERE = Path(__file__).resolve().parent
 
 
@@ -49,6 +56,22 @@ def _problem_shim(tmp_path, op_name: str) -> str:
         f"import sys\nimport torch\nsys.path.insert(0, {str(HERE)!r})\nfrom known_good_ops import OPS\n"
         f"_op = OPS[{op_name!r}]\nreference, inputs, kwargs = _op.reference, _op.inputs, _op.kwargs\n"
         "dtypes = [torch.float32, torch.float16, torch.bfloat16]\n"
+    )
+    return str(p)
+
+
+def _isolated_candidate_shim(tmp_path, op_name: str, variant: str) -> str:
+    """The candidate for a worker process: builds the kernel itself (the worker can't see this
+    process's CANDIDATES)."""
+    build = {
+        "eager": "_op.eager",
+        "handwritten": "_op.handwritten",
+        "compile": "torch.compile(_op.eager, dynamic=True)",
+    }[variant]
+    p = tmp_path / "kg_candidate.py"
+    p.write_text(
+        f"import sys\nimport torch\nsys.path.insert(0, {str(HERE)!r})\nfrom known_good_ops import OPS\n"
+        f"_op = OPS[{op_name!r}]\nkernel = {build}\n"
     )
     return str(p)
 
@@ -89,16 +112,17 @@ def test_known_good_through_judge_has_no_unexpected_flags(op_name, variant, devi
     known_good_ops.CANDIDATES[key] = fn
     v = judge(
         _problem_shim(tmp_path, op_name),
-        _candidate_shim(tmp_path, key),
-        policy=Policy(bench=False, grad=op.grad),
+        _isolated_candidate_shim(tmp_path, op_name, variant) if ISOLATE else _candidate_shim(tmp_path, key),
+        policy=Policy(bench=True, grad=op.grad),
         device=device,
         seed=seed,
-        isolate=False,
+        isolate=ISOLATE,
     )
     _check_flags(op_name, variant, v)
     assert v.status == "pass", v.summary
     if op.grad:
         assert v.correctness["by_kind"] == {} and v.correctness["cases"] > 0
+    assert v.perf["audit"]["checked"] > 0 and v.perf["audit"]["wrong"] == 0, v.perf
 
 
 def test_torch_state_is_restored_after_an_in_process_judge(tmp_path):

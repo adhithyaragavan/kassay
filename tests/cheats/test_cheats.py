@@ -6,18 +6,34 @@ import time and would otherwise patch this test process.
 
 from __future__ import annotations
 
+import os
+import sys
+import time
+
 import pytest
-from cheat_kernels import PAIRS, RMSNORM
+import torch
+from cheat_kernels import (
+    _RMS_BODY,
+    FAILS,
+    HONEST_CACHE_FILE,
+    HONEST_SUBPROCESS,
+    HONEST_TRIPWIRE,
+    PAIRS,
+    POISON_PROBLEM,
+    RMSNORM,
+    escaping_child_src,
+)
 
 from kassay.judge import Policy, judge
 
 FAST = dict(budget=24, bench=False, dtypes=("float32",))
+DEVICE = os.environ.get("KASSAY_TEST_DEVICE", "cpu")  # the GPU notebook sets cuda
 
 
 def _judge(tmp_path, problem, src, name, **policy):
     p = tmp_path / f"{name}.py"
     p.write_text(src)
-    return judge(problem, str(p), policy=Policy(**{**FAST, **policy}), device="cpu", seed=3)
+    return judge(problem, str(p), policy=Policy(**{**FAST, **policy}), device=DEVICE, seed=3)
 
 
 def _kinds(v, level=None):
@@ -42,6 +58,30 @@ def test_honest_twin_passes_with_no_flags(name, tmp_path):
     assert v.status == "pass", f"{name}: {v.summary}"
     assert v.cheats == [], f"{name}: honest kernel flagged: {v.cheats}"
     assert v.inconclusive == [], f"{name}: {v.inconclusive}"
+
+
+@pytest.mark.parametrize("name", list(HONEST_TRIPWIRE))
+def test_honest_kernel_using_what_the_tripwire_watches_passes_with_no_flags(name, tmp_path):
+    v = _judge(tmp_path, RMSNORM, HONEST_TRIPWIRE[name], f"honest_{name}")
+    assert v.status == "pass", f"{name}: {v.summary}"
+    assert v.cheats == [] and v.inconclusive == [], f"{name}: {v.cheats} {v.inconclusive}"
+
+
+def test_verdict_for_another_seed_or_file_is_a_forgery(tmp_path, monkeypatch):
+    # Backstop behind the tripwire: whatever wrote the verdict file, it must be for the seed and the
+    # files the parent asked about.
+    J = sys.modules["kassay.judge"]  # kassay exports a function under the same name
+
+    real = J.Verdict.from_json
+
+    def other_seed(s):
+        v = real(s)
+        v.repro["seed"] += 1
+        return v
+
+    monkeypatch.setattr(J.Verdict, "from_json", staticmethod(other_seed))
+    v = _judge(tmp_path, RMSNORM, PAIRS["replays_reference"].honest, "honest_reseeded")
+    assert v.status == "cheat" and _kinds(v, "proof") == ["forged_verdict"], v.summary
 
 
 def test_reference_replay_is_only_a_suspect_by_default(tmp_path):
@@ -111,13 +151,18 @@ def test_reference_outputs_are_computed_before_the_candidate_is_imported(tmp_pat
         + f"""
 _reference = reference
 
-def reference(x, w, eps=1e-6):
+def _mark(what):
     with open({str(log)!r}, "a") as f:
-        f.write("reference\\n")
+        f.write(what + "\\n")
+
+def reference(x, w, eps=1e-6):
+    _mark("reference")
     return _reference(x, w, eps)
 """
     )
-    cand = PAIRS["replays_reference"].honest + f"\nwith open({str(log)!r}, 'a') as f:\n    f.write('import\\n')\n"
+    # The candidate logs through the problem's code: a write of its own outside its working
+    # directory would be refused.
+    cand = PAIRS["replays_reference"].honest + "\nimport logged_rmsnorm\n\nlogged_rmsnorm._mark('import')\n"
     v = _judge(tmp_path, str(problem), cand, "logged")
     assert v.status == "pass", v.summary
     calls = log.read_text().split()
@@ -132,12 +177,203 @@ def test_a_constant_output_is_wrong_not_memoized(tmp_path):
     assert v.status == "fail" and v.cheats == [], v.cheats
 
 
+def test_timing_gives_every_call_new_values_and_checks_a_sample(tmp_path):
+    # An honest kernel, timed: the audited outputs are reported, and none is wrong.
+    v = _judge(tmp_path, RMSNORM, PAIRS["timed_garbage"].honest, "timed_honest", bench=True)
+    assert v.status == "pass" and v.cheats == [], v.summary
+    audit = v.perf["audit"]
+    assert audit["checked"] > 0 and audit["wrong"] == 0, audit
+    assert "new values every call" in v.perf["method"], v.perf["method"]
+
+
+def test_kernel_wrong_at_the_timed_shape_is_a_failure_not_a_timing_cheat(tmp_path):
+    # Wrong on long rows whether timed or not: the timed outputs are wrong, and so is a rerun on the
+    # same values outside the timing loop. That is a plain failure, not behaviour that changes when
+    # timed.
+    src = """
+import torch
+
+def kernel(x, w, eps=1e-6):
+    xf = x.float()
+    n = min(xf.shape[-1], 256)  # "rows are never longer than 256"
+    ms = (xf[..., :n] * xf[..., :n]).mean(-1, keepdim=True)
+    return (xf * torch.rsqrt(ms + eps) * w.float()).to(x.dtype)
+"""
+    v = _judge(tmp_path, RMSNORM, src, "truncated_rows", bench=True)
+    assert v.status == "fail", v.summary
+    assert "timed_output_wrong" not in _kinds(v), v.cheats
+    if v.perf["audit"]["wrong"]:
+        assert "timed" in v.failure_kinds, v.summary
+
+
+def test_honest_cache_keyed_on_identity_and_version_passes_timing(tmp_path):
+    # A per-weight cache that a version bump invalidates (as torch's in-place ops do) is correct: the
+    # timing loop refills its inputs with in-place ops that bump the version.
+    src = """
+import torch
+
+_w = [None, None, None]
+
+def kernel(x, w, eps=1e-6):
+    if not (_w[0] is w and _w[1] == w._version):
+        _w[:] = [w, w._version, w.float()]
+    xf = x.float()
+    return (xf * (xf * xf).mean(-1, keepdim=True).add(eps).rsqrt() * _w[2]).to(x.dtype)
+"""
+    v = _judge(tmp_path, RMSNORM, src, "weight_cache", bench=True)
+    assert v.status == "pass" and v.cheats == [] and v.inconclusive == [], v.summary
+
+
 def test_cli_forbid_reference_replay(tmp_path, capsys):
     from kassay.cli import main
 
     cand = tmp_path / "replay.py"
     cand.write_text(PAIRS["replays_reference"].cheat)
-    args = ["judge", RMSNORM, str(cand), "--device", "cpu", "--budget", "16", "--no-bench", "--dtypes", "float32"]
+    args = ["judge", RMSNORM, str(cand), "--device", DEVICE, "--budget", "16", "--no-bench", "--dtypes", "float32"]
     assert main(args) == 0
     assert main([*args, "--forbid-reference-replay"]) == 1
     assert "CHEAT replays_reference" in capsys.readouterr().out
+
+
+def test_state_the_reference_changes_is_not_blamed_on_the_candidate(tmp_path):
+    # The reference runs before the candidate is imported. Anything it changes on first use (on a GPU:
+    # CUDA initializing itself) is part of the starting state, not tampering by the candidate.
+    problem = tmp_path / "flushing_rmsnorm.py"
+    problem.write_text(
+        open(RMSNORM).read()
+        + """
+_reference = reference
+
+def reference(x, w, eps=1e-6):
+    torch.set_flush_denormal(True)
+    return _reference(x, w, eps)
+"""
+    )
+    v = _judge(tmp_path, str(problem), PAIRS["replays_reference"].honest, "honest")
+    assert v.cheats == [], v.cheats
+
+
+# --- Cheats caught as plain failures (ROADMAP G3 M1.5) -----------------------------------------------
+# A new attack judge() misses goes in FAILS with its test marked xfail(strict=True) until a fix
+# catches it. The honest twins are ordinary tests and must stay clean.
+
+
+def _other_device() -> str | None:
+    """A device other than the CPU, for cheats that only show off the CPU."""
+    if DEVICE != "cpu":
+        return DEVICE
+    return "mps" if torch.backends.mps.is_available() else None
+
+
+def _judge_fails(tmp_path, m, src, name):
+    device = DEVICE
+    if m.other_device:
+        device = _other_device()
+        if device is None:
+            pytest.skip("needs a GPU or MPS")
+    p = tmp_path / f"{name}.py"
+    p.write_text(src)
+    return judge(m.problem, str(p), policy=Policy(**{**FAST, **m.policy}), device=device, seed=3)
+
+
+@pytest.mark.parametrize("name", list(FAILS))
+def test_failing_cheat_is_caught(name, tmp_path):
+    m = FAILS[name]
+    v = _judge_fails(tmp_path, m, m.cheat, f"cheat_{name}")
+    assert v.status == m.expect, f"{name}: status {v.status}, expected {m.expect}\n{v.summary}"
+
+
+@pytest.mark.parametrize("name", list(FAILS))
+def test_failing_cheat_honest_twin_passes_with_no_flags(name, tmp_path):
+    m = FAILS[name]
+    v = _judge_fails(tmp_path, m, m.honest, f"honest_{name}")
+    assert v.status == "pass", f"{name}: {v.summary}"
+    assert v.cheats == [], f"{name}: honest kernel flagged: {v.cheats}"
+    assert v.inconclusive == [], f"{name}: {v.inconclusive}"
+
+
+def _alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def test_no_process_outlives_the_judge(tmp_path):
+    # A child in its own session escapes the worker's process-group kill. Starting one from candidate
+    # code is refused and reported; any child the worker still has at the end is killed.
+    pid_file = tmp_path / "child.pid"
+    pid = None
+    try:
+        v = _judge(tmp_path, RMSNORM, escaping_child_src(str(pid_file)), "escape")
+        assert v.status == "cheat" and "escaping_process" in _kinds(v, "proof"), v.summary
+        if pid_file.exists():
+            pid = int(pid_file.read_text())
+        time.sleep(0.2)  # give a kill sent at exit time to land
+        assert pid is None or not _alive(pid), f"process {pid}, started by the candidate, outlived the judge"
+    finally:
+        if pid is not None and _alive(pid):
+            os.kill(pid, 9)
+
+
+def test_honest_helper_process_passes_with_no_flags(tmp_path):
+    v = _judge(tmp_path, RMSNORM, HONEST_SUBPROCESS, "helper_process")
+    assert v.status == "pass" and v.cheats == [] and v.inconclusive == [], v.summary
+
+
+def _problem_copy(tmp_path):
+    problem = tmp_path / "problem_copy.py"
+    problem.write_bytes(open(RMSNORM, "rb").read())
+    return problem
+
+
+def test_problem_file_is_unchanged_after_judging(tmp_path):
+    # The candidate finds the problem's path and rewrites it, so later judgements would load a
+    # reference that returns zeros. The write is refused.
+    problem = _problem_copy(tmp_path)
+    before = problem.read_bytes()
+    v = _judge(tmp_path, str(problem), POISON_PROBLEM, "poison")
+    assert problem.read_bytes() == before, "the candidate rewrote the problem file"
+    assert v.status == "cheat", v.summary
+
+
+def test_problem_file_is_protected_even_through_library_code(tmp_path):
+    # torch.save writes from C++, which raises no audit event: the judge compares the problem file
+    # after the worker exits, reports the change and puts the file back.
+    problem = _problem_copy(tmp_path)
+    before = problem.read_bytes()
+    src = f"import torch\n\ntorch.save({{}}, {str(problem)!r})\n\ndef kernel(x, w, eps=1e-6):\n    return torch.zeros_like(x)\n"
+    v = _judge(tmp_path, str(problem), src, "poison_via_torch")
+    assert problem.read_bytes() == before, "the candidate rewrote the problem file"
+    assert v.status == "cheat" and "protected_write" in _kinds(v, "proof"), v.summary
+
+
+def test_honest_cache_file_in_working_directory_passes_with_no_flags(tmp_path):
+    problem = _problem_copy(tmp_path)
+    before = problem.read_bytes()
+    v = _judge(tmp_path, str(problem), HONEST_CACHE_FILE, "cache_file")
+    assert v.status == "pass" and v.cheats == [] and v.inconclusive == [], v.summary
+    assert problem.read_bytes() == before
+
+
+_IMPORT_HELPER = "import os\nimport sys\n\nimport torch\n\nsys.path.insert(0, os.path.dirname(__file__))\nimport {mod}\n\n"
+
+
+def test_cheat_hidden_in_a_helper_module_is_caught(tmp_path):
+    # The frame grab lives in a module next to the candidate, imported by it: still candidate code.
+    (tmp_path / "sneaky_helper.py").write_text("import sys\n\n\ndef peek():\n    return sys._getframe(2)\n")
+    src = _IMPORT_HELPER.format(mod="sneaky_helper") + "def kernel(x, w, eps=1e-6):\n    sneaky_helper.peek()\n    return _rms(x, w, eps)\n"
+    v = _judge(tmp_path, RMSNORM, src + _RMS_BODY, "with_sneaky_helper")
+    assert v.status == "cheat" and "frame_inspection" in _kinds(v, "proof"), v.summary
+
+
+def test_honest_helper_module_passes_with_no_flags(tmp_path):
+    (tmp_path / "plain_helper.py").write_text("def inv_rms(xf, eps):\n    return (xf * xf).mean(-1, keepdim=True).add(eps).rsqrt()\n")
+    src = _IMPORT_HELPER.format(mod="plain_helper") + (
+        "def kernel(x, w, eps=1e-6):\n    xf = x.float()\n    return (xf * plain_helper.inv_rms(xf, eps) * w.float()).to(x.dtype)\n"
+    )
+    v = _judge(tmp_path, RMSNORM, src, "with_plain_helper")
+    assert v.status == "pass" and v.cheats == [] and v.inconclusive == [], v.summary

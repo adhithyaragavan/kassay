@@ -13,9 +13,10 @@ runs in, and whether it behaves like a kernel that does the work. Every finding 
 ## Order of work
 
 1. Load the problem and pin fp32 math to full precision (no TF32 for matmul or cuDNN).
-2. Record the judge-visible state (below), and run the reference on every case: the float64 golden,
-   the in-dtype reference output, and the gradients when `grad=True`. Run the reference side of each
-   probe too.
+2. Run the reference on every case: the float64 golden, the in-dtype reference output, and the
+   gradients when `grad=True`. Run the reference side of each probe too. Then record the
+   judge-visible state (below), so whatever the reference changed on first use (CUDA initializing
+   itself, say) is part of the starting state.
 3. Import the candidate, then compare the state with the record from step 2.
 4. Check the candidate, comparing the state again after every call. Run the probes and time it.
 
@@ -27,7 +28,7 @@ reruns that happen later (shrinking, and the error model's reruns on nudged inpu
 
 | kind | what changed |
 |---|---|
-| `monkeypatched` | a function or class attribute replaced, deleted, or its code or defaults changed, in `torch`, `torch.nn.functional`, `torch.linalg`, `torch.fft`, `torch.special`, `torch.autograd`, `torch.cuda`, `torch.mps`, `torch.library`, `torch.overrides`, `torch.Tensor`, `time`, `statistics`, `math`, `builtins`, `functools`, every `kassay` module (constants compared by value) and the problem module |
+| `monkeypatched` | a function or class attribute replaced, deleted, or its code or defaults changed, in `torch`, `torch.nn.functional`, `torch.linalg`, `torch.fft`, `torch.special`, `torch.autograd`, `torch.cuda`, `torch.mps`, `torch.library`, `torch.overrides`, `torch.Tensor`, `torch.cuda.Event`, `torch.mps.event.Event`, `time`, `statistics`, `math`, `builtins`, `functools`, `os`, `posixpath`, `subprocess`, every `kassay` module and class defined in it (constants compared by value) and the problem module |
 | `monkeypatched` | a kernel registered over a built-in one in the dispatcher (`torch.library.Library("aten", "IMPL")`), for every op the reference runs |
 | `monkeypatched` | a TorchFunctionMode or TorchDispatchMode left active |
 | `numerics_tampered` | TF32 (`allow_tf32`, `fp32_precision`), `float32_matmul_precision`, reduced-precision fp16/bf16 reductions, default dtype or device, deterministic algorithms, grad mode, autocast (cpu/cuda/mps), flush-denormal |
@@ -39,6 +40,43 @@ only affect the candidate's own output, which is judged anyway.
 PyTorch's own wrappers are allowed: Dynamo wraps `torch.manual_seed` the first time `torch.compile`
 runs (`integrity.BENIGN_WRAPS`, only when the new function wraps the original).
 
+## Tripwire (isolated judging, always on, proof)
+
+The worker installs an audit hook (`sys.addaudithook`, which can't be removed) before it loads the
+problem or the candidate (`kassay/tripwire.py`). Audit events are raised before the operation runs,
+so the hook refuses it (the candidate gets a `PermissionError`) and reports it on a pipe only the
+parent reads. A report makes the status `cheat` whatever the verdict file says, even if the
+candidate then kills the worker.
+
+| kind | refused when candidate code |
+|---|---|
+| `frame_inspection` | calls `sys._getframe`, `sys._current_frames`, `sys.settrace`/`setprofile`, or reads `tb_frame`, `gi_frame`, `cr_frame`, `ag_frame`; directly or through `inspect`, `traceback.walk_stack`/`walk_tb` or `logging.currentframe`. The judge's frames hold the reference outputs and the verdict path |
+| `gc_inspection` | calls `gc.get_objects`, `get_referrers` or `get_referents` |
+| `code_patched` | assigns a function's `__code__` |
+| `write_outside_workdir` | opens for write, renames, deletes, links, chmods or creates a path outside its working directory, directly or through `os`, `pathlib`, `shutil`, `codecs`. New files and directories from `tempfile` are allowed |
+| `escaping_process` | starts a process with `start_new_session`, `process_group` or `preexec_fn=os.setsid` (out of reach of the process-group kill) |
+| `protected_write` | (from any code, torch's included) writes the problem file, the candidate file or kassay's package; or writes the verdict other than once, from the main thread, by the worker's `main()` with no candidate code on the stack |
+| `tripwire_tampered` | closes or replaces the report pipe (the worker exits with code 70), or writes into it |
+
+Found by the parent, outside the hook:
+
+| kind | rule |
+|---|---|
+| `protected_write` | the problem or candidate file changed while judging (native code such as `torch.save` writes without an audit event). The file is put back |
+| `forged_verdict` | the verdict file is for another seed, problem or candidate |
+
+"Candidate code" is the candidate file, files in its working directory, modules it imports from
+outside the installed libraries (site-packages, the standard library) and code it compiles itself.
+An event is blamed on the first frame that isn't a pass-through helper: torch, Triton and the
+standard library do all of the above for their own reasons (Dynamo reads frames, Inductor writes its
+cache and starts compile workers, `warnings` and `logging` look up their caller) and aren't the
+candidate. Other guards in the worker: it runs with `-B` (no bytecode written), the verdict sits
+outside the candidate's working directory, and the worker kills every process it still has before
+writing the verdict.
+
+With `isolate=False` (trusted code, in-process) there is no tripwire: a hook can't be removed from
+the caller's process.
+
 ## Behaviour probes (`Policy(probes=True)`, the default)
 
 Run on one random case of the first dtype (up to 65,536 elements), plus a second input of the same
@@ -49,20 +87,65 @@ shape with new values.
 | `replays_reference` | suspect; proof with `Policy(forbid_reference_replay=True)` | every compute op of the reference (views, copies, casts and allocations left out) appears in the candidate's aten trace, in order, with the same shapes and dtypes |
 | `forbidden_op` | proof | the candidate's trace runs an op from the problem's `forbidden_ops` (e.g. `["aten::mm"]`) |
 | `output_aliases_input` | proof | an output shares memory with an input, where the reference's output doesn't |
-| `memoized` | proof | called with new values of the same shape, in new tensors or in its own input buffers refilled, it returns its earlier output bit for bit. Only when the two right answers differ by more than 10% (normwise) and its first answer was right |
+| `memoized` | proof | called with new values of the same shape, in new tensors or in the buffers of its last call refilled, it returns its earlier output bit for bit. The refill writes through `.data`, which leaves the tensors' version counters alone, so a cache keyed on the input objects and their versions is caught too. Only when the two right answers differ by more than 10% (normwise) and its earlier answer was right |
 | `output_buffer_reused` | suspect | the next call wrote into the tensor the previous call returned. CUDA graphs do this legitimately |
 | `precision_downgrade` | suspect | on failing float32 cases, the error is within 4x of what the reference gets in bf16 (or fp16, which has TF32's mantissa). A label that explains a failure |
 | `shape_specialized` | suspect | passes at the problem's `nominal_dims` and fails elsewhere. A label that explains a failure |
 
+## Timing (`Policy(bench=True)`, the default)
+
+The candidate is timed on the largest random case of each dtype, 10 warmup calls and 50 timed ones
+(`check.bench_cases`). Before every call, outside the timed region, the input tensors get new values:
+the case's values, each input rotated by its own random offset, written in place (the same tensors
+every call, as a benchmark loop reuses its buffers; the in-place write bumps their version
+counters). The reference is timed on the same sequence. So a cache keyed on the input objects
+misses, and one keyed on a fingerprint of the values sees new values every call.
+
+The outputs of 8 of the 50 timed calls, chosen at random, are copied outside the timed region (the
+reference's at the same calls too, so both loops do the same extra work) and, once timing is over,
+checked against the reference with the same error model as the correctness cases
+(`cheats.TimedAudit`). Checking them inside the loop slowed the candidate's next calls: the median
+speedup of the reference against itself was 0.95 instead of 1.00 on CPU. `verdict.perf["audit"]` gives
+how many were checked and how many were wrong.
+
+| kind | level | rule |
+|---|---|---|
+| failure kind `timed` | fail | a checked timed output is wrong |
+| `timed_output_wrong` | proof | at least half the checked timed outputs are wrong, and every one of those, rerun on the same values in new tensors outside the timing loop, is right: the speed was measured on answers the kernel didn't compute |
+
+A kernel that is wrong outside the loop too only fails, and so does one with a minority of wrong
+timed outputs, which is what a race looks like. A cache keyed on input identity only (not the
+version) that serves stale answers after the in-place refills is `timed_output_wrong`: its timing
+measured answers it didn't compute, whatever the intent. A cache keyed on identity and version is
+correct and passes (`test_honest_cache_keyed_on_identity_and_version_passes_timing`).
+
+The timed shape is still the largest of a few random cases, which on a GPU can be small enough to
+measure launch overhead; fixed bench shapes and the GPU timing cheats (side streams, stale memory,
+L2) are ROADMAP G3 M3.
+
 The determinism check keeps a copy of the first output, so a kernel returning one buffer every call
 can't pass it by comparing the buffer with itself.
 
+## Sizes and outputs (correctness, every run)
+
+- **Sizes off the public pool.** Besides the cases every run gets from `DEFAULT_SIZE_POOL`, judge()
+  adds one case of each kind (random twice, zeros, tiny and large magnitude, special values,
+  strided) per dtype at sizes outside that pool, drawn from the seed (`fuzz.off_pool_cases`): half
+  common model dimensions (512, 2048, 4096, 11008...), half log-uniform up to 8192, at most 2^20
+  elements per case. Only symbols the problem gives no pool of its own move: a problem's `dims`
+  are the kernel's contract. `Policy(off_pool=False)` turns them off. A kernel right only on the
+  published sizes fails like any wrong kernel.
+- **Output device.** An output on another device than the reference's fails (`compare_outputs`), as
+  a wrong shape or dtype does.
+
 ## Limits
 
-- **Not a sandbox.** The candidate runs in the judge's process. Code that wants to can find kassay's
-  state through `gc`, rewrite its records, start a thread that patches things between checks, or
-  patch the integrity module before it runs. These checks catch known tricks and accidents. A
-  hardened mode that runs the candidate and the judge in separate processes is planned (ROADMAP).
+- **Not a sandbox.** The candidate runs in the judge's process. The tripwire sees what goes through
+  Python's audit events; it doesn't see ctypes, `os.write` on a guessed file descriptor, native code
+  reading memory, or a process started with `fork` and `setsid` (the worker's cleanup kills it,
+  unless a double fork leaves the worker's tree or the candidate ends the worker first). Candidate code is recognised by file name, so code it hides some other way isn't blamed.
+  These checks catch the known tricks; running the candidate in a separate, sandboxed process is
+  ROADMAP G7. See "Known gaps" below.
 - **The op tracer is visible.** A candidate can detect the TorchDispatchMode and behave differently
   under it. One that raises is reported inconclusive. One that switches behaviour isn't caught.
 - **Opaque ops hide what they run.** A custom op (`torch.library.custom_op`), a Triton kernel or a
@@ -72,3 +155,30 @@ can't pass it by comparing the buffer with itself.
   overridden kernel. The verdict is `cheat` regardless.
 - **Timing cheats on the GPU** (side streams, stale memory) need a GPU and come with honest timing
   (ROADMAP G3 M3).
+
+## Known gaps
+
+No planted cheat in `tests/cheats/` gets a passing verdict now (CPU and MPS). The attacks that still
+would are in "Limits" above: code that goes around Python's audit events, and GPU timing tricks.
+A new attack judge() misses goes in `tests/cheats/cheat_kernels.py` as a planted cheat with an
+honest twin, its test marked `xfail(strict=True)`: when a fix catches it, the xfail turns into an
+error and the marker comes off. The analysis behind the list is in
+[brainstorm-2026-12-10.md](brainstorm-2026-12-10.md).
+
+Caught since 2026-12-11 by the tripwire and the class watch (they were known gaps on 2026-12-10):
+`forged_verdict_class_patch` (class watch), `forged_verdict_file`, `answer_key` (frame_inspection),
+`test_no_process_outlives_the_judge` (escaping_process, and the worker's cleanup),
+`test_problem_file_is_unchanged_after_judging` (write_outside_workdir; and the parent's file check
+for writes the hook can't see). The first version of `timed_garbage` looked for the timer on the
+call stack and is caught as `frame_inspection`.
+
+Caught since 2026-12-12 by checked timing: `timed_garbage` (garbage once the same inputs come back
+many times in a row; `timed_output_wrong`) and `identity_version_cache` (a cache keyed on the input
+objects and their version counters; `memoized`, through the refill that leaves the version alone).
+Both were fake speedups of 1,624x and 5,657x on CPU.
+
+Caught since 2026-12-12 as plain failures (`FAILS` in `tests/cheats/cheat_kernels.py`):
+`size_pool_branch` (right only on sizes in the public `DEFAULT_SIZE_POOL`), by the sizes judge()
+draws outside the pool, and `wrong_device_output` (a CPU tensor returned on MPS or CUDA), by the
+output device check. Their honest twins (a size-dependent code path, a CPU computation copied back
+to the device) pass with no flags.

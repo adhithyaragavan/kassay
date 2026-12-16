@@ -157,6 +157,8 @@ def compare_outputs(cand, ref, gold, slack: float = DEFAULT_SLACK, perturbed_gol
             return Comparison(False, f"{tag}shape {tuple(c.shape)} != reference {tuple(r.shape)}")
         if c.dtype != r.dtype:
             return Comparison(False, f"{tag}dtype {c.dtype} != reference {r.dtype}")
+        if c.device != r.device:
+            return Comparison(False, f"{tag}on device {c.device}, reference returns {r.device}")
 
         c, r = c.detach().cpu(), r.detach().cpu()
         if not r.dtype.is_floating_point:

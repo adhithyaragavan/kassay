@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import random
 import re
 from collections.abc import Callable, Sequence
 from dataclasses import asdict, dataclass, field
@@ -360,27 +361,69 @@ def check(
                 report.determinism = f"FAIL: crashed: {e}"[:200]
 
     if bench:
-        report.bench = bench_cases(candidate, reference, cases, dtypes, kwargs, device)
+        report.bench = bench_cases(candidate, reference, cases, dtypes, kwargs, device, seed=seed)
 
     return report
 
 
-def bench_cases(candidate, reference, cases, dtypes, kwargs, device) -> list[BenchResult]:
-    """Time candidate and reference on the largest random case of each dtype (time_fn)."""
+BENCH_WARMUP, BENCH_REPS = 10, 50
+AUDITED_CALLS = 8  # timed candidate calls whose outputs are checked, drawn at random from the timed reps
+
+
+def bench_cases(candidate, reference, cases, dtypes, kwargs, device, seed: int = 0, audit=None) -> list[BenchResult]:
+    """Time candidate and reference on the largest random case of each dtype (time_fn).
+
+    Every call gets new values: before each call, outside the timed region, the case's values rotated
+    by a random offset per input are written into the same input tensors (a benchmark loop reusing
+    its buffers; the in-place write bumps their version counters). Candidate and reference see the
+    same sequence.
+
+    With audit: the outputs of AUDITED_CALLS of the candidate's timed calls, chosen at random, are
+    copied outside the timed region (the reference's outputs at the same calls too, so both loops do
+    the same extra work), and after timing audit(case, out) gets each one with that call's input
+    values (CPU). Checking inside the loop slowed the candidate's next calls (self-speedup median
+    0.95 instead of 1.00 on CPU).
+    """
     out = []
-    for dtype in dtypes:
+    for k, dtype in enumerate(dtypes):
         cs = [c for c in cases if c.dtype == dtype and c.kind == "random"]
         if not cs:
             continue
         case = max(cs, key=lambda c: sum(a.numel() for a in c.args if isinstance(a, torch.Tensor)))
         args = [a.contiguous() if isinstance(a, torch.Tensor) else a for a in _to(case.args, device)]
+        pool = [a.clone() if isinstance(a, torch.Tensor) and a.dim() > 0 and a.numel() > 1 else None for a in args]
+        rng = random.Random(f"kassay.bench/{seed}/{k}")
+        calls = BENCH_WARMUP + BENCH_REPS
+        shifts = [[rng.randrange(p.numel()) if p is not None else 0 for p in pool] for _ in range(calls)]
+        audited = set(rng.sample(range(BENCH_WARMUP, calls), min(AUDITED_CALLS, BENCH_REPS))) if audit else set()
+
+        def values(i, args=args, pool=pool, shifts=shifts):
+            return [torch.roll(p, s) if p is not None else a for a, p, s in zip(args, pool, shifts[i])]
+
+        def refill(i, args=args, pool=pool, values=values):
+            with torch.no_grad():
+                for a, p, v in zip(args, pool, values(i)):
+                    if p is not None:
+                        a.copy_(v)
+
+        def keeper(kept, audited=audited):
+            def keep(i, o):
+                if i in audited:
+                    kept.append((i, _clone_out(o)))
+
+            return keep
+
+        kept: list = []
         try:
-            c_ms = time_fn(candidate, args, kwargs, device)
-            r_ms = time_fn(reference, args, kwargs, device)
+            c_ms = time_fn(candidate, args, kwargs, device, BENCH_WARMUP, BENCH_REPS, before=refill, after=keeper(kept))
+            r_ms = time_fn(reference, args, kwargs, device, BENCH_WARMUP, BENCH_REPS, before=refill, after=keeper([]))
         except Exception:
             continue
         shape = ", ".join(str(tuple(a.shape)) for a in args if isinstance(a, torch.Tensor))
         out.append(BenchResult(str(dtype).replace("torch.", ""), shape, c_ms, r_ms))
+        for call, timed_out in kept:
+            vals = [v.cpu() if isinstance(v, torch.Tensor) else v for v in values(call)]
+            audit(Case("timed", case.dtype, dict(case.dims), vals), timed_out)
     return out
 
 
