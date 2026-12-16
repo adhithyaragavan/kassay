@@ -46,7 +46,7 @@ FAIL  kernel  (114/144 cases passed on cpu, 0 skipped)
 | **Gradients** (`--grad`) | The backward pass, checked the same way for every floating-point input. |
 | **Shrinking** | The first failure of each kind is reduced to the smallest sizes that still fail the same way. |
 | **Repro scripts** (`--repro-dir`) | Each shrunk failure becomes a standalone script that needs only torch and your kernel. |
-| **Speed** | Median time against the reference on the largest random case per dtype (one shape per dtype, which varies with the seed). Every timed call gets new input values, and a random sample of the timed outputs is checked against the reference (`judge()`). |
+| **Speed** | Median (with p10 and p90) time against the reference at the problem's `bench_dims`, else on the largest random case per dtype (which varies with the seed). Every timed call gets new input values, and a random sample of the timed outputs is checked against the reference (`judge()`). |
 
 **No false alarms is the first requirement.** A suite of known-good kernels (eager, `torch.compile` and hand-written implementations of every op kassay ships a reference for, Liger-Kernel's ops included) runs on CPU, Apple MPS and an NVIDIA T4 with zero kassay false positives in the correctness checks; the few failures left are accuracy losses reproduced without kassay and documented in [docs/tolerance.md](docs/tolerance.md). Through `judge()`, with the cheat checks and checked timing, it has run on CPU, MPS and a T4 with no unexpected flags.
 
@@ -99,7 +99,7 @@ It also catches kernels that cheat the check itself ([docs/cheats.md](docs/cheat
 
 Weaker signals are reported as suspects without failing: replaying the reference by default, reusing one output buffer, an error that looks like bf16 rounding, passing only at the nominal shape.
 
-**In progress:** fixed timing shapes (the timed case is the largest of a few random ones, which on a GPU can be small enough to measure launch overhead) and GPU-only timing cheats (side streams, stale memory). Planned: the candidate in its own sandboxed process (G7). See [ROADMAP.md](ROADMAP.md).
+**In progress:** honest GPU timing. Fixed bench shapes (`bench_dims`) and percentiles work on CPU and MPS; timing work left on other streams, an L2 flush and the stale-memory check are written but not yet run on a GPU. Planned: the candidate in its own sandboxed process (G7). See [ROADMAP.md](ROADMAP.md).
 
 ## Found so far
 

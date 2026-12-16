@@ -438,7 +438,7 @@ def test_nan_on_cancellation_element_still_fails():
 
 def test_bench_gives_every_call_new_values_and_the_reference_the_same_sequence():
     # A cache keyed on the input objects, or on a fingerprint of the values, must miss every timed call.
-    from kassay.check import BENCH_REPS, BENCH_WARMUP, bench_cases
+    from kassay.check import BENCH_PILOT_CALLS, BENCH_WARMUP, bench_cases
     from kassay.fuzz import generate_cases
     from kassay.spec import Problem
 
@@ -457,9 +457,11 @@ def test_bench_gives_every_call_new_values_and_the_reference_the_same_sequence()
     cases = generate_cases(problem, budget=8, seed=0)
     out = bench_cases(watch("candidate"), watch("reference"), cases, [torch.float32], {}, "cpu", seed=1)
     assert len(out) == 1
-    calls = BENCH_WARMUP + BENCH_REPS
-    assert seen["candidate"] == seen["reference"] and len(seen["candidate"]) == calls
-    assert len(set(seen["candidate"])) == calls, "some timed calls saw values an earlier call saw"
+    calls = BENCH_WARMUP + out[0].reps
+    # The first few calls size the timing loop (check.bench_reps) on the case's own values.
+    timed = {who: v[BENCH_PILOT_CALLS:] for who, v in seen.items()}
+    assert timed["candidate"] == timed["reference"] and len(timed["candidate"]) == calls
+    assert len(set(timed["candidate"])) == calls, "some timed calls saw values an earlier call saw"
     assert len(objects) == 1, "the timing loop should reuse its input tensors, refilled in place"
 
 

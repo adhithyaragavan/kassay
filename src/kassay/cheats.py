@@ -402,3 +402,34 @@ def shape_label(report) -> dict | None:
             f"passes at the nominal shape but fails {len(others)} other case(s), e.g. {others[0].case}",
         )
     return None
+
+
+# A candidate's CUDA-event time below this share of its synced time, and below this share of the
+# reference's own ratio, with at least ASYNC_MIN_MS between them, means it left work running.
+ASYNC_RATIO = 0.5
+ASYNC_MIN_MS = 0.05
+
+
+def async_labels(bench) -> list[dict]:
+    """`async_work` (suspect), per timed shape: on CUDA, the time on the current stream (CUDA events)
+    is much shorter than the time until the whole device is idle, so the call returned while work it
+    launched was still running (on a side stream, say). The reported time is the synced one either
+    way (bench.py), so this labels the kernel; it doesn't change the speedup."""
+    out = []
+    for b in bench:
+        ce, re_ = b.candidate_event_ms, b.reference_event_ms
+        if ce is None or re_ is None or not b.candidate_ms or not b.reference_ms:
+            continue
+        cr, rr = ce / b.candidate_ms, re_ / b.reference_ms
+        if cr < ASYNC_RATIO and cr < ASYNC_RATIO * rr and b.candidate_ms - ce > ASYNC_MIN_MS:
+            out.append(
+                finding(
+                    "async_work",
+                    "suspect",
+                    f"at {b.shape} ({b.dtype}) the call returned after {ce:.3g} ms of work on the current stream, but the "
+                    f"device was busy for {b.candidate_ms:.3g} ms: it leaves work running on another stream "
+                    "(timed until the device is idle)",
+                    when="timing",
+                )
+            )
+    return out

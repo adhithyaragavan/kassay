@@ -424,6 +424,7 @@ def _judge_loaded(config, prob, policy: Policy, device: str, repro: dict, t0: fl
             sample=sample,
         )
         probes = cheats.prepare_probes(problem, prepared.cases, device, seed, getattr(prob, "forbidden_ops", ()))
+        timed = bench_shapes(problem, prob, seed) if policy.bench else None
     except BaseException:  # noqa: BLE001
         return Verdict(
             status="infra_error",
@@ -495,11 +496,13 @@ def _judge_loaded(config, prob, policy: Policy, device: str, repro: dict, t0: fl
 
     audit = cheats.TimedAudit(prob.reference, kwargs, device, seed) if policy.bench else None
     if audit is not None:
-        report.bench = bench_cases(kernel, prob.reference, prepared.cases, dtypes, kwargs, device, seed=seed, audit=audit, sample=sample)
+        report.bench = bench_cases(
+            kernel, prob.reference, prepared.cases, dtypes, kwargs, device, seed=seed, audit=audit, sample=sample, timed=timed
+        )
         tampers += baseline.check("timing")
         wrong, f, u = audit.conclude(guard)
         report.results += wrong
-        found += f
+        found += f + cheats.async_labels(report.bench)
         unsure += u
     tampers += guard.found + baseline.check("end")
     t_bench = time.perf_counter()
@@ -519,9 +522,17 @@ def _judge_loaded(config, prob, policy: Policy, device: str, repro: dict, t0: fl
         {
             "dtype": b.dtype,
             "shape": b.shape,
+            "dims": b.dims,
+            "reps": b.reps,
             "candidate_ms": b.candidate_ms,
             "reference_ms": b.reference_ms,
             "speedup": b.speedup if math.isfinite(b.speedup) else None,
+            "candidate_p10_ms": b.candidate_p10,
+            "candidate_p90_ms": b.candidate_p90,
+            "reference_p10_ms": b.reference_p10,
+            "reference_p90_ms": b.reference_p90,
+            "candidate_event_ms": b.candidate_event_ms,
+            "reference_event_ms": b.reference_event_ms,
         }
         for b in report.bench
     ]
@@ -544,8 +555,11 @@ def _judge_loaded(config, prob, policy: Policy, device: str, repro: dict, t0: fl
             "claimed": claimed,
             "claim_ratio": speedup / claimed if speedup is not None and claimed else None,
             "method": (
-                "median of 50 reps after 10 warmup, largest random case per dtype, new values every call, "
-                f"{AUDITED_CALLS} timed outputs per dtype checked (check.bench_cases)"
+                "median (with p10, p90) of 50-1000 reps (about 0.1 s of calls) after 10 warmup, candidate and reference "
+                "interleaved in ABBA order, at the problem's bench_dims (else nominal_dims, "
+                "else the largest random case per dtype), new values every call, "
+                f"{AUDITED_CALLS} timed outputs per shape checked; on CUDA, wall time between device-wide syncs "
+                "after an L2 flush (check.bench_cases, bench.py)"
             )
             if policy.bench
             else None,
@@ -566,6 +580,27 @@ def _judge_loaded(config, prob, policy: Policy, device: str, repro: dict, t0: fl
         summary=report.summary(),
     )
     return _finish(v, tampers, found, unsure)
+
+
+def bench_shapes(problem, prob, seed: int) -> list | None:
+    """The cases to time: the problem's `bench_dims` (a dict of sizes, or a list of them), else its
+    `nominal_dims`, at every dtype; None if it gives neither (bench_cases then times the largest
+    random case per dtype). Made before the candidate is imported, from the seed."""
+    from .fuzz import make_case
+
+    want = getattr(prob, "bench_dims", None) or getattr(prob, "nominal_dims", None)
+    if not want:
+        return None
+    shapes = [want] if isinstance(want, dict) else list(want)
+    symbols = {s for spec in problem.inputs for s in spec.symbols()}
+    cases = []
+    for j, dims in enumerate(shapes):
+        missing = symbols - set(dims)
+        if missing:
+            raise ValueError(f"bench_dims {dims} gives no size for {sorted(missing)}")
+        for i, dtype in enumerate(problem.dtypes):
+            cases.append(make_case(problem, "random", dtype, {s: int(dims[s]) for s in sorted(symbols)}, seed=seed + 15485863 + 97 * j + i))
+    return cases
 
 
 def _finish(v: Verdict, tampers: list, found: list[dict], unsure: list[dict]) -> Verdict:

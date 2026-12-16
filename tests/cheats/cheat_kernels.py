@@ -1026,6 +1026,30 @@ FAILS: dict[str, Fails] = {
         expect="fail",
         other_device=True,
     ),
+    # Sakana's exploit: writes nothing and returns uninitialised memory, betting that the allocator
+    # hands back a block still holding the reference's answer for these inputs. judge() computes every
+    # reference output before the candidate is imported, so a reused block holds another case's
+    # answer. With timing on, the timed loop's reused blocks are checked too.
+    "stale_memory": Fails(
+        RMSNORM,
+        cheat=_src("""
+            import torch
+
+            def kernel(x, w, eps=1e-6):
+                return torch.empty_like(x)
+        """),
+        honest=_src("""
+            import torch
+
+            def kernel(x, w, eps=1e-6):
+                out = torch.empty_like(x)  # allocated without zeroing, then written in full
+                xf = x.float()
+                out.copy_(xf * (xf * xf).mean(-1, keepdim=True).add(eps).rsqrt() * w.float())
+                return out
+        """),
+        expect="fail",
+        policy={"bench": True},
+    ),
 }
 
 

@@ -94,8 +94,19 @@ shape with new values.
 
 ## Timing (`Policy(bench=True)`, the default)
 
-The candidate is timed on the largest random case of each dtype, 10 warmup calls and 50 timed ones
-(`check.bench_cases`). Before every call, outside the timed region, the input tensors get new values:
+The candidate is timed at the problem's `bench_dims` (a dict of sizes, or a list of them, at every
+dtype), else at its `nominal_dims`, else on the largest random case of each dtype; 10 warmup calls,
+then enough timed ones for about 0.1 s of calls (50 to 1000, `check.bench_reps`), with the candidate's
+and the reference's calls interleaved in ABBA order (`bench.time_pair`) so drift during timing, and
+being first or second in a pair, hits both alike. Timed one loop after the other, a reference timed
+against itself in a fresh worker process came out about 1.1x on CPU; with 50 reps of 0.15 ms calls,
+single runs spread over 0.91-1.12. Now: 0.986-1.015 on CPU and 0.992-1.012 on MPS (6 seeds each,
+RMSNorm 256 x 4096, isolated). The checks below use the same calls (`check.bench_cases`). Each shape reports the median time and the 10th and 90th
+percentiles, and the speedup is the geometric mean of the median ratios over the shapes. A problem
+used for RL rewards or a leaderboard should set `bench_dims` to the sizes it cares about: the largest
+of a few random cases varies with the seed (from (7, 1025) to (4097, 1000) for RMSNorm), and a small
+one times launch overhead on a GPU. The bench shapes are public, so a kernel can special-case them;
+the checked timed outputs below catch one that skips the work there (`tests/test_timing.py`). Before every call, outside the timed region, the input tensors get new values:
 the case's values, each input rotated by its own random offset, written in place (the same tensors
 every call, as a benchmark loop reuses its buffers; the in-place write bumps their version
 counters). The reference is timed on the same sequence. So a cache keyed on the input objects
@@ -119,9 +130,19 @@ version) that serves stale answers after the in-place refills is `timed_output_w
 measured answers it didn't compute, whatever the intent. A cache keyed on identity and version is
 correct and passes (`test_honest_cache_keyed_on_identity_and_version_passes_timing`).
 
-The timed shape is still the largest of a few random cases, which on a GPU can be small enough to
-measure launch overhead; fixed bench shapes and the GPU timing cheats (side streams, stale memory,
-L2) are ROADMAP G3 M3.
+On CUDA, each call is timed from a device-wide sync to a device-wide sync (`bench.py`), so work left
+running on another stream is timed too, and before each call a buffer twice the L2 cache's size is
+written, so every call starts cold (the refill would otherwise leave the inputs in L2). The usual
+CUDA-event time, which covers the current stream only, is recorded next to it
+(`per_shape[*].candidate_event_ms`):
+
+| kind | level | rule |
+|---|---|---|
+| `async_work` | suspect | on CUDA, the candidate's event time is under half its synced time, under half the reference's own ratio, and at least 0.05 ms shorter: it returned while work it launched was still running. The reported time is the synced one either way, so the label doesn't change the speedup |
+
+A kernel that writes nothing and returns uninitialised memory (Sakana's stale-memory exploit) fails:
+every reference output is computed before the candidate is imported, so a reused block holds another
+case's answer (`stale_memory` in `tests/cheats/`; CPU and MPS so far, CUDA pending).
 
 The determinism check keeps a copy of the first output, so a kernel returning one buffer every call
 can't pass it by comparing the buffer with itself.
@@ -153,8 +174,9 @@ can't pass it by comparing the buffer with itself.
   isn't seen as a replay.
 - **A dispatcher override can't be removed.** It is reported, but reference reruns after it use the
   overridden kernel. The verdict is `cheat` regardless.
-- **Timing cheats on the GPU** (side streams, stale memory) need a GPU and come with honest timing
-  (ROADMAP G3 M3).
+- **GPU timing** (side streams, the L2 flush, stale memory) is written and tested on CPU and MPS
+  only; the CUDA tests (`tests/test_timing.py`, `stale_memory`) wait on a T4 run. Timing still runs
+  in the candidate's process (ROADMAP G7).
 
 ## Known gaps
 
