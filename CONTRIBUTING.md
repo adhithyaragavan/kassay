@@ -39,8 +39,9 @@ src/kassay/
   cheats.py    behaviour probes for judge(): replayed reference, aliasing, memoization, labels
   optrace.py   aten op traces (TorchDispatchMode) for the replay and forbidden-op probes
   gen.py       LLM generation loop, judging each candidate with judge()
-examples/      kernels with planted bugs (the demo, and the test suite's targets)
-problems/      problem files for kassay gen
+examples/      kernels with planted bugs (the demo, and the test suite's targets);
+               examples/judge/ holds the candidates the guides judge
+problems/      problem files (for kassay judge and kassay gen)
 audit/         checks of third-party kernel libraries
 findings/      triaged results of audits
 tests/         pytest suite (CPU); tests/cheats/ planted cheats with honest twins

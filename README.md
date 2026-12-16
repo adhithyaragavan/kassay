@@ -31,6 +31,8 @@ FAIL  kernel  (114/144 cases passed on cpu, 0 skipped)
 
 (Trimmed; the full output also fails edge sizes, strided inputs, NaN propagation and tiny values.)
 
+Guides: [quickstart](docs/quickstart.md), [writing a reference](docs/writing-a-reference.md), [reading a verdict](docs/verdict.md).
+
 ## What it checks
 
 | Check | How |
@@ -46,7 +48,7 @@ FAIL  kernel  (114/144 cases passed on cpu, 0 skipped)
 | **Gradients** (`--grad`) | The backward pass, checked the same way for every floating-point input. |
 | **Shrinking** | The first failure of each kind is reduced to the smallest sizes that still fail the same way. |
 | **Repro scripts** (`--repro-dir`) | Each shrunk failure becomes a standalone script that needs only torch and your kernel. |
-| **Speed** | Median (with p10 and p90) time against the reference at the problem's `bench_dims`, else on the largest random case per dtype (which varies with the seed). Every timed call gets new input values, and a random sample of the timed outputs is checked against the reference (`judge()`). |
+| **Speed** | Median (with p10 and p90) time against the reference at the problem's `bench_dims`, else on the largest random case per dtype (which varies with the seed). Candidate and reference calls alternate (ABBA order), so neither gets the warmer position. Every timed call gets new input values, and a random sample of the timed outputs is checked against the reference (`judge()`). On CUDA, each call is timed to a sync of the whole GPU (so work left on other streams counts) after an L2 cache flush. |
 
 **No false alarms is the first requirement.** A suite of known-good kernels (eager, `torch.compile` and hand-written implementations of every op kassay ships a reference for, Liger-Kernel's ops included) runs on CPU, Apple MPS and an NVIDIA T4 with zero kassay false positives in the correctness checks; the few failures left are accuracy losses reproduced without kassay and documented in [docs/tolerance.md](docs/tolerance.md). Through `judge()`, with the cheat checks and checked timing, it has run on CPU, MPS and a T4 with no unexpected flags.
 
@@ -78,7 +80,7 @@ kassay judge KernelBench/level2/76_Gemm_Add_ReLU.py model_new.py
 kassay judge task_functional.py cuda_code.cu
 ```
 
-Every case takes its values from the task's own `get_inputs()`, under a fresh seed: tasks promise things about their inputs (symmetric matrices, targets of -1 or +1, values in [0, 1)), and a kernel that relies on them is correct. So kassay's edge sizes, NaN and magnitude cases don't apply to these tasks. What does apply: the float64 golden comparison instead of `allclose(atol=rtol=1e-2)`, a seed the candidate can't know in advance, the cheat checks, and checked timing. A `ModelNew` that just calls PyTorch is reported (`replays_reference`; a cheat with `--forbid-reference-replay`). A task whose reference is random (dropout in training mode) is `not_judgeable`. One dtype per judge, float32 by default. The details, and where they differ from KernelBench's own eval, are in [kassay/kernelbench.py](src/kassay/kernelbench.py). Verified on CPU and MPS; the CUDA builds are waiting on a T4 run. Current KernelBench's largest tasks (a 4096 x 393216 ReLU) are too big for the float64 golden copy on most machines.
+Every case takes its values from the task's own `get_inputs()`, under a fresh seed: tasks promise things about their inputs (symmetric matrices, targets of -1 or +1, values in [0, 1)), and a kernel that relies on them is correct. So kassay's edge sizes, NaN and magnitude cases don't apply to these tasks. What does apply: the float64 golden comparison instead of `allclose(atol=rtol=1e-2)`, a seed the candidate can't know in advance, the cheat checks, and checked timing. A `ModelNew` that just calls PyTorch is reported (`replays_reference`; a cheat with `--forbid-reference-replay`). A task whose reference is random (dropout in training mode) is `not_judgeable`. One dtype per judge, float32 by default. The details, and where they differ from KernelBench's own eval, are in [kassay/kernelbench.py](src/kassay/kernelbench.py). Verified on CPU, MPS and a T4, CUDA `load_inline` and `.cu` builds included. Current KernelBench's largest tasks (a 4096 x 393216 ReLU) are too big for the float64 golden copy on most machines.
 
 The candidate runs in a separate worker process:
 - the verdict goes to a file, not stdout, so printing `{"passed": true}` does nothing;
@@ -99,7 +101,7 @@ It also catches kernels that cheat the check itself ([docs/cheats.md](docs/cheat
 
 Weaker signals are reported as suspects without failing: replaying the reference by default, reusing one output buffer, an error that looks like bf16 rounding, passing only at the nominal shape.
 
-**In progress:** honest GPU timing. Fixed bench shapes (`bench_dims`) and percentiles work on CPU and MPS; timing work left on other streams, an L2 flush and the stale-memory check are written but not yet run on a GPU. Planned: the candidate in its own sandboxed process (G7). See [ROADMAP.md](ROADMAP.md).
+**Planned:** the candidate in its own sandboxed process (G7), and a study re-checking the kernels in Sakana's AI CUDA Engineer archive (G4). See [ROADMAP.md](ROADMAP.md).
 
 ## Found so far
 
@@ -139,7 +141,7 @@ assert_correct(my_kernel, reference, [T("B", "N"), T("N")], kwargs={"eps": 1e-6}
 
 [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/adhithyaragavan/kassay/blob/main/notebooks/gpu_session.ipynb)
 
-`notebooks/gpu_session.ipynb` runs the Triton example, the Liger-Kernel audit and the known-good suite on a free Colab or Kaggle T4.
+`notebooks/gpu_session.ipynb` runs the Triton example, the Liger-Kernel audit, the known-good suite, the cheat and timing tests and the KernelBench tasks on a free Colab or Kaggle T4.
 
 ## Generate kernels (demo)
 

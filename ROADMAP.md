@@ -80,7 +80,7 @@ kassay is the **referee for AI-written GPU kernels**: it catches kernels that ar
 - [x] README rewritten around the referee (2026-12-09): the allclose-passes-but-kassay-fails example, `judge()`, "found so far", related work. A feature-by-feature comparison with other checkers waits until cheat detection exists
 - [ ] Launch: Show HN, GPU MODE Discord, r/LocalLLaMA; integration offers to KernelBench and the GPU MODE leaderboard (drafted by Claude, posted by the owner)
 - [ ] Side door: pytest plugin collecting `@verify` kernels, and a GitHub Action
-- [ ] Docs: quickstart, writing a reference, reading a verdict
+- [x] Docs: quickstart, writing a reference, reading a verdict (2026-12-16: `docs/quickstart.md`, `docs/writing-a-reference.md`, `docs/verdict.md`, linked from the README; `tests/test_docs.py` runs every example in them and checks the values they show, on CPU and MPS)
 
 **Done when:** an external project or team uses kassay on its own kernels.
 

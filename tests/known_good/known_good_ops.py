@@ -42,6 +42,7 @@ def _load(rel: str):
 ex_rms = _load("examples/rmsnorm.py")
 ex_softmax = _load("examples/softmax.py")
 prob_rms = _load("problems/rmsnorm.py")
+prob_softmax = _load("problems/softmax.py")
 liger = _load("audit/liger_refs.py")
 
 CHUNK = 256  # chunk width for the hand-written reductions; N in the size pool goes up to 4097
@@ -273,6 +274,7 @@ OPS: dict[str, Op] = {
     "examples.softmax": Op(ex_softmax.reference, [liger.X], ex_softmax.softmax_stable, softmax_online),
     # problems/
     "problems.rmsnorm": Op(prob_rms.reference, prob_rms.inputs, rmsnorm_eager, rmsnorm_hand, prob_rms.kwargs),
+    "problems.softmax": Op(prob_softmax.reference, prob_softmax.inputs, softmax_eager, softmax_online),
     # audit/liger_refs.py
     "liger.rms_norm_llama": Op(liger.ref_rms_llama, [liger.X, liger.W], rms_llama_eager, rms_llama_hand, {"eps": liger.EPS}),
     "liger.rms_norm_gemma": Op(liger.ref_rms_gemma, [liger.X, liger.W], rms_gemma_eager, rms_gemma_hand, {"eps": liger.EPS}),
