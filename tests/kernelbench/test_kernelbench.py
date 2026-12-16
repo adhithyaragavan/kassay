@@ -10,13 +10,14 @@ from __future__ import annotations
 
 import os
 import shutil
+import sys
 import textwrap
 from pathlib import Path
 
 import pytest
 import torch
 
-from kassay.judge import Policy, judge
+from kassay.judge import Policy, _clean_env, judge
 
 TASKS = Path(__file__).parent / "tasks"
 DEVICE = os.environ.get("KASSAY_TEST_DEVICE", "cpu")  # the GPU notebook sets cuda
@@ -415,6 +416,39 @@ def test_extension_without_forward_is_a_compile_error(tmp_path):
     v = _judge_ext(tmp_path, EXT_NO_FORWARD)
     assert v.status == "compile_error", v.summary
     assert "forward" in v.summary
+
+
+def _without_ninja(monkeypatch):
+    path = "/usr/bin:/bin"
+    if shutil.which("ninja", path=os.pathsep.join([os.path.dirname(sys.executable), path])):
+        pytest.skip("ninja is installed in /usr/bin, /bin or next to Python")
+    monkeypatch.setenv("PATH", path)
+
+
+@pytest.mark.parametrize("kind", ["load_inline", "extension_source"])
+def test_missing_ninja_is_an_infra_error(tmp_path, monkeypatch, kind):
+    """A correct candidate that can't be built because the judge's machine has no ninja (a T4 run
+    on Colab, 2026-12-16) is the environment's fault: infra_error, not compile_error."""
+    _without_ninja(monkeypatch)
+    if kind == "load_inline":
+        v = _judge(tmp_path, "relu", CPP_HONEST, name="cpp_honest")
+    else:
+        v = _judge_ext(tmp_path, EXT_HONEST, name="honest")
+    assert v.status == "infra_error", v.summary
+    assert "pip install ninja" in v.summary
+
+
+@pytest.mark.skipif(shutil.which("ninja") is None, reason="needs ninja")
+def test_a_candidate_cannot_claim_ninja_is_missing(tmp_path):
+    src = 'raise RuntimeError("Ninja is required to load C++ extensions (pip install ninja to get it)")\n'
+    v = _judge(tmp_path, "relu", src)
+    assert v.status == "compile_error", v.summary
+
+
+def test_worker_finds_tools_installed_next_to_python(monkeypatch):
+    """pip puts ninja next to the venv's python, which is not on PATH unless the venv is activated."""
+    monkeypatch.setenv("PATH", "/usr/bin:/bin")
+    assert _clean_env()["PATH"].split(os.pathsep)[0] == os.path.dirname(sys.executable)
 
 
 def test_extension_needs_a_task_that_takes_fn(tmp_path):

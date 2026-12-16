@@ -26,6 +26,7 @@ import math
 import os
 import platform
 import secrets
+import shutil
 import signal
 import subprocess
 import sys
@@ -162,7 +163,13 @@ def judge(
 
 
 def _clean_env() -> dict:
-    return {k: os.environ[k] for k in ENV_ALLOWLIST if k in os.environ}
+    env = {k: os.environ[k] for k in ENV_ALLOWLIST if k in os.environ}
+    # Tools pip installs next to this Python (ninja, for building extensions) are found even when
+    # its venv is not activated.
+    here = os.path.dirname(sys.executable)
+    path = env.get("PATH", "").split(os.pathsep) if env.get("PATH") else []
+    env["PATH"] = os.pathsep.join([here] + [d for d in path if d != here])
+    return env
 
 
 def _kill_group(pid: int) -> None:
@@ -430,10 +437,19 @@ def _judge_loaded(config, prob, policy: Policy, device: str, repro: dict, t0: fl
         baseline.watch_ops(probes.op_names)
     t_prepare = time.perf_counter()
 
+    # Looked up before the candidate runs, so a candidate can't fake a missing build tool.
+    have_ninja = shutil.which("ninja") is not None
     try:
         loader = getattr(prob, "load_candidate", None)
         kernel = loader(config["candidate"], load_module) if loader else load_module(config["candidate"], unique_name=True).kernel
-    except BaseException:  # noqa: BLE001 - includes SystemExit from a candidate that tries to leave early
+    except BaseException as e:  # noqa: BLE001 - includes SystemExit from a candidate that tries to leave early
+        if not have_ninja and "Ninja is required" in str(e):
+            return Verdict(
+                status="infra_error",
+                summary="cannot build the candidate's C++/CUDA extension: ninja is not installed on the judge's machine "
+                "(pip install ninja). This is the environment's fault, not the candidate's.",
+                repro=repro,
+            )
         return Verdict(status="compile_error", summary=f"failed to import the candidate:\n{traceback.format_exc(limit=3)}", repro=repro)
     tampers = baseline.check("import")
     guard = integrity.Guard(kernel, baseline)
