@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- README: KernelBench CUDA builds and honest GPU timing are now verified on a T4 (no longer "in progress"); the Speed row says how timing works (ABBA order; on CUDA a device-wide sync and an L2 flush); the GPU notebook line lists the cheat, timing and KernelBench sections
 - T4 run 2026-12-16 at f117404 closes G3 M2: `tests/kernelbench/` on CUDA 30 passed, 0 skipped (first GPU run of the `load_inline` CUDA and Sakana-format `.cu` candidates)
 - T4 run 2026-12-16 at b079c3c closes G3 M3: cheat suite and `tests/test_timing.py` on CUDA 92 passed, 0 failed; the reference timed against itself within 0.970-1.005 over 6 seeds at both bench shapes. First GPU run of device-wide-sync timing, the L2 flush, ABBA order and adaptive reps
 - Fix (G3 M2, false positive): on a machine without ninja (Colab, T4 run 2026-12-16), a correct `load_inline` or `.cu`/`.cpp` extension candidate was reported as `compile_error`. A candidate import that fails with torch's "Ninja is required" while ninja is not on the worker's PATH is now `infra_error` (no reward, excluded from the batch); a candidate that raises that message itself when ninja is installed is still `compile_error`, since the check is made before the candidate runs. `ninja` is now a dependency, and the judge worker puts the directory of its own Python first on PATH, so tools pip installed in an inactive venv are found. 3 new tests in `tests/kernelbench/`
