@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 
 import torch
@@ -58,3 +58,8 @@ class Problem:
     dtypes: Sequence[torch.dtype] = (torch.float32, torch.float16, torch.bfloat16)
     dims: dict[str, Sequence[int]] = field(default_factory=dict)
     name: str = ""
+    # seed -> the tensor inputs' values (CPU), for a problem that brings its own input distribution
+    # (a KernelBench task's get_inputs()). Cases then take their values from it instead of drawing
+    # their own, and only "random" cases are generated: the other kinds change values the task may
+    # constrain (symmetric matrices, targets of -1 or +1). Shapes are fixed by `inputs`.
+    sample: Callable[[int], list] | None = None

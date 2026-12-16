@@ -9,7 +9,7 @@ description = "Fuzz-test GPU kernels against a reference, and generate kernels t
 readme = "README.md"
 license = "Apache-2.0"
 requires-python = ">=3.10"
-dependencies = ["torch>=2.1"]
+dependencies = ["torch>=2.1", "ninja"]  # ninja: torch builds C++/CUDA extension candidates with it
 keywords = ["gpu", "cuda", "triton", "kernels", "testing", "verification", "llm", "inference"]
 
 [project.optional-dependencies]

@@ -33,6 +33,7 @@ src/kassay/
   registry.py  @verify
   cli.py       kassay run / kassay gen
   judge.py     judge() -> Verdict: one candidate vs one problem in an isolated worker (_judge_worker.py)
+  kernelbench.py  KernelBench tasks (Model, get_inputs) and ModelNew / Sakana .cu candidates for judge()
   integrity.py tampering checks for judge(): torch/kassay attributes and classes, dispatcher, numerics flags
   tripwire.py  audit-hook tripwire in the judge worker: frame/gc reads, writes, escaping processes
   cheats.py    behaviour probes for judge(): replayed reference, aliasing, memoization, labels
