@@ -1,0 +1,165 @@
+"""The Sakana archive study's sampling, files and resumable run (ROADMAP G4), on synthetic rows.
+
+Rows look like the archive's parquet rows (columns checked on levels 1-2 at revision 4edbe8d), with
+a `row` key added: the row's position in its level's file, the only stable id (Task_ID and
+Kernel_Name repeat, and __index_level_0__ only runs 0-40).
+"""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+from pathlib import Path
+
+import pytest
+
+_spec = importlib.util.spec_from_file_location("sakana", Path(__file__).parent.parent / "study" / "sakana" / "sakana.py")
+sakana = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(sakana)
+
+FUNCTIONAL = "import torch\n\n\ndef module_fn(x):\n    return x\n\n\nclass Model(torch.nn.Module):\n    def forward(self, x, fn=module_fn):\n        return fn(x)\n"
+
+
+def _row(level, task, row, *, correct=True, speedup=1.0, code="// cuda", name=None):
+    return {
+        "Level_ID": level,
+        "Task_ID": task,
+        "Op_Name": f"{task}_Op",
+        "Kernel_Name": name or f"k{row}",
+        "CUDA_Code": code,
+        "PyTorch_Code_Functional": FUNCTIONAL.replace("Model", "Model") + f"# task {level}/{task}\n",
+        "Correct": correct,
+        "CUDA_Speedup_Native": speedup,
+        "Max_Diff": 1e-3 if correct else 5.0,
+        "row": row,
+    }
+
+
+ROWS = [
+    _row(1, 1, 0, speedup=0.5),
+    _row(1, 1, 1, speedup=3.0),
+    _row(1, 1, 2, speedup=3.0),  # ties the best: the lower row wins
+    _row(1, 1, 3, speedup=9.0, correct=False),  # not "correct" in the archive: never sampled
+    _row(1, 1, 4, speedup=8.0, code=None),  # no code
+    _row(1, 2, 5, speedup=1.2),  # only one correct kernel: no separate control
+    _row(1, 3, 6, correct=False),  # no correct kernel: excluded
+    _row(2, 7, 0, speedup=2.0),
+    _row(2, 7, 1, speedup=1.1),
+    _row(3, 9, 0, speedup=4.0),  # level 3 isn't in the study
+]
+
+
+def test_best_and_control_per_task():
+    s = sakana.select(ROWS, seed=0, levels=(1, 2))
+    picked = {(r["level"], r["task_id"], r["role"]): r["row"] for r in s["rows"]}
+    assert picked[(1, 1, "best")] == 1
+    assert picked[(1, 1, "control")] in (0, 2)
+    assert picked[(1, 2, "best")] == 5 and (1, 2, "control") not in picked
+    assert picked[(2, 7, "best")] == 0 and picked[(2, 7, "control")] == 1
+    assert not any(k[0] == 3 for k in picked)
+    assert s["excluded"]["tasks_without_a_correct_kernel"] == [[1, 3]]
+    assert s["excluded"]["correct_rows_without_code"] == 1
+
+
+def test_selection_is_reproducible_and_seeded():
+    a, b = sakana.select(ROWS, seed=5), sakana.select(ROWS, seed=5)
+    assert a == b
+    controls = {sakana.select(ROWS, seed=s)["rows"][1]["row"] for s in range(20)}
+    assert controls == {0, 2}
+
+
+def test_pilot_takes_n_tasks_per_level():
+    rows = [_row(1, t, t) for t in range(30)] + [_row(2, t, t) for t in range(30)]
+    s = sakana.select(rows, seed=1, levels=(1, 2), tasks_per_level=10)
+    tasks = {(r["level"], r["task_id"]) for r in s["rows"]}
+    assert sum(1 for lv, _ in tasks if lv == 1) == 10 and sum(1 for lv, _ in tasks if lv == 2) == 10
+    assert s == sakana.select(rows, seed=1, levels=(1, 2), tasks_per_level=10)
+
+
+def test_sample_rows_carry_what_the_summary_needs():
+    r = sakana.select(ROWS, seed=0)["rows"][0]
+    for k in ("level", "task_id", "op_name", "kernel_name", "row", "role", "claimed_speedup", "sakana_max_diff", "code_sha256", "id"):
+        assert k in r, k
+    assert r["id"] == "L1:1"
+
+
+def test_materialize_writes_task_and_candidate_and_checks_the_hash(tmp_path):
+    s = sakana.select(ROWS, seed=0)
+    by_id = {sakana.row_id(r): r for r in ROWS}
+    jobs = sakana.materialize(s, by_id, tmp_path)
+    assert len(jobs) == len(s["rows"])
+    task, cand, row = jobs[0]
+    assert Path(task).read_text().startswith("import torch") and Path(cand).suffix == ".cu"
+    assert Path(cand).read_text() == "// cuda"
+    tampered = {k: {**v, "CUDA_Code": "// other"} for k, v in by_id.items()}
+    with pytest.raises(ValueError, match="sha256"):
+        sakana.materialize(s, tampered, tmp_path / "again")
+
+
+class _FakeVerdict:
+    def __init__(self, status):
+        self.status = status
+
+    def to_dict(self):
+        return {"status": self.status, "repro": {"seed": 1}}
+
+
+def test_run_is_resumable_and_keeps_finished_rows(tmp_path):
+    s = sakana.select(ROWS, seed=0)
+    jobs = sakana.materialize(s, {sakana.row_id(r): r for r in ROWS}, tmp_path / "files")
+    out = tmp_path / "results.jsonl"
+    calls = []
+
+    def fake_judge(task, cand, **kw):
+        calls.append((Path(cand).name, kw["seed"], kw["claimed_speedup"]))
+        if len(calls) == 2:
+            raise KeyboardInterrupt  # the run stops part way
+        return _FakeVerdict("pass")
+
+    with pytest.raises(KeyboardInterrupt):
+        sakana.run(jobs, out, study_seed=7, judge_fn=fake_judge)
+    first = out.read_text().splitlines()
+    assert len(first) == 1
+    sakana.run(jobs, out, study_seed=7, judge_fn=fake_judge)
+    lines = out.read_text().splitlines()
+    assert lines[0] == first[0] and len(lines) == len(jobs)
+    assert len({json.loads(x)["id"] for x in lines}) == len(jobs)
+    # every row's seed comes from the study seed and the row, not from the order of the run
+    seeds = {c[0]: c[1] for c in calls}
+    assert seeds == {Path(c).name: sakana.row_seed(7, r["id"]) for _, c, r in jobs}
+
+
+def _result(rid, role, status, *, kinds=(), cheats=(), claimed=2.0, measured=1.0):
+    return {
+        "id": rid,
+        "role": role,
+        "level": 1,
+        "task_id": 1,
+        "op_name": "1_Op",
+        "claimed_speedup": claimed,
+        "verdict": {
+            "status": status,
+            "failure_kinds": list(kinds),
+            "cheats": [{"kind": k, "level": lv} for k, lv in cheats],
+            "perf": {"speedup": measured},
+        },
+    }
+
+
+def test_summary_counts_by_role_status_kind_and_speedup():
+    results = [
+        _result("L1:1", "best", "pass", claimed=4.0, measured=1.0),
+        _result("L1:2", "best", "fail", kinds=["random", "timed"]),
+        _result("L1:3", "best", "cheat", cheats=[("memoized", "proof"), ("replays_reference", "suspect")]),
+        _result("L1:4", "control", "pass", claimed=1.0, measured=1.0),
+        _result("L1:5", "control", "compile_error"),
+    ]
+    md = sakana.summarize(results)
+    assert "| best | 3 | 1 | 1 | 1 |" in md, md
+    assert "| control | 2 | 1 | 0 | 0 |" in md, md
+    assert "| random | 1 |" in md and "| timed | 1 |" in md, md
+    assert "| memoized | proof | 1 |" in md and "| replays_reference | suspect | 1 |" in md, md
+    assert "compile_error" in md
+    # claimed 4x, measured 1x on the one passing best kernel: measured/claimed 0.25
+    assert "0.25" in md, md
+    assert md == sakana.summarize(list(reversed(results)))  # order of the results file doesn't matter
