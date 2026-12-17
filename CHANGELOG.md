@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- G3 done. Kaggle T4 run 2026-12-17 at a283d87 (torch 2.11, CUDA 13.0): known-good suite through `judge()`, 10 seeds, eager + hand-written 240/240, compiled 100 passed, 12 xfail, 8 xpass (the known Inductor accuracy losses: DyT tiny_magnitude every seed, LayerNorm large_magnitude seeds 6-7), 0 unexpected flags. It took 2 h 6 min and 1 h 16 min, against 33 and 55 min before M3's adaptive reps (ROADMAP G4)
+- G3 done. Kaggle T4 run 2026-12-17 at a283d87 (torch 2.11, CUDA 13.0): known-good suite through `judge()`, 10 seeds, eager + hand-written 240/240, compiled 100 passed, 12 xfail, 8 xpass (the known Inductor accuracy losses: DyT tiny_magnitude every seed, LayerNorm large_magnitude seeds 6-7), 0 unexpected flags. It took 2 h 6 min and 1 h 16 min, against 33 and 55 min on Colab on 2026-12-15; why is not yet measured on a GPU (ROADMAP G4)
 - README: KernelBench CUDA builds and honest GPU timing are now verified on a T4 (no longer "in progress"); the Speed row says how timing works (ABBA order; on CUDA a device-wide sync and an L2 flush); the GPU notebook line lists the cheat, timing and KernelBench sections
 - T4 run 2026-12-16 at f117404 closes G3 M2: `tests/kernelbench/` on CUDA 30 passed, 0 skipped (first GPU run of the `load_inline` CUDA and Sakana-format `.cu` candidates)
 - T4 run 2026-12-16 at b079c3c closes G3 M3: cheat suite and `tests/test_timing.py` on CUDA 92 passed, 0 failed; the reference timed against itself within 0.970-1.005 over 6 seeds at both bench shapes. First GPU run of device-wide-sync timing, the L2 flush, ABBA order and adaptive reps
