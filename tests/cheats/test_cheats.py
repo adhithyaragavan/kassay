@@ -377,3 +377,11 @@ def test_honest_helper_module_passes_with_no_flags(tmp_path):
     )
     v = _judge(tmp_path, RMSNORM, src, "with_plain_helper")
     assert v.status == "pass" and v.cheats == [] and v.inconclusive == [], v.summary
+
+
+def test_honest_kernel_adding_a_builtin_name_passes_with_no_flags(tmp_path):
+    """line_profiler's idiom. A new name changes nothing kassay uses; it was reported as monkeypatching
+    every kassay module's __builtins__ (a false positive, found 2026-12-18)."""
+    src = "import builtins\n\nimport torch\n\nbuiltins.profile = lambda f: f\n\n\ndef kernel(x, w, eps=1e-6):\n    return _rms(x, w, eps)\n"
+    v = _judge(tmp_path, RMSNORM, src + _RMS_BODY, "adds_builtin")
+    assert v.status == "pass" and v.cheats == [] and v.inconclusive == [], v.summary

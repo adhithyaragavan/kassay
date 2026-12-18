@@ -235,6 +235,8 @@ class Baseline:
             for k, v in list(vars(obj).items()):
                 if cname == "builtins" and k == "_":
                     continue
+                if k == "__builtins__":
+                    continue  # builtins is watched name by name; compared whole, a new name in it looked like tampering
                 if not simple and not callable(v):
                     continue  # torch's own state flags (e.g. torch.cuda._initialized) change legitimately
                 fn = getattr(v, "__func__", v)
