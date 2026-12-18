@@ -142,11 +142,13 @@ def judge(
     claimed_speedup: float | None = None,
     timeout_s: float = 600,
     isolate: bool = True,
+    build_cache: str | os.PathLike | None = None,
 ) -> Verdict:
     """Judge `candidate` (a module defining `kernel`) against `problem` (a module defining `reference`, `inputs`).
 
     seed: None draws a fresh random seed (recorded in `verdict.repro`), so a candidate can't
     prepare for the exact inputs. isolate=False runs in this process: faster, for trusted code only.
+    build_cache: a directory of extension candidates compiled ahead of time (kassay.buildcache).
     """
     config = {
         "problem": str(Path(problem).resolve()),
@@ -157,6 +159,11 @@ def judge(
         "claimed_speedup": claimed_speedup,
         "isolated": isolate,
     }
+    if build_cache is not None:
+        from .buildcache import entry
+
+        if Path(candidate).is_file() and (builds := entry(candidate, build_cache)).is_dir():
+            config["prebuilt"] = str(builds.resolve())
     if not isolate:
         return run_config(config)
     return _run_isolated(config, timeout_s)
@@ -201,6 +208,9 @@ def _run_isolated(config: dict, timeout_s: float) -> Verdict:
         # load_inline builds go here, never to a shared cache: torch reuses a build by extension name,
         # so another candidate's build (or one planted for it) could be loaded in place of this one's.
         env["TORCH_EXTENSIONS_DIR"] = str(Path(tmp) / "torch_extensions")
+        if config.get("prebuilt"):
+            # A copy, outside the candidate's working directory: the worker never sees the cache itself.
+            config = {**config, "prebuilt": shutil.copytree(config["prebuilt"], str(Path(tmp) / "prebuilt"))}
         r, w = os.pipe()
         try:
             proc = subprocess.Popen(
@@ -382,6 +392,7 @@ def run_config(config: dict) -> Verdict:
             repro["format"] = "kernelbench"
             prob = kernelbench.Task(prob, policy.dtypes, config["seed"], device)
             repro["kernelbench"] = prob.info
+            prob.prebuilt = config.get("prebuilt")
     except kernelbench.NotJudgeable as e:
         return Verdict(status="not_judgeable", summary=f"NOT JUDGEABLE  {e}", repro=repro)
     except BaseException:  # noqa: BLE001 - the problem or the environment is broken, not the candidate

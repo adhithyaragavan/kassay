@@ -42,7 +42,6 @@ from __future__ import annotations
 
 import contextlib
 import copy
-import hashlib
 import inspect
 import random
 from collections.abc import Callable
@@ -113,6 +112,7 @@ class Task:
         self.dims: dict = {}
         self.budget = DEFAULT_BUDGET
         self.device = device
+        self.prebuilt: str | None = None  # this candidate's builds (buildcache.entry), if judge() was given a cache
         rng = random.Random(f"kassay.kernelbench/{seed}")
         self.weight_seed = rng.randrange(1 << 63)
         self.info: dict = {"weight_seed": self.weight_seed}
@@ -224,11 +224,21 @@ class Task:
                 "an extension source candidate needs a task whose Model.forward takes fn= "
                 "(Sakana's PyTorch_Code_Functional format); this task's doesn't"
             )
-        from torch.utils.cpp_extension import load
+        from . import buildcache
 
-        with open(path, "rb") as f:
-            digest = hashlib.sha256(f.read()).hexdigest()[:16]
-        ext = load(name=f"kassay_candidate_{digest}", sources=[str(path)])
+        name = buildcache.extension_name(path)
+        ext = None
+        lib = buildcache.find_in(self.prebuilt, buildcache.tag(buildcache.arch_for(path))) if self.prebuilt else None
+        if lib is not None:
+            try:
+                ext = buildcache.load(lib, name)
+            except ImportError:  # built on a machine with another libc, say: not the candidate's fault
+                pass
+        self.info["build"] = "source" if ext is None else "prebuilt"
+        if ext is None:
+            from torch.utils.cpp_extension import load
+
+            ext = load(name=name, sources=[str(path)])
         fwd = getattr(ext, "forward", None)
         if not callable(fwd):
             raise AttributeError('the extension binds no `forward` (PYBIND11_MODULE ... m.def("forward", ...))')

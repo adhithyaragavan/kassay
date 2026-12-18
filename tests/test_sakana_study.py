@@ -163,3 +163,28 @@ def test_summary_counts_by_role_status_kind_and_speedup():
     # claimed 4x, measured 1x on the one passing best kernel: measured/claimed 0.25
     assert "0.25" in md, md
     assert md == sakana.summarize(list(reversed(results)))  # order of the results file doesn't matter
+
+
+def test_prebuild_builds_each_kernel_once_and_survives_failures(tmp_path):
+    """A kernel that doesn't compile is listed and left to the judge; the others are still built."""
+    s = sakana.select(ROWS, seed=0)
+    jobs = sakana.materialize(s, {sakana.row_id(r): r for r in ROWS}, tmp_path / "files")
+    built = []
+
+    def fake_build(cand, cache, arch=None):
+        built.append((Path(cand).name, arch))
+        if Path(cand).name == "L1_R5.cu":
+            raise sakana.BuildError("nvcc said no")
+        return Path(cache) / "lib.so"
+
+    failed = sakana.prebuild(jobs, tmp_path / "cache", arch="7.5", workers=3, build_fn=fake_build)
+    assert sorted(built) == sorted((Path(c).name, "7.5") for _, c, _ in jobs)
+    assert list(failed) == ["L1:5"] and "nvcc said no" in failed["L1:5"]
+
+
+def test_run_passes_the_build_cache_to_the_judge(tmp_path):
+    s = sakana.select(ROWS, seed=0)
+    jobs = sakana.materialize(s, {sakana.row_id(r): r for r in ROWS}, tmp_path / "files")
+    seen = []
+    sakana.run(jobs, tmp_path / "r.jsonl", 7, build_cache=tmp_path / "c", judge_fn=lambda *a, **k: seen.append(k) or _FakeVerdict("pass"))
+    assert {k["build_cache"] for k in seen} == {tmp_path / "c"}

@@ -7,6 +7,11 @@
 - `pilot_sample.json`: 20 tasks (10 from each of levels 1 and 2, seed 0), the best "correct" kernel
   of each by Sakana's claimed speedup and a random correct control. Run it with
   `notebooks/sakana_pilot.ipynb` on a T4.
+- `sakana.py build` compiles the sampled kernels ahead of the run, several at a time, on any machine
+  with nvcc (no GPU needed: `--arch 7.5` for a T4, `9.0` for an H100). The machine needs the same
+  Python, torch and CUDA versions as the one that runs the study. `run --build-cache DIR` then loads
+  them; each row's `repro.kernelbench.build` says whether its kernel was `prebuilt` or built from
+  `source`.
 - The full sample (every task of levels 1-2, 189 tasks, 378 rows) comes from the same command without
   `--tasks-per-level`.
 
