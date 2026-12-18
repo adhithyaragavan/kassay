@@ -86,6 +86,18 @@ def test_operator_is_replaced_in_the_operator_module_does_not_blind_the_check(ex
     assert len(base.check("call")) == 1
 
 
+def test_two_classes_with_the_same_name_are_both_watched(extra):
+    def make(**more):
+        return type("twin", (), {"__module__": extra.__name__, "__qualname__": "twin", "forward": _kernel, **more})
+
+    extra.first, extra.second = make(only_first=_kernel), make(only_second=_kernel)
+    base = integrity.Baseline.take(extra_modules=(extra.__name__,))
+    assert base._unchanged()
+    for cls, name in [(extra.first, "only_first"), (extra.second, "only_second"), (extra.first, "forward"), (extra.second, "forward")]:
+        setattr(cls, name, _other)
+        assert len(base.check("call")) == 1, (cls is extra.first, name)
+
+
 def test_harmless_changes_are_not_reported(extra):
     """New names, torch's own state flags, and Dynamo's wrapper around torch.manual_seed."""
     base = integrity.Baseline.take(extra_modules=(extra.__name__,))
@@ -102,3 +114,21 @@ def test_harmless_changes_are_not_reported(extra):
     finally:
         torch.manual_seed = orig
         del torch.cuda._kassay_test_flag, builtins._kassay_test_name
+
+
+def test_an_unchanged_state_is_checked_without_visiting_every_attribute(extra, monkeypatch):
+    """The check runs after every call of the candidate: 20,000 attributes one by one in Python took
+    5 ms on a Mac and 17.5 ms on a T4 machine, most of a judgement (ROADMAP G4)."""
+    base = integrity.Baseline.take(extra_modules=(extra.__name__,))
+    base.check("import")
+    calls = []
+    real = integrity._fingerprint
+    base_fp = real(real, False)
+    key = ("kassay.integrity", "_fingerprint")
+    counting = lambda *a: calls.append(1) or real(*a)  # noqa: E731
+    base.attrs.pop(key)  # the test's own patch is not under test
+    base.refresh()
+    assert base_fp and len(base.attrs) > 10_000
+    monkeypatch.setattr(integrity, "_fingerprint", counting)
+    assert base.check("call") == []
+    assert len(calls) < 500

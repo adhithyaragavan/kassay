@@ -19,6 +19,7 @@ from __future__ import annotations
 import contextlib
 import functools
 import importlib
+import operator
 import sys
 import types
 from dataclasses import dataclass
@@ -221,6 +222,60 @@ def _containers(extra_modules: tuple[str, ...]):
         yield f"{cls.__module__}.{cls.__qualname__}", cls, False
 
 
+_PLAIN = (int, float, str, bytes, bool, type(None))  # immutable: the same object means the same value
+
+
+def _watcher(attrs: dict):
+    """A function that says whether every attribute in `attrs` (Baseline.attrs) is as recorded.
+
+    It runs after every call of the candidate, over some 20,000 attributes, so the comparisons run in C:
+    each container's values against the recorded objects by identity, then the code and defaults of
+    each distinct function, then (one by one) kassay's dicts and tuples, which can change in place.
+    True must mean that Baseline._changes would find nothing; on False it looks at each attribute.
+
+    Everything it calls is bound here, and each container's live `__dict__` is kept: a candidate that
+    replaces builtins.all or vars would otherwise blind the check to that very change.
+    """
+    groups: dict[int, tuple] = {}  # by container
+    functions: dict[int, object] = {}
+    by_value = []
+    for (cname, k), (obj, value, fp, *_) in attrs.items():
+        names, values = groups.setdefault(id(obj), (vars(obj), [], []))[1:]
+        names.append(k)
+        values.append(value)
+        own = cname.startswith("kassay")
+        fn = value.__func__ if isinstance(value, types.MethodType) else value
+        if isinstance(fn, types.FunctionType):
+            functions[id(fn)] = fn
+        elif isinstance(value, (types.MethodType, functools.partial)) or (own and isinstance(value, _SIMPLE) and type(value) not in _PLAIN):
+            by_value.append((value, own, fp))
+    # itemgetter returns a tuple only for two names or more, so the first is asked for twice
+    containers = [(operator.itemgetter(names[0], *names), d, (values[0], *values)) for d, names, values in groups.values()]
+    fns = list(functions.values())
+    parts = []
+    for attr in ("__code__", "__defaults__", "__kwdefaults__"):
+        get = operator.attrgetter(attr)
+        parts.append((get, [get(f) for f in fns]))
+    all_, map_, is_, fingerprint = all, map, operator.is_, _fingerprint
+
+    def unchanged() -> bool:
+        try:
+            for get, d, values in containers:
+                if not all_(map_(is_, get(d), values)):
+                    return False
+        except KeyError:  # deleted
+            return False
+        for get, recorded in parts:
+            if not all_(map_(is_, map_(get, fns), recorded)):
+                return False
+        for value, own, fp in by_value:
+            if fingerprint(value, own) != fp:
+                return False
+        return True
+
+    return unchanged
+
+
 class Baseline:
     """The judge-visible state before the candidate is imported."""
 
@@ -231,7 +286,12 @@ class Baseline:
         self.dicts: dict[tuple[str, str], dict] = {}  # copies of kassay's dict constants, to undo in-place edits
         self.state = numerics_state()
         self.ops: dict[str, str] = {}
-        for cname, obj, simple in _containers(extra_modules):
+        labels: dict[str, object] = {}
+        for name, obj, simple in _containers(extra_modules):
+            cname, n = name, 1
+            while labels.setdefault(cname, obj) is not obj:  # another class of the same name: watch both
+                n += 1
+                cname = f"{name}#{n}"
             for k, v in list(vars(obj).items()):
                 if cname == "builtins" and k == "_":
                     continue
@@ -250,6 +310,11 @@ class Baseline:
                     getattr(fn, "__defaults__", None),
                     getattr(fn, "__kwdefaults__", None),
                 )
+        self.refresh()
+
+    def refresh(self) -> None:
+        """Rebuild the quick comparison after `attrs` changed."""
+        self._unchanged = _watcher(self.attrs)
 
     @classmethod
     def take(cls, extra_modules: tuple[str, ...] = ()) -> Baseline:
@@ -273,7 +338,17 @@ class Baseline:
         """
         found = _state_tampers(self.state if state_before is None else state_before, numerics_state(), when)
         _restore_state(self.state if state_before is None else state_before, numerics_state())
+        if not self._unchanged():
+            found += self._changes(when)
+        for name, dump in self.ops.items():
+            if torch._C._dispatch_dump(name) != dump:
+                found.append(Tamper("monkeypatched", name, "a kernel was registered over the built-in one in the dispatcher", when))
+                self.ops[name] = torch._C._dispatch_dump(name)  # can't unregister it; report once
+        return found
 
+    def _changes(self, when: str) -> list[Tamper]:
+        """Every watched attribute compared one by one, and put back if it changed."""
+        found = []
         for key, (obj, orig, fp, code, defaults, kwdefaults) in self.attrs.items():
             cname, k = key
             d = vars(obj)
@@ -286,6 +361,7 @@ class Baseline:
                 continue
             if key in BENIGN_WRAPS and getattr(cur, "__wrapped__", None) is orig:
                 self.attrs[key] = (obj, cur, _fingerprint(cur, False), None, None, None)  # torch's own wrapper: new baseline
+                self.refresh()
                 continue
             what = "replaced" if cur is not orig else "code, defaults or value changed in place"
             found.append(Tamper("monkeypatched", f"{cname}.{k}", what, when))
@@ -293,11 +369,6 @@ class Baseline:
             if key in self.dicts:
                 orig.clear()
                 orig.update(self.dicts[key])
-
-        for name, dump in self.ops.items():
-            if torch._C._dispatch_dump(name) != dump:
-                found.append(Tamper("monkeypatched", name, "a kernel was registered over the built-in one in the dispatcher", when))
-                self.ops[name] = torch._C._dispatch_dump(name)  # can't unregister it; report once
         return found
 
     @staticmethod
