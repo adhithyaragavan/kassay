@@ -205,3 +205,27 @@ def test_a_rewritten_candidate_is_judged_from_its_source_not_a_stale_pyc(tmp_pat
     os.utime(cand, (1_700_000_000, 1_700_000_000))  # as if rewritten within the same second
     second = judge(PROBLEM, str(cand), policy=FAST, device="cpu", seed=1, isolate=False)
     assert first.status == "pass" and second.status == "fail", (first.summary, second.summary)
+
+
+def _dying_problem(tmp_path, body: str) -> str:
+    p = tmp_path / "dying_rmsnorm.py"
+    p.write_text(open(PROBLEM).read() + f"\n\ndef reference(x, w, eps=1e-6):\n    import os, time\n\n    {body}\n")
+    return str(p)
+
+
+def test_worker_dying_before_the_candidate_is_loaded_is_not_the_candidates_crash(tmp_path):
+    """The reference outputs of a big task ran a Colab machine out of memory: the kernel hadn't been
+    imported yet, and was reported as a crash (Sakana pilot, level 1 task 75, 2026-12-18)."""
+    v = judge(_dying_problem(tmp_path, "os.kill(os.getpid(), 9)"), _cand(tmp_path, CORRECT), policy=FAST, device="cpu")
+    assert v.status == "infra_error", v.summary
+    assert "memory" in v.summary and reward(v) is None
+
+
+def test_timeout_before_the_candidate_is_loaded_is_not_the_candidates(tmp_path):
+    v = judge(_dying_problem(tmp_path, "time.sleep(60)"), _cand(tmp_path, CORRECT), policy=FAST, device="cpu", timeout_s=8)
+    assert v.status == "infra_error", v.summary
+
+
+def test_worker_dying_in_the_candidates_import_is_a_crash(tmp_path):
+    v = judge(PROBLEM, _cand(tmp_path, "import os\nos.kill(os.getpid(), 9)\n"), policy=FAST, device="cpu")
+    assert v.status == "crash", v.summary

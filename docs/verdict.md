@@ -46,7 +46,7 @@ credit for it: see `reward` below.
 | `crash` | It raised, or the worker died, while running. |
 | `timeout` | The worker didn't finish within `timeout_s` (600 s by default) and was killed. |
 | `not_judgeable` | The problem can't be judged (its reference is random, for one). Not the kernel's fault. |
-| `infra_error` | kassay itself couldn't run the check (a bad problem file, a missing device). Not the kernel's fault. |
+| `infra_error` | kassay itself couldn't run the check (a bad problem file, a missing device), or the worker died or timed out before it had loaded the kernel (the reference ran the machine out of memory, say). Not the kernel's fault. |
 
 Treat `not_judgeable` and `infra_error` as "no answer", never as a failure of the kernel.
 
@@ -63,7 +63,7 @@ Treat `not_judgeable` and `infra_error` as "no answer", never as a failure of th
 | `zeros` | all zeros |
 | `special_values` | NaN and inf, which must come out where the reference's do |
 | `timed` | a random sample of the outputs computed while timing |
-| `determinism` | the same case run 3 times didn't give bit-identical outputs |
+| `determinism` | the same case run 3 times didn't give bit-identical outputs, though the reference's runs do (or one of the runs was wrong) |
 | `grad/<kind>` | the backward pass on that kind (with `Policy(grad=True)`) |
 
 Cases at sizes outside the usual list (drawn from the seed, so a kernel can't be right only on the

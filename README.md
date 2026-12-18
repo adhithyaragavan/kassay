@@ -44,7 +44,7 @@ Guides: [quickstart](docs/quickstart.md), [writing a reference](docs/writing-a-r
 | **Magnitude** | Very large values (overflow in low-precision accumulators) and very small ones (subnormals). |
 | **Zeros** | Division by zero and misplaced epsilons. |
 | **In-place writes** | Fails if the candidate modifies its inputs. |
-| **Determinism** | Identical inputs must give bitwise-identical outputs over 3 runs of one case (can catch races and unordered atomics). |
+| **Determinism** | Identical inputs must give bitwise-identical outputs over 3 runs of one case, unless the reference's own runs differ too; then each run must be accurate (can catch races and unordered atomics). |
 | **Gradients** (`--grad`) | The backward pass, checked the same way for every floating-point input. |
 | **Shrinking** | The first failure of each kind is reduced to the smallest sizes that still fail the same way. |
 | **Repro scripts** (`--repro-dir`) | Each shrunk failure becomes a standalone script that needs only torch and your kernel. |

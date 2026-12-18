@@ -13,7 +13,7 @@ import signal
 import subprocess
 import sys
 
-from .judge import run_config
+from .judge import CANDIDATE_LOADING, run_config
 
 
 def _descendants(pid: int) -> list[int]:
@@ -62,6 +62,8 @@ def main() -> int:
             verdict_paths=(out, tmp),
             writer=main.__code__,
         )
+        # Tells the parent whose fault it is if the worker dies: nothing of the candidate's has run yet.
+        config["before_candidate"] = lambda: os.write(channel, f"{CANDIDATE_LOADING}\n".encode())
     verdict = run_config(config)
     _kill_descendants()
     with open(tmp, "w") as f:

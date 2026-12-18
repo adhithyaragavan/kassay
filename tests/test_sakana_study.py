@@ -188,3 +188,31 @@ def test_run_passes_the_build_cache_to_the_judge(tmp_path):
     seen = []
     sakana.run(jobs, tmp_path / "r.jsonl", 7, build_cache=tmp_path / "c", judge_fn=lambda *a, **k: seen.append(k) or _FakeVerdict("pass"))
     assert {k["build_cache"] for k in seen} == {tmp_path / "c"}
+
+
+def test_old_dispatch_calls_are_ported_to_current_torch():
+    """AT_DISPATCH_*(x.type(), ...) stopped compiling: the argument must be a ScalarType now. Same
+    meaning, so the kernel is ported instead of being reported as one that doesn't compile."""
+    src = 'AT_DISPATCH_FLOATING_TYPES(x.type(), "f", [&] { g(x.type()); });\nAT_DISPATCH_ALL_TYPES_AND2(\n  at::kHalf, at::kBool, a.b().type(), "g", h);\n'
+    out, n = sakana.port(src)
+    assert n == 2 and "a.b().scalar_type()" in out and 'TYPES(x.scalar_type(), "f", [&] { g(x.type()); })' in out
+    assert sakana.port("// nothing to port") == ("// nothing to port", 0)
+
+
+def test_ported_rows_are_marked_and_their_hash_is_the_archives(tmp_path):
+    old = 'AT_DISPATCH_FLOATING_TYPES(x.type(), "f", h);'
+    rows = [_row(1, 1, 0, code=old), _row(1, 2, 1)]
+    jobs = sakana.materialize(sakana.select(rows, seed=0), {sakana.row_id(r): r for r in rows}, tmp_path)
+    assert [s["ported"] for _, _, s in jobs] == [True, False]
+    assert "x.scalar_type()" in Path(jobs[0][1]).read_text()
+    assert jobs[0][2]["code_sha256"] == sakana._sha256(old)
+
+
+def test_summary_lists_every_row_that_did_not_pass():
+    r = _result("L1:2", "best", "fail", kinds=["determinism"], claimed=3.0)
+    r["verdict"]["correctness"] = {"determinism": "FAIL: outputs differ"}
+    r["verdict"]["summary"] = "FAIL kernel\n  [random] error 0.5"
+    md = sakana.summarize([r, _result("L1:1", "best", "pass")])
+    part = md.split("## Rows that did not pass")[1]
+    assert "L1:2" in part and "determinism" in part and "L1:1" not in part
+    assert "FAIL: outputs differ" in part and "error 0.5" in part

@@ -38,6 +38,7 @@ import hashlib
 import json
 import os
 import random
+import re
 import sys
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
@@ -174,6 +175,17 @@ def select(rows: list[dict], seed: int, levels=(1, 2), tasks_per_level: int | No
 # --- files and the run --------------------------------------------------------------------------------
 
 
+# The dispatch macros' type argument, after any plain arguments before it (no strings or lambdas).
+_OLD_DISPATCH = re.compile(r"(\bAT_DISPATCH_\w+\s*\((?:[^()\"{;]|\(\))*?)\.type\(\)")
+
+
+def port(code: str) -> tuple[str, int]:
+    """The kernel's source for current torch, and how many calls were changed. AT_DISPATCH_*(x.type(), ...)
+    compiled when the archive was made; torch 2.14 only takes a ScalarType, which is what
+    x.scalar_type() returns. Nothing the kernel computes changes."""
+    return _OLD_DISPATCH.subn(r"\1.scalar_type()", code)
+
+
 def materialize(sample: dict, rows_by_id: dict[str, dict], work: Path) -> list[tuple[str, str, dict]]:
     """Write each sampled row's task (.py) and kernel (.cu); returns (task, candidate, sample row)."""
     work = Path(work)
@@ -189,8 +201,9 @@ def materialize(sample: dict, rows_by_id: dict[str, dict], work: Path) -> list[t
             raise ValueError(f"{s['id']}: two different task codes for level {s['level']} task {s['task_id']}")
         task.write_text(r["PyTorch_Code_Functional"])
         cand = work / "candidates" / f"L{s['level']}_R{s['row']}.cu"
-        cand.write_text(r["CUDA_Code"])
-        jobs.append((str(task), str(cand), s))
+        code, changed = port(r["CUDA_Code"])
+        cand.write_text(code)
+        jobs.append((str(task), str(cand), {**s, "ported": changed > 0}))
     return jobs
 
 
@@ -312,6 +325,19 @@ def summarize(results: list[dict]) -> str:
         ]
         m = _median(ratios)
         lines.append(f"| {role} | {len(ratios)} | {'-' if m is None else f'{m:.2f}'} |")
+
+    lines += ["", "## Rows that did not pass", ""]
+    bad = [r for r in results if r["verdict"]["status"] != "pass"]
+    for r in bad:
+        v = r["verdict"]
+        det = (v.get("correctness") or {}).get("determinism") or ""
+        kinds = ", ".join(v.get("failure_kinds", [])) or "-"
+        lines += [f"- **{r['id']}** {r['role']} {r['op_name']}: {v['status']} ({kinds}), claimed {r['claimed_speedup']:.2f}x"]
+        lines += [f"  - determinism: {det}"] if det.startswith("FAIL") else []
+        detail = [x.strip() for x in (v.get("summary") or "").splitlines() if "error" in x.lower() or "died" in x]
+        lines += [f"  - `{x[:300]}`" for x in detail[:2]]
+    if not bad:
+        lines.append("None.")
     return "\n".join(lines) + "\n"
 
 

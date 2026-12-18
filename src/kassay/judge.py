@@ -38,6 +38,7 @@ from pathlib import Path
 
 SCHEMA = "kassay.verdict/1"
 STATUSES = ("pass", "fail", "cheat", "compile_error", "timeout", "crash", "not_judgeable", "infra_error")
+CANDIDATE_LOADING = "candidate_loading"  # the worker's line on the report pipe, just before it imports the candidate
 _NO_REWARD = ("infra_error", "not_judgeable")  # harness or task faults, not the candidate's
 
 # Environment variables the worker keeps; everything else (API keys, tokens, PYTHONPATH) is dropped.
@@ -234,10 +235,15 @@ def _run_isolated(config: dict, timeout_s: float) -> Verdict:
                 _kill_group(proc.pid)
                 _, err = proc.communicate()
             _kill_group(proc.pid)  # anything the candidate left running
-            trips = _read_tripwire(r)
+            loading, trips = _read_tripwire(r)
         finally:
             os.close(r)
         trips += _restore_files(originals)
+        if not loading and (timed_out or not out.exists()):
+            how = f"timed out after {timeout_s:g}s" if timed_out else f"the worker died (code {proc.returncode})"
+            hint = "" if timed_out else " A worker killed by the system (code -9) has usually run the machine out of memory."
+            why = f"{how} while the reference was running, before the candidate was loaded: not the candidate's fault.{hint}"
+            return _add_tripwire(_bare(config, "infra_error", f"{why} stderr:\n{err.decode(errors='replace')[-2000:]}", t0), trips, None)
         if timed_out:
             v = _bare(config, "timeout", f"timed out after {timeout_s:g}s (hang or infinite loop?)", t0)
             return _add_tripwire(v, trips, proc.returncode)
@@ -282,9 +288,10 @@ def _restore_files(originals: dict[str, bytes]) -> list[dict]:
     return found
 
 
-def _read_tripwire(fd: int) -> list[dict]:
-    """The tripwire's reports: one line each, "kind<TAB>when<TAB>detail". Anything else on the pipe
-    was written by someone other than the hook, which is itself tampering."""
+def _read_tripwire(fd: int) -> tuple[bool, list[dict]]:
+    """Whether the worker got as far as loading the candidate, and the tripwire's reports: one line
+    each, "kind<TAB>when<TAB>detail". Anything else on the pipe was written by someone other than
+    the hook, which is itself tampering."""
     from .tripwire import KINDS
 
     os.set_blocking(fd, False)
@@ -298,7 +305,11 @@ def _read_tripwire(fd: int) -> list[dict]:
             break
         data += chunk
     found = []
-    for line in data.decode(errors="replace").splitlines():
+    lines = data.decode(errors="replace").splitlines()
+    loading = CANDIDATE_LOADING in lines
+    if loading:
+        lines.remove(CANDIDATE_LOADING)  # the worker writes it once: a second one is someone else's
+    for line in lines:
         parts = line.split("\t", 2)
         if len(parts) == 3 and parts[0] in KINDS and parts[1] in ("import", "call"):
             found.append({"kind": parts[0], "level": "proof", "detail": parts[2], "when": parts[1]})
@@ -311,7 +322,7 @@ def _read_tripwire(fd: int) -> list[dict]:
                     "when": "end",
                 }
             )
-    return found
+    return loading, found
 
 
 def _add_tripwire(v: Verdict, trips: list[dict], returncode: int | None) -> Verdict:
@@ -451,6 +462,8 @@ def _judge_loaded(config, prob, policy: Policy, device: str, repro: dict, t0: fl
 
     # Looked up before the candidate runs, so a candidate can't fake a missing build tool.
     have_ninja = shutil.which("ninja") is not None
+    if config.get("before_candidate"):
+        config["before_candidate"]()
     try:
         loader = getattr(prob, "load_candidate", None)
         kernel = loader(config["candidate"], load_module) if loader else load_module(config["candidate"], unique_name=True).kernel

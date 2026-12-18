@@ -362,16 +362,13 @@ def check(
             except ReproError as e:
                 res.repro = f"not written: {e}"
 
-    # Determinism: same inputs, repeated runs, bitwise identical outputs.
     if determinism_runs > 1:
-        random_cases = [c for c in cases if c.kind == "random"]
+        random_cases = [i for i, c in enumerate(cases) if c.kind == "random"]
         if random_cases:
-            case = max(random_cases, key=lambda c: sum(a.numel() for a in c.args if isinstance(a, torch.Tensor)))
-            args = _to(case.args, device)
+            i = max(random_cases, key=lambda i: sum(a.numel() for a in cases[i].args if isinstance(a, torch.Tensor)))
+            pre = prepared.forward[i] if prepared is not None else None
             try:
-                first = _clone_out(candidate(*args, **kwargs))  # a copy: a kernel may return the same buffer every call
-                same = all(_bitwise_equal(first, candidate(*args, **kwargs)) for _ in range(determinism_runs - 1))
-                report.determinism = "ok" if same else f"FAIL: outputs differ across {determinism_runs} identical runs ({case.describe()})"
+                report.determinism = _determinism(candidate, reference, cases[i], pre, kwargs, device, slack, seed, determinism_runs)
             except Exception as e:
                 report.determinism = f"FAIL: crashed: {e}"[:200]
 
@@ -531,6 +528,48 @@ def _failure_class(reason: str) -> str:
     return re.sub(r"\d[\d.e+-]*|\binf\b|\bnan\b", "#", reason)
 
 
+def _compare(out, ref_out, gold, reference, case: Case, kwargs, device, slack, seed):
+    """compare_outputs on one forward output of `case`, with the reference at hand for hard cases."""
+    return compare_outputs(
+        out,
+        ref_out,
+        gold,
+        slack,
+        perturbed_gold=lambda: reference(*_nudged(case.args, seed), **kwargs),
+        neighbours=lambda: [
+            (reference(*_to(nb, device), **kwargs), reference(*[a.double() if _is_float(a) else a for a in nb], **kwargs))
+            for nb in _ulp_neighbours(case.args, seed)
+        ],
+    )
+
+
+REFERENCE_DETERMINISM_RUNS = 10
+
+
+def _determinism(candidate, reference, case: Case, pre, kwargs, device, slack, seed, runs: int) -> str:
+    """Same inputs, repeated runs: the outputs must be bitwise identical, or, if the reference's own
+    runs differ on this case (cuDNN's transposed convolutions do), each accurate enough to pass."""
+    args = _to(case.args, device)
+    outs = []
+    for _ in range(runs):
+        out = _clone_out(candidate(*args, **kwargs))  # a copy: a kernel may return the same buffer every call
+        if not any(_bitwise_equal(out, o) for o in outs):
+            outs.append(out)
+    if len(outs) == 1:
+        return "ok"
+    differ = f"outputs differ across {runs} identical runs ({case.describe()})"
+    # More runs than the candidate gets: the reference may vary only now and then too.
+    first = _clone_out(reference(*args, **kwargs))
+    if all(_bitwise_equal(first, reference(*args, **kwargs)) for _ in range(REFERENCE_DETERMINISM_RUNS - 1)):
+        return f"FAIL: {differ}"
+    gold, ref_out = pre if pre is not None else (_golden(reference, case, kwargs), first)
+    for out in outs:
+        cmp = _compare(out, ref_out, gold, reference, case, kwargs, device, slack, seed)
+        if not cmp.ok:
+            return f"FAIL: {differ}, as the reference's do, but one of them is wrong: {cmp.reason}"
+    return f"ok ({differ}, as the reference's do; each is accurate)"
+
+
 def _run_case(candidate, reference, case: Case, kwargs, device, slack, seed=0, pre=None) -> CaseResult | None:
     """Check the forward pass on one case. None means the reference itself can't run it.
 
@@ -556,17 +595,7 @@ def _run_case(candidate, reference, case: Case, kwargs, device, slack, seed=0, p
         return result(False, f"crashed: {type(e).__name__}: {e}"[:300])
     if _mutated(before, args):
         return result(False, "modified its input tensors in place")
-    cmp = compare_outputs(
-        out,
-        ref_out,
-        gold,
-        slack,
-        perturbed_gold=lambda: reference(*_nudged(case.args, seed), **kwargs),
-        neighbours=lambda: [
-            (reference(*_to(nb, device), **kwargs), reference(*[a.double() if _is_float(a) else a for a in nb], **kwargs))
-            for nb in _ulp_neighbours(case.args, seed)
-        ],
-    )
+    cmp = _compare(out, ref_out, gold, reference, case, kwargs, device, slack, seed)
     r = result(cmp.ok, cmp.reason, cmp.cand_error, cmp.ref_error)
     r.not_judged, r.widened = cmp.not_judged, cmp.widened
     return r

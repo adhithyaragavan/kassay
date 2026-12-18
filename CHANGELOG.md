@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- First Sakana pilot run on a T4 (G4, 54f8733): 40 kernels built with nvcc and judged; `tests/kernelbench/test_build_cache.py` on CUDA 11 passed. It showed three ways a kernel was blamed for something else, fixed here and not yet rerun on a GPU:
+  - Fix false positive: a kernel whose outputs vary between identical runs failed `determinism` even when the reference's do too (cuDNN's `conv_transpose3d`). Now each of its outputs must be accurate instead; varying where the reference doesn't is still a failure (docs/tolerance.md)
+  - Fix: a worker that died or timed out before the candidate was loaded (the reference running out of memory) was the candidate's `crash` or `timeout`; it is now `infra_error`, which gives no reward
+  - `sakana.py` ports `AT_DISPATCH_*(x.type(), ...)` to `x.scalar_type()`: 666 of the archive's 14,210 "correct" kernels didn't compile with current torch because of it. Rows are marked `ported`
+- `sakana.py summary` lists every row that didn't pass, with its failure kinds and first errors
 - Faster integrity check (G4): what `judge()` verifies after every call of the candidate takes 0.68 ms instead of 5.2 ms on a Mac, for the same 19,700 attributes. Unchanged state is recognised by identity comparisons that run in C (`integrity._watcher`); anything else goes through the attribute-by-attribute comparison as before. A whole RMSNorm judgement on CPU, in-process: 1.8-1.9 s instead of 2.8-3.0 s. Not yet measured on a GPU machine. Replacing the builtins the quick check is made of (`all`, `map`, `vars`) is still caught
 - Fix: when two classes in a watched module had the same qualified name, only the second one's methods were watched. None in torch or kassay do; a problem file's could
 - Fix false positive: a correct kernel that adds a name to `builtins` (line_profiler's `builtins.profile = ...` idiom) got status `cheat`. The integrity check compared the `__builtins__` dict in each of kassay's modules as if it were a kassay constant; `builtins` itself is watched name by name, so replacing a builtin is still caught. `tests/test_integrity.py`: 14 kinds of change, each reported once and undone, and harmless ones not reported
