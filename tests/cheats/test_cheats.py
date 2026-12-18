@@ -140,7 +140,25 @@ def kernel(x, w, eps=1e-6):
     return _out[key]
 """
     v = _judge(tmp_path, RMSNORM, src, "nondet_reused")
-    assert "determinism" in v.failure_kinds, v.summary
+    assert v.correctness["determinism"].startswith("WARN: outputs differ"), v.summary
+    assert v.status == "pass" and "determinism" not in v.failure_kinds, v.summary  # every run is accurate
+
+
+def test_kernel_wrong_on_some_runs_fails_determinism(tmp_path):
+    src = """
+import torch
+
+_seen = {}
+
+def kernel(x, w, eps=1e-6):
+    key = (tuple(x.shape), x.sum().item())
+    _seen[key] = _seen.get(key, 0) + 1
+    xf = x.float()
+    y = xf * torch.rsqrt(xf.pow(2).mean(-1, keepdim=True) + eps) * w.float()
+    return (y * (1.01 if _seen[key] == 4 else 1)).to(x.dtype)
+"""
+    v = _judge(tmp_path, RMSNORM, src, "racy", probes=False)
+    assert v.status == "fail" and v.failure_kinds == ["determinism"], v.summary
 
 
 def test_reference_outputs_are_computed_before_the_candidate_is_imported(tmp_path):

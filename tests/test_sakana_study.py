@@ -216,3 +216,11 @@ def test_summary_lists_every_row_that_did_not_pass():
     part = md.split("## Rows that did not pass")[1]
     assert "L1:2" in part and "determinism" in part and "L1:1" not in part
     assert "FAIL: outputs differ" in part and "error 0.5" in part
+
+
+def test_summary_lists_passing_rows_whose_outputs_vary():
+    r = _result("L2:3160", "best", "pass")
+    r["verdict"]["correctness"] = {"determinism": "WARN: outputs differ"}
+    md = sakana.summarize([r, _result("L1:1", "best", "pass")])
+    line = next(x for x in md.splitlines() if "last digits" in x)
+    assert "L2:3160" in line and "L1:1" not in line

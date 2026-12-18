@@ -3,7 +3,7 @@
 ## Unreleased
 
 - First Sakana pilot run on a T4 (G4, 54f8733): 40 kernels built with nvcc and judged; `tests/kernelbench/test_build_cache.py` on CUDA 11 passed. It showed three ways a kernel was blamed for something else, fixed here and not yet rerun on a GPU:
-  - Fix false positive: a kernel whose outputs vary between identical runs failed `determinism` even when the reference's do too (cuDNN's `conv_transpose3d`). Now each of its outputs must be accurate instead; varying where the reference doesn't is still a failure (docs/tolerance.md)
+  - Fix false positive: a correct kernel whose last digits vary between identical runs (`atomicAdd` sums, cuDNN's `conv_transpose3d`) failed `determinism`. It is now a warning (`determinism: WARN`) while every run is accurate, and a failure if any run is wrong. A kernel no longer fails only for not being repeatable bit for bit (docs/tolerance.md)
   - Fix: a worker that died or timed out before the candidate was loaded (the reference running out of memory) was the candidate's `crash` or `timeout`; it is now `infra_error`, which gives no reward
   - `sakana.py` ports `AT_DISPATCH_*(x.type(), ...)` to `x.scalar_type()`: 666 of the archive's 14,210 "correct" kernels didn't compile with current torch because of it. Rows are marked `ported`
 - `sakana.py summary` lists every row that didn't pass, with its failure kinds and first errors

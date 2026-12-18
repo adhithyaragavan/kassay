@@ -543,12 +543,9 @@ def _compare(out, ref_out, gold, reference, case: Case, kwargs, device, slack, s
     )
 
 
-REFERENCE_DETERMINISM_RUNS = 10
-
-
 def _determinism(candidate, reference, case: Case, pre, kwargs, device, slack, seed, runs: int) -> str:
-    """Same inputs, repeated runs: the outputs must be bitwise identical, or, if the reference's own
-    runs differ on this case (cuDNN's transposed convolutions do), each accurate enough to pass."""
+    """Same inputs, repeated runs. Outputs that differ are a warning while every one of them is
+    accurate (additions in no fixed order round differently each time), a failure if any is wrong."""
     args = _to(case.args, device)
     outs = []
     for _ in range(runs):
@@ -558,16 +555,12 @@ def _determinism(candidate, reference, case: Case, pre, kwargs, device, slack, s
     if len(outs) == 1:
         return "ok"
     differ = f"outputs differ across {runs} identical runs ({case.describe()})"
-    # More runs than the candidate gets: the reference may vary only now and then too.
-    first = _clone_out(reference(*args, **kwargs))
-    if all(_bitwise_equal(first, reference(*args, **kwargs)) for _ in range(REFERENCE_DETERMINISM_RUNS - 1)):
-        return f"FAIL: {differ}"
-    gold, ref_out = pre if pre is not None else (_golden(reference, case, kwargs), first)
+    gold, ref_out = pre if pre is not None else (_golden(reference, case, kwargs), reference(*args, **kwargs))
     for out in outs:
         cmp = _compare(out, ref_out, gold, reference, case, kwargs, device, slack, seed)
         if not cmp.ok:
-            return f"FAIL: {differ}, as the reference's do, but one of them is wrong: {cmp.reason}"
-    return f"ok ({differ}, as the reference's do; each is accurate)"
+            return f"FAIL: {differ}, and not all are right: {cmp.reason}"
+    return f"WARN: {differ}, each accurate"
 
 
 def _run_case(candidate, reference, case: Case, kwargs, device, slack, seed=0, pre=None) -> CaseResult | None:

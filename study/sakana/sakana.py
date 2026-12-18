@@ -338,6 +338,13 @@ def summarize(results: list[dict]) -> str:
         lines += [f"  - `{x[:300]}`" for x in detail[:2]]
     if not bad:
         lines.append("None.")
+    varies = [
+        r["id"]
+        for r in results
+        if r["verdict"]["status"] == "pass" and str((r["verdict"].get("correctness") or {}).get("determinism")).startswith("WARN")
+    ]
+    if varies:
+        lines += ["", f"Passing rows whose last digits vary between identical runs: {', '.join(varies)}."]
     return "\n".join(lines) + "\n"
 
 

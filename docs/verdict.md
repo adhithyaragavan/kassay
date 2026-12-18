@@ -63,14 +63,14 @@ Treat `not_judgeable` and `infra_error` as "no answer", never as a failure of th
 | `zeros` | all zeros |
 | `special_values` | NaN and inf, which must come out where the reference's do |
 | `timed` | a random sample of the outputs computed while timing |
-| `determinism` | the same case run 3 times didn't give bit-identical outputs, though the reference's runs do (or one of the runs was wrong) |
+| `determinism` | the same case run 3 times gave different outputs, and not all of them were right (or it crashed) |
 | `grad/<kind>` | the backward pass on that kind (with `Policy(grad=True)`) |
 
 Cases at sizes outside the usual list (drawn from the seed, so a kernel can't be right only on the
 published sizes) are reported under these same kinds.
 
 `correctness` has the counts: `cases`, `failed`, `by_kind` (failures per kind), `determinism`
-(`"ok"` or what differed), `skipped` (cases the reference itself couldn't run), and `not_judged`
+(`"ok"`; `"WARN: ..."` when identical runs gave different bits but every one was accurate, which doesn't fail the kernel; `"FAIL: ..."`), `skipped` (cases the reference itself couldn't run), and `not_judged`
 (outputs the reference has no correct digits for in that dtype, so nothing can be said about the
 candidate's; see [tolerance.md](tolerance.md)).
 
