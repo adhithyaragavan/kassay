@@ -569,3 +569,40 @@ def test_comparing_finite_outputs_makes_one_full_size_temporary():
         _normalized_error(g + 0, g, mask, torch.float32)
     allocated = sum(e.cpu_memory_usage for e in prof.events() if e.cpu_memory_usage > 0 and e.cpu_parent is None)
     assert allocated <= 2.2 * n * 8, allocated / n / 8  # g + 0 and the difference
+
+
+def test_neighbours_are_worked_out_one_at_a_time():
+    """8 neighbours of a 2 GB answer, held together, are 16 GB for the golden answers alone."""
+    import weakref
+
+    gold = torch.tensor([1.0, 2.0], dtype=torch.float64)
+    seen, most = [], [0]
+
+    def neighbours():
+        for _ in range(8):
+            g = gold.clone()
+            seen.append(weakref.ref(g))
+            most[0] = max(most[0], sum(r() is not None for r in seen))
+            yield (g.float() + 0.01, g)
+            del g
+
+    cmp = compare_outputs((gold + 0.02).float(), gold.float(), gold, neighbours=neighbours)
+    assert cmp.ok and cmp.widened == [0], cmp.reason
+    assert len(seen) == 8 and most[0] <= 2, most
+
+
+def test_wrong_shape_says_whether_the_values_are_right():
+    gold = torch.arange(1.0, 5.0, dtype=torch.float64)
+    ref = gold.float()
+    right = compare_outputs(ref.reshape(4, 1), ref, gold)
+    assert not right.ok and right.reason == "shape (4, 1) != reference (4,); reshaped, its error is 0"
+    wrong = compare_outputs((ref + 1).reshape(4, 1), ref, gold)
+    assert not wrong.ok and wrong.reason.endswith("reshaped, its error is 0.25")
+    assert compare_outputs(ref[:3], ref, gold).reason == "shape (3,) != reference (4,)"
+
+
+def test_reference_outputs_wait_on_the_cpu_and_the_device_is_still_checked():
+    ref, gold = torch.ones(3), torch.ones(3, dtype=torch.float64)
+    ok = compare_outputs(torch.ones(3), ref, gold, ref_devices=[torch.device("cpu")])
+    off = compare_outputs(torch.ones(3), ref, gold, ref_devices=[torch.device("cuda:0")])
+    assert ok.ok and not off.ok and "on device cpu, reference returns cuda:0" in off.reason

@@ -239,6 +239,12 @@ def killed(r: dict) -> bool:
     return r["verdict"]["status"] in ("crash", "infra_error") and "(code -9)" in (r["verdict"].get("summary") or "")
 
 
+def out_of_time(r: dict, timeout_s: float) -> bool:
+    """A row that timed out with less time than timeout_s."""
+    m = re.search(r"timed out after ([\d.e+]+)s", r["verdict"].get("summary") or "")
+    return r["verdict"]["status"] == "timeout" and bool(m) and float(m[1]) < timeout_s
+
+
 def run(
     jobs,
     results: Path,
@@ -252,7 +258,8 @@ def run(
 ) -> None:
     """Judge every job not already in `results` (JSON lines), appending one line per row as it ends.
 
-    Rows the machine failed (infra_error, or killed for memory) are judged again. Tasks in needs_gb
+    Rows the machine failed (infra_error, or killed for memory) are judged again, and so are timeouts
+    when timeout_s is now longer. Tasks in needs_gb
     are left out, with a message, on a machine with less memory than that."""
     if judge_fn is None:
         from kassay.judge import judge as judge_fn
@@ -264,7 +271,9 @@ def run(
     done = set()
     if results.exists():
         rows = [(line, json.loads(line)) for line in results.read_text().splitlines() if line.strip()]
-        keep = [(line, r) for line, r in rows if r["verdict"]["status"] != "infra_error" and not killed(r)]
+        keep = [
+            (line, r) for line, r in rows if r["verdict"]["status"] != "infra_error" and not killed(r) and not out_of_time(r, timeout_s)
+        ]
         if len(keep) < len(rows):
             part = results.with_name(results.name + ".part")
             part.write_text("".join(line + "\n" for line, _ in keep))
@@ -309,14 +318,24 @@ def _median(xs):
 SMALL_ERROR = 1e-2  # the loosest check Sakana and KernelBench use
 
 
+def _listed(r: dict) -> list[str]:
+    """The reasons listed in a verdict's summary for its failing cases (the first few of each kind)."""
+    return re.findall(r"^\s+\S+ (?:float|bfloat)\d+ .*?\]: (.*)$", r["verdict"].get("summary") or "", flags=re.M)
+
+
+def wrong_shape(r: dict) -> bool:
+    """Every failure listed is an output of the wrong shape whose values are right to within SMALL_ERROR."""
+    listed = [re.match(r"shape .* != reference .*; reshaped, its error is (\S+)$", x) for x in _listed(r)]
+    return r["verdict"]["status"] == "fail" and bool(listed) and all(m and float(m[1]) < SMALL_ERROR for m in listed)
+
+
 def small_error(r: dict) -> float | None:
     """The worst error listed for a failing row, if every failure listed is a plain error under
     SMALL_ERROR: a kernel less accurate than PyTorch, not one with a wrong answer. Else None."""
     v = r["verdict"]
     if v["status"] != "fail" or "determinism" in v.get("failure_kinds", []):
         return None
-    listed = re.findall(r"^\s+\S+ (?:float|bfloat)\d+ .*?\]: (.*)$", v.get("summary") or "", flags=re.M)
-    errors = [re.match(r"error (\S+) > allowed", x) for x in listed]
+    errors = [re.match(r"error (\S+) > allowed", x) for x in _listed(r)]
     if not errors or not all(errors):
         return None
     worst = max(float(m[1]) for m in errors)
@@ -345,9 +364,12 @@ def summarize(results: list[dict]) -> str:
     if dead:
         lines += ["", f"Not judged, killed by the system (the machine ran out of memory, most likely): {', '.join(dead)}."]
     small = {r["id"]: small_error(r) for r in results if small_error(r) is not None}
+    shapes = [r["id"] for r in results if wrong_shape(r)]
     n_fail = sum(1 for r in results if r["verdict"]["status"] == "fail")
     if n_fail:
-        lines += ["", f"Wrong answers: {n_fail - len(small)} of the {n_fail} failing rows."]
+        lines += ["", f"Wrong answers: {n_fail - len(small) - len(shapes)} of the {n_fail} failing rows."]
+    if shapes:
+        lines += ["", f"Right values in the wrong shape: {', '.join(shapes)}."]
     if small:
         lines += [
             "",

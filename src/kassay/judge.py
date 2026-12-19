@@ -421,7 +421,7 @@ def _judge_loaded(config, prob, policy: Policy, device: str, repro: dict, t0: fl
     import torch
 
     from . import cheats, integrity
-    from .check import AUDITED_CALLS, bench_cases, check, prepare
+    from .check import AUDITED_CALLS, NEARBY_FAILURES, bench_cases, check, prepare
     from .fuzz import off_pool_cases
     from .spec import Problem
 
@@ -529,6 +529,8 @@ def _judge_loaded(config, prob, policy: Policy, device: str, repro: dict, t0: fl
 
     audit = cheats.TimedAudit(prob.reference, kwargs, device, seed) if policy.bench else None
     if audit is not None:
+        if sample is not None and report.failures:
+            audit.nearby_limit = NEARBY_FAILURES  # it has failed already
         report.bench = bench_cases(
             kernel,
             prob.reference,

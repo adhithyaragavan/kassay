@@ -20,8 +20,8 @@ How the task is judged, and where that differs from KernelBench's own eval (src/
   kinds (zeros, huge or tiny values, NaN, strided layouts, other sizes) are not used: get_inputs()
   is the task's input contract, and tasks rely on it (symmetric matrices, targets of -1 or +1,
   softmaxed inputs, values in [0, 1)). A correct kernel that uses such a promise must pass.
-- Cases: 8, or fewer (at least 2) when the task's float64 answers would take more than 8 GB together,
-  as with 16384 x 16384 outputs (2 GB each: 4 cases).
+- Cases: 8, or fewer (at least 2) when the task's float64 answers would take more than 4 GB together,
+  as with 16384 x 16384 outputs (2 GB each: 2 cases).
 - Weights: Model and ModelNew are built under the same seed, as KernelBench does, and then the
   reference's state_dict is loaded into ModelNew when its names and shapes match exactly
   (`repro.kernelbench.weights`: "state_dict" or "seeded_init"). The seed comes from the judge's.
@@ -57,7 +57,7 @@ DEFAULT_BUDGET = 8  # cases: KernelBench tasks are large, and the float64 golden
 # Every case's float64 answer is held in memory at once (they are worked out before the candidate is
 # loaded). Tasks with huge answers get fewer cases, so that they take at most ANSWER_BYTES, but never
 # fewer than MIN_BUDGET. A fixed size, not the machine's memory: the same seed gives the same cases anywhere.
-ANSWER_BYTES = 8 << 30
+ANSWER_BYTES = 4 << 30
 MIN_BUDGET = 2
 NONDETERMINISM_THRESHOLD = 1e-3  # normwise difference between two reference runs that means "random"
 

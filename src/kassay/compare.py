@@ -130,23 +130,44 @@ def _floor(dtype: torch.dtype, scale: float) -> float:
     return floor
 
 
-def _worst_neighbour_error(neighbours, i: int, dtype: torch.dtype) -> float:
-    """The reference's worst normwise error on output i over the 1-ulp neighbours."""
-    worst = 0.0
-    for ref_nb, gold_nb in neighbours:
-        r64, g64 = _flatten(ref_nb)[i].detach().cpu().double(), _flatten(gold_nb)[i].detach().cpu().double()
-        worst = max(worst, _normalized_error(r64, g64, torch.isfinite(g64) & torch.isfinite(r64), dtype))
+def _worst_neighbour_errors(neighbours) -> dict[int, float]:
+    """The reference's worst normwise error on each float output over the 1-ulp neighbours. One
+    neighbour is held at a time (neighbours may be a generator): outputs can be gigabytes."""
+    worst: dict[int, float] = {}
+    try:
+        for ref_nb, gold_nb in neighbours():
+            for i, (r, g) in enumerate(zip(_flatten(ref_nb), _flatten(gold_nb))):
+                if not isinstance(r, torch.Tensor) or not r.dtype.is_floating_point:
+                    continue
+                r64, g64 = r.detach().cpu().double(), g.detach().cpu().double()
+                err = _normalized_error(r64, g64, torch.isfinite(g64) & torch.isfinite(r64), r.dtype)
+                worst[i] = max(worst.get(i, 0.0), err)
+            del ref_nb, gold_nb, r, g, r64, g64
+    except Exception:  # noqa: BLE001 - the reference can't run there (out of memory, say): judge by what there is
+        pass
     return worst
 
 
-def compare_outputs(cand, ref, gold, slack: float = DEFAULT_SLACK, perturbed_gold=None, neighbours=None) -> Comparison:
+def _reshaped_error(c: torch.Tensor, r: torch.Tensor, g: torch.Tensor) -> str:
+    """For an output of the wrong shape with the right number of elements: how far off its values are."""
+    if not (c.numel() == r.numel() > 0 and c.dtype == r.dtype and c.dtype.is_floating_point):
+        return ""
+    c64, g64 = c.detach().cpu().double().reshape(r.shape), g.detach().cpu().double()
+    mask = torch.isfinite(g64)
+    if not torch.isfinite(c64[mask]).all():
+        return "; reshaped, it has NaN/inf where the correct result is finite"
+    return f"; reshaped, its error is {_normalized_error(c64, g64, mask, r.dtype):.3g}"
+
+
+def compare_outputs(cand, ref, gold, slack: float = DEFAULT_SLACK, perturbed_gold=None, neighbours=None, ref_devices=None) -> Comparison:
     """perturbed_gold: optional zero-argument callable returning the golden output for slightly
     nudged inputs. Called only when the reference has no correct digits for some output.
-    neighbours: optional zero-argument callable returning (reference output, golden output) for each
-    1-ulp neighbour of the inputs. Called only when an output would otherwise fail."""
+    neighbours: optional zero-argument callable returning an iterable of (reference output, golden
+    output), one for each 1-ulp neighbour of the inputs. Called only when an output would otherwise fail.
+    ref_devices: the device each reference output was returned on, if they have been moved since."""
     cands, refs, golds = _flatten(cand), _flatten(ref), _flatten(gold)
     perturbed: list | None = None
-    nbs: list | None = None
+    nbs: dict[int, float] | None = None
     widened: list[int] = []
     if len(cands) != len(refs):
         return Comparison(False, f"returned {len(cands)} outputs, reference returns {len(refs)}")
@@ -162,11 +183,12 @@ def compare_outputs(cand, ref, gold, slack: float = DEFAULT_SLACK, perturbed_gol
         if not isinstance(c, torch.Tensor):
             return Comparison(False, f"{tag}returned {type(c).__name__}, expected Tensor")
         if tuple(c.shape) != tuple(r.shape):
-            return Comparison(False, f"{tag}shape {tuple(c.shape)} != reference {tuple(r.shape)}")
+            return Comparison(False, f"{tag}shape {tuple(c.shape)} != reference {tuple(r.shape)}{_reshaped_error(c, r, g)}")
         if c.dtype != r.dtype:
             return Comparison(False, f"{tag}dtype {c.dtype} != reference {r.dtype}")
-        if c.device != r.device:
-            return Comparison(False, f"{tag}on device {c.device}, reference returns {r.device}")
+        r_device = ref_devices[i] if ref_devices else r.device
+        if c.device != r_device:
+            return Comparison(False, f"{tag}on device {c.device}, reference returns {r_device}")
 
         c, r = c.detach().cpu(), r.detach().cpu()
         if not r.dtype.is_floating_point:
@@ -215,11 +237,8 @@ def compare_outputs(cand, ref, gold, slack: float = DEFAULT_SLACK, perturbed_gol
         thr = max(slack * re, floor)
         if ce > thr and neighbours is not None:
             if nbs is None:
-                try:
-                    nbs = neighbours()
-                except Exception:
-                    nbs = []
-            nb_err = _worst_neighbour_error(nbs, i, r.dtype) if nbs else 0.0
+                nbs = _worst_neighbour_errors(neighbours)
+            nb_err = nbs.get(i, 0.0)
             if nb_err > max(re, LOST_DIGITS_ULPS * torch.finfo(r.dtype).eps):
                 re = nb_err
                 thr = max(slack * re, floor)

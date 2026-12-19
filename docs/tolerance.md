@@ -177,6 +177,8 @@ Only when an output would fail:
 
 The report counts such cases on a `badly conditioned:` line, and a failing reason says "on nearby inputs". A reference that stays within a few ulps, the normal case, is never affected.
 
+For a problem with its own input distribution (a KernelBench task), every case is another draw of the same inputs, and each rerun is 8 float64 runs on the CPU. There, once 2 cases have failed, later ones are judged by the plain rule alone. The verdict is settled by then; only the count of failing cases can come out higher.
+
 What it gives up: across seeds 0-2 with `--grad`, 3 individual planted-bug cases flipped from fail to pass. Every planted kernel still fails overall. In all three the reference itself was 10% to 63% off, and the old failures were 1.1x to 1.5x over the threshold. That's the same coin flip that produced the false alarms, landing the other way:
 
 - `rmsnorm_eps_outside_sqrt` grad fp32 (3, 1)

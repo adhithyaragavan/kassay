@@ -301,3 +301,31 @@ def test_summary_counts_small_rounding_losses_apart_from_wrong_answers():
     assert "L1:698" in line and "1.42e-05" in line
     assert not any(i in line for i in ("L2:10934", "L1:5", "L1:6,"))
     assert "Wrong answers: 3" in md, md
+
+
+def test_resuming_with_more_time_judges_the_timeouts_again(tmp_path):
+    s = sakana.select(ROWS, seed=0)
+    jobs = sakana.materialize(s, {sakana.row_id(r): r for r in ROWS}, tmp_path / "files")
+    out = tmp_path / "r.jsonl"
+    late = _result(jobs[0][2]["id"], "best", "timeout")
+    late["verdict"]["summary"] = "timed out after 1200s (hang or infinite loop?)"
+    for timeout, again in ((1200, False), (2400, True)):
+        out.write_text(json.dumps(late) + "\n")
+        calls = []
+        sakana.run(
+            jobs, out, 7, judge_fn=lambda t, c, calls=calls, **k: calls.append(Path(c).name) or _FakeVerdict("pass"), timeout_s=timeout
+        )
+        assert (Path(jobs[0][1]).name in calls) == again
+
+
+def test_summary_counts_wrong_shapes_apart():
+    """Level 2 task 23 returns (128, 1) for (128,): not comparable to a wrong number."""
+    r = _result("L2:3758", "best", "fail", kinds=["random"], claimed=128.0)
+    e = "      random float32 [(2, 2)]: shape (2, 1) != reference (2,); reshaped, its error is {}\n"
+    r["verdict"]["summary"] = "FAIL  kernel\n  x random: 2 failing\n" + e.format("1.2e-07") + e.format("0")
+    w = _result("L2:1", "best", "fail", kinds=["random"])
+    w["verdict"]["summary"] = "FAIL  kernel\n  x random: 1 failing\n" + e.format("0.3")
+    md = sakana.summarize([r, w])
+    line = next(x for x in md.splitlines() if x.startswith("Right values in the wrong shape"))
+    assert "L2:3758" in line and "L2:1" not in line
+    assert "Wrong answers: 1 of the 2" in md, md
