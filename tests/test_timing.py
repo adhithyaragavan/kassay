@@ -219,3 +219,57 @@ def test_short_calls_get_more_reps():
     assert bench_reps(0.15) == min(BENCH_MAX_REPS, round(BENCH_MIN_TIME_S * 1e3 / 0.15))
     assert bench_reps(1e-6) == BENCH_MAX_REPS
     assert bench_reps(100.0) == BENCH_REPS
+
+
+RAISES_WHILE_TIMED = """
+import torch
+
+
+def kernel(x, w, eps=1e-6):
+    if tuple(x.shape) == (64, 1024):
+        raise RuntimeError("no memory left")
+    xf = x.float()
+    return (xf * (xf * xf).mean(-1, keepdim=True).add(eps).rsqrt() * w.float()).to(x.dtype)
+"""
+
+
+def test_an_error_while_timing_is_reported(tmp_path):
+    """Two kernels of the Sakana pilot (level 1 task 75, 2026-12-19) passed with no speedup and no word why."""
+    cand = tmp_path / "cand.py"
+    cand.write_text(RAISES_WHILE_TIMED)
+    v = judge(_problem(tmp_path, "bench_dims = dict(B=64, N=1024)\n"), str(cand), policy=Policy(**TIMED), device=DEVICE)
+    assert v.perf["speedup"] is None
+    assert len(v.perf["errors"]) == 1 and "no memory left" in v.perf["errors"][0], v.perf
+    assert "float32" in v.perf["errors"][0]
+
+
+def test_no_timing_errors_for_an_honest_kernel(tmp_path):
+    cand = tmp_path / "cand.py"
+    cand.write_text(HONEST)
+    v = judge(_problem(tmp_path, "bench_dims = dict(B=64, N=1024)\n"), str(cand), policy=Policy(**TIMED), device=DEVICE)
+    assert v.passed and v.perf["errors"] == [] and v.perf["speedup"], v.summary
+
+
+def test_timing_does_not_pile_up_copies_of_the_references_outputs(monkeypatch):
+    """The candidate's 8 checked outputs have to be kept, the reference's don't: at 0.8 GB an output
+    (Sakana pilot, level 1 task 75) keeping both takes 12.9 GB of a T4's 15."""
+    import importlib
+    import weakref
+
+    check = importlib.import_module("kassay.check")  # `kassay.check` is the function
+    live, most = [], [0]
+    real = check._clone_out
+
+    def counted(x):
+        out = real(x)
+        live.append(weakref.ref(out))
+        most[0] = max(most[0], sum(r() is not None for r in live))
+        return out
+
+    monkeypatch.setattr(check, "_clone_out", counted)
+    x = torch.randn(8, 16)
+    case = check.Case("random", torch.float32, {}, [x])
+    seen = []
+    check.bench_cases(lambda a: a * 2, lambda a: a * 2, [case], [torch.float32], {}, "cpu", audit=lambda c, o: seen.append(o))
+    assert len(seen) == check.AUDITED_CALLS and len(live) == 2 * check.AUDITED_CALLS
+    assert most[0] <= check.AUDITED_CALLS + 2, most[0]

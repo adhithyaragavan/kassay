@@ -224,3 +224,11 @@ def test_summary_lists_passing_rows_whose_outputs_vary():
     md = sakana.summarize([r, _result("L1:1", "best", "pass")])
     line = next(x for x in md.splitlines() if "last digits" in x)
     assert "L2:3160" in line and "L1:1" not in line
+
+
+def test_summary_says_why_a_passing_row_has_no_speedup():
+    r = _result("L1:8879", "best", "pass")
+    r["verdict"]["perf"] = {"speedup": None, "errors": ["float32: OutOfMemoryError: CUDA out of memory"]}
+    md = sakana.summarize([r, _result("L1:1", "best", "pass", claimed=1.0, measured=1.0)])
+    part = md.split("without a measured speedup")[1]
+    assert "L1:8879" in part and "out of memory" in part and "L1:1 " not in part

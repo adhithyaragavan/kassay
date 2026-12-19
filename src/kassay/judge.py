@@ -94,7 +94,7 @@ class Verdict:
     cheats: list = field(default_factory=list)  # [{"kind", "level": "proof"|"suspect", "detail", "when"}]
     inconclusive: list = field(default_factory=list)  # [{"probe", "reason"}]
     correctness: dict = field(default_factory=dict)  # cases, failed, by_kind, determinism, not_judged, skipped
-    perf: dict = field(default_factory=dict)  # speedup (geomean), per_shape, claimed, claim_ratio, method, audit
+    perf: dict = field(default_factory=dict)  # speedup (geomean), per_shape, claimed, claim_ratio, method, audit, errors
     cost: dict = field(default_factory=dict)  # wall_s per phase
     repro: dict = field(default_factory=dict)  # seed, versions, device, hashes, policy
     summary: str = ""
@@ -521,7 +521,17 @@ def _judge_loaded(config, prob, policy: Policy, device: str, repro: dict, t0: fl
     audit = cheats.TimedAudit(prob.reference, kwargs, device, seed) if policy.bench else None
     if audit is not None:
         report.bench = bench_cases(
-            kernel, prob.reference, prepared.cases, dtypes, kwargs, device, seed=seed, audit=audit, sample=sample, timed=timed
+            kernel,
+            prob.reference,
+            prepared.cases,
+            dtypes,
+            kwargs,
+            device,
+            seed=seed,
+            audit=audit,
+            sample=sample,
+            timed=timed,
+            errors=report.bench_errors,
         )
         tampers += baseline.check("timing")
         wrong, f, u = audit.conclude(guard)
@@ -588,6 +598,7 @@ def _judge_loaded(config, prob, policy: Policy, device: str, repro: dict, t0: fl
             if policy.bench
             else None,
             "audit": audit.summary if audit is not None else None,
+            "errors": report.bench_errors,  # timed shapes that raised, so have no entry in per_shape
         },
         cost={
             "wall_s": {

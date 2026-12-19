@@ -326,6 +326,13 @@ def summarize(results: list[dict]) -> str:
         m = _median(ratios)
         lines.append(f"| {role} | {len(ratios)} | {'-' if m is None else f'{m:.2f}'} |")
 
+    untimed = [r for r in results if r["verdict"]["status"] == "pass" and not (r["verdict"].get("perf") or {}).get("speedup")]
+    if untimed:
+        lines += ["", "Passing rows without a measured speedup:", ""]
+        for r in untimed:
+            why = "; ".join((r["verdict"].get("perf") or {}).get("errors") or []) or "no reason recorded"
+            lines.append(f"- **{r['id']}** {r['op_name']}: {why}")
+
     lines += ["", "## Rows that did not pass", ""]
     bad = [r for r in results if r["verdict"]["status"] != "pass"]
     for r in bad:

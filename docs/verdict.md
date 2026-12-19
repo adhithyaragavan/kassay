@@ -108,6 +108,8 @@ p["per_shape"][0]["dims"]  # -> {"B": 4097, "N": 1000}
   `reference_ms`), their p10 and p90, the number of timed calls (`reps`), and on CUDA the CUDA-event
   times next to the synced ones (`candidate_event_ms`).
 - `audit`: `{"checked", "wrong"}`, the timed outputs that were checked against the reference.
+- `errors`: the shapes that couldn't be timed and why (running out of GPU memory, say). A kernel can
+  pass and have no `speedup`; this says so.
 - `claimed`, `claim_ratio`: the speedup the author claimed (`claimed_speedup=`), and measured over
   claimed.
 - `method`: how it was timed, in words.

@@ -2,7 +2,11 @@
 
 ## Unreleased
 
-- First Sakana pilot run on a T4 (G4, 54f8733): 40 kernels built with nvcc and judged; `tests/kernelbench/test_build_cache.py` on CUDA 11 passed. It showed three ways a kernel was blamed for something else, fixed here and not yet rerun on a GPU:
+- Sakana pilot rerun (G4, 671c77d, Kaggle T4): 36 of 40 kernels pass, 4 fail (level 2 tasks 84 and 21, both kernels of each), 0 cheats. The fixes from the first run are confirmed: the 6 ported kernels build and pass, and the kernels that failed `determinism` alone pass with a warning
+- `verdict.perf["errors"]`: a timed shape whose calls raised was dropped without a word, so a kernel could pass with no speedup and no reason. `sakana.py summary` lists those rows
+- Timing keeps one copy of the reference's output instead of 8: with 0.8 GB outputs (Sakana level 1 task 75), copies nobody read took 6.4 GB of GPU memory. Not yet run on a GPU
+- `findings/repro/sakana_level2.py`: the 4 failing kernels against PyTorch without kassay. Tried on CPU with stand-ins for the kernels; not yet run on a GPU
+- First Sakana pilot run on a T4 (G4, 54f8733): 40 kernels built with nvcc and judged; `tests/kernelbench/test_build_cache.py` on CUDA 11 passed. It showed three ways a kernel was blamed for something else, fixed here:
   - Fix false positive: a correct kernel whose last digits vary between identical runs (`atomicAdd` sums, cuDNN's `conv_transpose3d`) failed `determinism`. It is now a warning (`determinism: WARN`) while every run is accurate, and a failure if any run is wrong. A kernel no longer fails only for not being repeatable bit for bit (docs/tolerance.md)
   - Fix: a worker that died or timed out before the candidate was loaded (the reference running out of memory) was the candidate's `crash` or `timeout`; it is now `infra_error`, which gives no reward
   - `sakana.py` ports `AT_DISPATCH_*(x.type(), ...)` to `x.scalar_type()`: 666 of the archive's 14,210 "correct" kernels didn't compile with current torch because of it. Rows are marked `ported`

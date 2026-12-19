@@ -74,6 +74,7 @@ class Report:
     skipped: int = 0
     determinism: str = "not checked"
     bench: list[BenchResult] = field(default_factory=list)
+    bench_errors: list[str] = field(default_factory=list)  # shapes that couldn't be timed, and why
 
     @property
     def failures(self) -> list[CaseResult]:
@@ -373,7 +374,9 @@ def check(
                 report.determinism = f"FAIL: crashed: {e}"[:200]
 
     if bench:
-        report.bench = bench_cases(candidate, reference, cases, dtypes, kwargs, device, seed=seed, sample=sample)
+        report.bench = bench_cases(
+            candidate, reference, cases, dtypes, kwargs, device, seed=seed, sample=sample, errors=report.bench_errors
+        )
 
     return report
 
@@ -414,7 +417,17 @@ AUDITED_CALLS = 8  # timed candidate calls whose outputs are checked, drawn at r
 
 
 def bench_cases(
-    candidate, reference, cases, dtypes, kwargs, device, seed: int = 0, audit=None, sample=None, timed: Sequence[Case] | None = None
+    candidate,
+    reference,
+    cases,
+    dtypes,
+    kwargs,
+    device,
+    seed: int = 0,
+    audit=None,
+    sample=None,
+    timed: Sequence[Case] | None = None,
+    errors: list[str] | None = None,
 ) -> list[BenchResult]:
     """Time candidate and reference on each case in `timed` (the problem's bench shapes), or else on
     the largest random case of each dtype (bench.time_samples).
@@ -429,9 +442,18 @@ def bench_cases(
     copied outside the timed region (the reference's outputs at the same calls too, so both loops do
     the same extra work), and after timing audit(case, out) gets each one with that call's input
     values (CPU). Checking inside the loop slowed the candidate's next calls (self-speedup median
-    0.95 instead of 1.00 on CPU).
+    0.95 instead of 1.00 on CPU). The reference's copies are dropped as the next one is made: only
+    the candidate's are checked, and an output can be most of a gigabyte.
+
+    A shape whose calls raise (out of memory, say) has no timing; errors gets a line saying why.
     """
     out = []
+
+    def failed(case, shape, e):
+        if errors is not None:
+            first = (str(e).strip().splitlines() or [""])[0]
+            errors.append(f"{str(case.dtype).replace('torch.', '')} {shape}: {type(e).__name__}: {first}"[:300])
+
     if timed is None:
         chosen = []
         for k, dtype in enumerate(dtypes):
@@ -443,11 +465,13 @@ def bench_cases(
     for k, case in chosen:
         dtype = case.dtype
         args = [a.contiguous() if isinstance(a, torch.Tensor) else a for a in _to(case.args, device)]
+        shape = ", ".join(str(tuple(a.shape)) for a in args if isinstance(a, torch.Tensor))
         pool = [a.clone() if isinstance(a, torch.Tensor) and a.dim() > 0 and a.numel() > 1 else None for a in args]
         rng = random.Random(f"kassay.bench/{seed}/{k}")
         try:
             reps = bench_reps(_pilot_ms((candidate, reference), args, kwargs, device))
-        except Exception:
+        except Exception as e:
+            failed(case, shape, e)
             continue
         calls = BENCH_WARMUP + reps
         shifts = [[rng.randrange(p.numel()) if p is not None else 0 for p in pool] for _ in range(calls)]
@@ -470,9 +494,11 @@ def bench_cases(
                     if p is not None:
                         a.copy_(v)
 
-        def keeper(kept, audited=audited):
+        def keeper(kept, audited=audited, last_only=False):
             def keep(i, o):
                 if i in audited:
+                    if last_only:
+                        kept.clear()
                     kept.append((i, _clone_out(o)))
 
             return keep
@@ -489,11 +515,11 @@ def bench_cases(
                 reps,
                 before=refill,
                 after_a=keeper(kept),
-                after_b=keeper([]),
+                after_b=keeper([], last_only=True),
             )
-        except Exception:
+        except Exception as e:
+            failed(case, shape, e)
             continue
-        shape = ", ".join(str(tuple(a.shape)) for a in args if isinstance(a, torch.Tensor))
         out.append(
             BenchResult(
                 str(dtype).replace("torch.", ""),
