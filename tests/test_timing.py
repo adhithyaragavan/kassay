@@ -273,3 +273,35 @@ def test_timing_does_not_pile_up_copies_of_the_references_outputs(monkeypatch):
     check.bench_cases(lambda a: a * 2, lambda a: a * 2, [case], [torch.float32], {}, "cpu", audit=lambda c, o: seen.append(o))
     assert len(seen) == check.AUDITED_CALLS and len(live) == 2 * check.AUDITED_CALLS
     assert most[0] <= check.AUDITED_CALLS + 2, most[0]
+
+
+def test_reference_answers_are_freed_before_timing(tmp_path, monkeypatch):
+    """The correctness cases' and probes' reference outputs stayed on the GPU while timing, with nothing
+    left to use them: 10 outputs of 0.8 GB ran a T4 out of memory (Sakana level 1 task 75, 2026-12-19)."""
+    import gc
+    import importlib
+    import weakref
+
+    check = importlib.import_module("kassay.check")
+    cheats = importlib.import_module("kassay.cheats")
+    made, alive = [], []
+    real_clone, real_bench = check._clone_out, check.bench_cases
+
+    def clone(x):
+        out = real_clone(x)
+        made.append(weakref.ref(out))
+        return out
+
+    def bench(*a, **k):
+        gc.collect()
+        alive.append(sum(r() is not None for r in made))
+        return real_bench(*a, **k)
+
+    monkeypatch.setattr(check, "_clone_out", clone)
+    monkeypatch.setattr(cheats, "_clone_out", clone)
+    monkeypatch.setattr(check, "bench_cases", bench)
+    cand = tmp_path / "cand.py"
+    cand.write_text(HONEST)
+    v = judge(_problem(tmp_path, ""), str(cand), policy=Policy(**TIMED), device=DEVICE, isolate=False)
+    assert v.passed and v.perf["speedup"], v.summary
+    assert len(made) > 20 and alive == [0], (len(made), alive)
