@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- `study/sakana/full_sample.json` (G4): the full study's sample, 189 tasks of levels 1-2, 378 rows, seed 0. Running time estimated from the pilot (ROADMAP)
 - Fix: `judge()` kept its reference outputs (one per correctness case, two for the probes) in GPU memory while timing, with nothing left to use them. With 0.8 GB outputs (Sakana level 1 task 75) a T4 ran out and the kernel got no speedup. They are freed before timing. Checked on a scaled-down task on MPS (11 outputs held at the peak instead of 21); T4 2026-12-19 at d0bd981: both task 75 kernels are timed
 - Sakana pilot failures triaged on a T4 without kassay (G4): all 4 reproduce. `findings/sakana-l2-84-wrong-function.md` (two kernels that compute a different function) and `findings/sakana-l2-21-variance-cancellation.md` (two that lose accuracy when the variance is small)
 - Sakana pilot rerun (G4, 671c77d, Kaggle T4): 36 of 40 kernels pass, 4 fail (level 2 tasks 84 and 21, both kernels of each), 0 cheats. The fixes from the first run are confirmed: the 6 ported kernels build and pass, and the kernels that failed `determinism` alone pass with a warning

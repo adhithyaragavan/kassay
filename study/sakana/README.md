@@ -12,7 +12,7 @@
   Python, torch and CUDA versions as the one that runs the study. `run --build-cache DIR` then loads
   them; each row's `repro.kernelbench.build` says whether its kernel was `prebuilt` or built from
   `source`.
-- The full sample (every task of levels 1-2, 189 tasks, 378 rows) comes from the same command without
+- `full_sample.json`: every task of levels 1-2, 189 tasks, 378 rows, from the same command without
   `--tasks-per-level`.
 
 Kernels that pass `x.type()` to an `AT_DISPATCH_*` macro (666 of the 14,210 archive-"correct" ones)
