@@ -591,6 +591,43 @@ def test_neighbours_are_worked_out_one_at_a_time():
     assert len(seen) == 8 and most[0] <= 2, most
 
 
+def _big_float_tensors(n: int, skip=()) -> int:
+    """Float tensors of n elements alive now, counted by storage, without those in skip."""
+    import gc
+
+    known = {t.untyped_storage()._cdata for t in skip}
+    alive = [o for o in gc.get_objects() if type(o) is torch.Tensor and o.numel() == n and o.is_floating_point()]
+    return len({t.untyped_storage()._cdata for t in alive} - known)
+
+
+def test_comparison_drops_its_copies_before_rerunning_the_reference():
+    """Sakana level 2 task 3: the reference needs 16 GB in float64, and kassay held 3.5 GB of copies
+    of its own meanwhile. That took a 31 GB machine down."""
+    n = 10_007
+    gold = torch.linspace(1.0, 2.0, n, dtype=torch.float64)
+    ref, cand = gold.float(), (gold + 0.05).float()
+    held = []
+
+    def neighbours():
+        held.append(_big_float_tensors(n, skip=(gold, ref, cand)))
+        yield gold.float(), gold
+
+    assert not compare_outputs(cand, ref, gold, neighbours=neighbours).ok
+    assert held == [0]
+
+
+def test_nearby_inputs_hold_one_copy_of_the_input_each():
+    """The steps that make a neighbour (random steps, both next floats) are gone once it is made."""
+    from kassay.check import _ulp_neighbours
+
+    n = 10_009
+    x = torch.linspace(1.0, 2.0, n)
+    for nb in _ulp_neighbours([x, 3], seed=0, n=2):
+        moved = (nb[0] != x).float().mean().item()
+        assert nb[1] == 3 and 0.5 < moved < 0.8  # two of three elements move, by one ulp
+        assert _big_float_tensors(n, skip=(x, nb[0])) == 0
+
+
 def test_wrong_shape_says_whether_the_values_are_right():
     gold = torch.arange(1.0, 5.0, dtype=torch.float64)
     ref = gold.float()

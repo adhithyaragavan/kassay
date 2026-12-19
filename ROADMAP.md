@@ -85,6 +85,8 @@ kassay is the **referee for AI-written GPU kernels**: it catches kernels that ar
   - Task 7, both: the tanh approximation of GELU where the task asks for the exact one. That alone is the 4.2e-5 error, in float64 on CPU too. Less accurate, not wrong
   - Task 21, best: the variance cancellation already triaged
   - L2:12080 (task 93) doesn't compile: `atomicAdd` on a `float4`, which CUDA doesn't have
+  Level 2, second part, 2026-12-19 at a0cd036 (Kaggle T4): **no new rows**. It ended during the first one (task 3, best) with an empty log, most likely out of memory: 30.5 GB of live tensors by a scaled-down run on CPU, on a 31 GB machine. Fixed (24.3 GB; CHANGELOG), needs a T4 run. The run now stops a judge that is about to use up the machine, and logs each row as it starts. By the references' float64 memory, worked out on torch's `meta` device for all 189 tasks (72 and 73 of level 2 can't be), only tasks 3 and 26 of level 2 come near 31 GB, besides the two left out
+  - Task 3, best: expected to fail by a little (a lead, from the source): it has task 21's variance, E[v^2] - mean^2 in float32. The same formula in PyTorch on CPU has an error of 1.0-1.4e-5 against 1e-5 allowed
   Prior work to credit and differ from in the write-up: robust-kbench (Sakana, arXiv 2509.14279) lists KernelBench tasks with outputs too small to check, task 84 among them; arXiv 2507.02825 reports the correctness rate of Sakana's kernels overestimated by 31%, from extra LLM-written tests on level 1; KernelBench-Verified (arXiv 2607.16241)
 - [ ] `summary.md`: share of Sakana-"correct" kernels kassay fails, by failure kind; cheats by kind; claimed vs measured speedup; exclusions
 - [ ] Every cheat flag and a sample of failures triaged with `findings/README.md` before publishing

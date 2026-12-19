@@ -40,6 +40,7 @@ import os
 import random
 import re
 import sys
+import time
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -230,6 +231,12 @@ def prebuild(jobs, cache: Path, arch: str | None = None, workers: int | None = N
 NEEDS_GB = {(1, 11): 128, (2, 34): 96}
 
 
+# Tasks judged on fewer cases than kassay's own choice, which goes by the size of the answer. Level 2
+# task 3's is 1 GB, but its reference needs 16 GB on the way to it, next to every case's answer.
+CASES = {(2, 3): 2}
+MIN_FREE_GB = 1.5  # a judge is stopped when the machine has less left: Kaggle ends a session that runs out
+
+
 def machine_gb() -> float:
     return os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES") / 2**30
 
@@ -255,18 +262,21 @@ def run(
     build_cache: Path | None = None,
     needs_gb: dict[tuple[int, int], float] | None = None,
     ram_gb: float | None = None,
+    cases: dict[tuple[int, int], int] | None = None,
 ) -> None:
     """Judge every job not already in `results` (JSON lines), appending one line per row as it ends.
 
     Rows the machine failed (infra_error, or killed for memory) are judged again, and so are timeouts
     when timeout_s is now longer. Tasks in needs_gb
-    are left out, with a message, on a machine with less memory than that."""
+    are left out, with a message, on a machine with less memory than that. `cases`: how many cases to
+    judge a task on, if not kassay's default (CASES)."""
     if judge_fn is None:
         from kassay.judge import judge as judge_fn
     from kassay.judge import Policy
 
     results = Path(results)
     needs_gb = NEEDS_GB if needs_gb is None else needs_gb
+    cases = CASES if cases is None else cases
     ram_gb = machine_gb() if ram_gb is None else ram_gb
     done = set()
     if results.exists():
@@ -286,19 +296,21 @@ def run(
         if need > ram_gb:
             print(f"{s['id']} {s['op_name']}: left out, needs a machine with {need} GB of memory (this one: {ram_gb:.0f})", file=sys.stderr)
             continue
+        print(f"{time.strftime('%H:%M:%S')} {s['id']} {s['role']} {s['op_name']}: judging", file=sys.stderr, flush=True)
         v = judge_fn(
             task,
             cand,
-            policy=Policy(),
+            policy=Policy(budget=cases.get((s["level"], s["task_id"]))),
             device=device,
             seed=row_seed(study_seed, s["id"]),
             claimed_speedup=s["claimed_speedup"],
             timeout_s=timeout_s,
             build_cache=build_cache,
+            min_free_gb=MIN_FREE_GB,
         )
         with results.open("a") as f:
             f.write(json.dumps({**s, "verdict": v.to_dict()}) + "\n")
-        print(f"{s['id']} {s['role']} {s['op_name']}: {v.status}", file=sys.stderr)
+        print(f"{s['id']} {s['role']} {s['op_name']}: {v.status}", file=sys.stderr, flush=True)
 
 
 # --- the summary ---------------------------------------------------------------------------------------

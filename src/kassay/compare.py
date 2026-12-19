@@ -197,6 +197,7 @@ def compare_outputs(cand, ref, gold, slack: float = DEFAULT_SLACK, perturbed_gol
                 return Comparison(False, f"{tag}{n} elements differ (exact match required for {r.dtype})")
             continue
 
+        dtype = r.dtype
         c64, r64, g64 = c.double(), r.double(), g.detach().cpu().double()
         gf, rf, cf = torch.isfinite(g64), torch.isfinite(r64), torch.isfinite(c64)
 
@@ -237,9 +238,11 @@ def compare_outputs(cand, ref, gold, slack: float = DEFAULT_SLACK, perturbed_gol
         thr = max(slack * re, floor)
         if ce > thr and neighbours is not None:
             if nbs is None:
+                # Outputs can be gigabytes, and the reference needs the memory for its own work.
+                del c, r, g, c64, r64, g64, gf, rf, cf, bad, special, mask
                 nbs = _worst_neighbour_errors(neighbours)
             nb_err = nbs.get(i, 0.0)
-            if nb_err > max(re, LOST_DIGITS_ULPS * torch.finfo(r.dtype).eps):
+            if nb_err > max(re, LOST_DIGITS_ULPS * torch.finfo(dtype).eps):
                 re = nb_err
                 thr = max(slack * re, floor)
                 widened.append(i)

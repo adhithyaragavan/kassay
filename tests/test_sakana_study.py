@@ -329,3 +329,26 @@ def test_summary_counts_wrong_shapes_apart():
     line = next(x for x in md.splitlines() if x.startswith("Right values in the wrong shape"))
     assert "L2:3758" in line and "L2:1" not in line
     assert "Wrong answers: 1 of the 2" in md, md
+
+
+def test_run_says_which_row_it_is_on_before_judging_it(tmp_path, capsys):
+    """The level 2 run of 2026-12-19 ended during its first row and left an empty log."""
+    s = sakana.select(ROWS, seed=0)
+    jobs = sakana.materialize(s, {sakana.row_id(r): r for r in ROWS}, tmp_path / "files")
+
+    def dies(*a, **k):
+        raise KeyboardInterrupt
+
+    with pytest.raises(KeyboardInterrupt):
+        sakana.run(jobs, tmp_path / "r.jsonl", 7, judge_fn=dies)
+    assert jobs[0][2]["id"] in capsys.readouterr().err
+
+
+def test_run_keeps_memory_free_and_gives_heavy_tasks_fewer_cases(tmp_path):
+    s = sakana.select(ROWS, seed=0)
+    jobs = sakana.materialize(s, {sakana.row_id(r): r for r in ROWS}, tmp_path / "files")
+    heavy = (jobs[0][2]["level"], jobs[0][2]["task_id"])
+    seen = []
+    sakana.run(jobs, tmp_path / "r.jsonl", 7, judge_fn=lambda *a, **k: seen.append(k) or _FakeVerdict("pass"), cases={heavy: 2})
+    assert all(k["min_free_gb"] > 0 for k in seen)
+    assert [k["policy"].budget for k in seen] == [2 if (r["level"], r["task_id"]) == heavy else None for _, _, r in jobs]

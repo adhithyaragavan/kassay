@@ -168,16 +168,15 @@ def _ulp_neighbours(args, seed: int, n: int = 8):
     """n copies of args, one at a time, with every float element moved by -1, 0 or +1 ulp in its own dtype."""
     gen = torch.Generator().manual_seed(seed + 2)
     for _ in range(n):
-        nb = []
-        for a in args:
-            if not _is_float(a):
-                nb.append(a)
-                continue
-            step = torch.randint(-1, 2, a.shape, generator=gen)
-            up = torch.nextafter(a, torch.full_like(a, float("inf")))
-            down = torch.nextafter(a, torch.full_like(a, -float("inf")))
-            nb.append(torch.where(step > 0, up, torch.where(step < 0, down, a)))
-        yield nb
+        yield [_one_ulp_off(a, gen) if _is_float(a) else a for a in args]
+
+
+def _one_ulp_off(a: torch.Tensor, gen: torch.Generator) -> torch.Tensor:
+    # A function of its own, so that the steps (4 times the size of a) are freed before the caller runs anything.
+    step = torch.randint(-1, 2, a.shape, generator=gen)
+    up = torch.nextafter(a, torch.full_like(a, float("inf")))
+    down = torch.nextafter(a, torch.full_like(a, -float("inf")))
+    return torch.where(step > 0, up, torch.where(step < 0, down, a))
 
 
 def _to_cpu(x):

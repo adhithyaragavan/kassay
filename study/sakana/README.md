@@ -21,7 +21,9 @@
 
 A few tasks have outputs of gigabytes, and kassay holds each case's float64 answer in memory: those
 get 2 to 7 cases instead of 8 (4 GB of answers at most, but at least 2 cases). Level 1 task 11 and level 2 task 34 (answers of 13 and 9 GB) are left
-out on a machine with less than 128 and 96 GB (`NEEDS_GB`).
+out on a machine with less than 128 and 96 GB (`NEEDS_GB`). Level 2 task 3 gets 2 cases (`CASES`): its answer is 1 GB, but
+its reference needs 16 GB on the way. A judge that leaves the machine less than 1.5 GB is stopped, and its row is judged again
+by the next `run`.
 
 `summary` splits failing kernels in three: wrong answers, right values in the wrong shape, and kernels less accurate than PyTorch with
 every listed error under 1e-2, the loosest check Sakana used. The second kind is usually rounding

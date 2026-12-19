@@ -229,3 +229,46 @@ def test_timeout_before_the_candidate_is_loaded_is_not_the_candidates(tmp_path):
 def test_worker_dying_in_the_candidates_import_is_a_crash(tmp_path):
     v = judge(PROBLEM, _cand(tmp_path, "import os\nos.kill(os.getpid(), 9)\n"), policy=FAST, device="cpu")
     assert v.status == "crash", v.summary
+
+
+def _free_memory(monkeypatch, gb):
+    import sys
+
+    monkeypatch.setattr(sys.modules["kassay.judge"], "_free_gb", lambda: gb)  # kassay.judge is also the function
+
+
+def test_worker_is_stopped_before_the_machine_runs_out_of_memory(tmp_path, monkeypatch):
+    """On Kaggle, running out of memory ends the whole session, not just the judge."""
+    _free_memory(monkeypatch, 0.5)
+    problem = _dying_problem(tmp_path, "time.sleep(60)")
+    t0 = time.perf_counter()
+    v = judge(problem, _cand(tmp_path, CORRECT), policy=FAST, device="cpu", timeout_s=50, min_free_gb=1.0)
+    assert time.perf_counter() - t0 < 30
+    assert v.status == "infra_error" and "not the candidate's fault" in v.summary, v.summary
+    assert "(code -9)" in v.summary and "less than 1 GB" in v.summary, v.summary
+
+
+def test_memory_limit_is_off_by_default_and_leaves_a_machine_with_room_alone(tmp_path, monkeypatch):
+    cand = _cand(tmp_path, CORRECT)
+    _free_memory(monkeypatch, 0.5)
+    assert judge(PROBLEM, cand, policy=FAST, device="cpu").status == "pass"
+    for gb in (8.0, None):  # None: no way to tell on this system
+        _free_memory(monkeypatch, gb)
+        assert judge(PROBLEM, cand, policy=FAST, device="cpu", min_free_gb=1.0).status == "pass"
+
+
+def test_free_memory_counts_the_containers_limit(tmp_path):
+    from kassay.judge import _free_gb
+
+    gb = 1 << 30
+    (tmp_path / "meminfo").write_text(f"MemTotal: 99 kB\nMemAvailable: {20 * gb // 1024} kB\n")
+    cg = tmp_path / "cgroup"
+    assert _free_gb(tmp_path / "meminfo", cg) == 20
+    cg.mkdir()
+    (cg / "memory.max").write_text("max\n")
+    (cg / "memory.current").write_text(f"{9 * gb}\n")
+    (cg / "memory.stat").write_text(f"anon {6 * gb}\ninactive_file {3 * gb}\n")
+    assert _free_gb(tmp_path / "meminfo", cg) == 20
+    (cg / "memory.max").write_text(f"{10 * gb}\n")
+    assert _free_gb(tmp_path / "meminfo", cg) == 4  # 10 less 9 in use, 3 of which is file cache it can drop
+    assert _free_gb(tmp_path / "missing", tmp_path / "missing") is None
