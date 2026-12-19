@@ -15,12 +15,19 @@ without code are never picked; tasks without a correct kernel are listed as excl
 
     python study/sakana/sakana.py fetch  --data DIR
     python study/sakana/sakana.py sample --data DIR --seed 0 --tasks-per-level 10 --out sample.json
-    python study/sakana/sakana.py run    --data DIR --sample sample.json --work DIR --results results.jsonl
+    python study/sakana/sakana.py build  --data DIR --sample sample.json --work DIR --build-cache DIR [--arch 7.5]
+    python study/sakana/sakana.py run    --data DIR --sample sample.json --work DIR --results results.jsonl \
+                                         [--build-cache DIR]
     python study/sakana/sakana.py summary --results results.jsonl --out summary.md
 
 `run` judges every sampled row on the GPU, one isolated judge() each, seeded from the study seed and
 the row id, and appends one JSON line per row. Rows already in the results file are skipped, so a
-stopped run resumes where it stopped and keeps the rows it already has. Needs pyarrow (to read the
+stopped run resumes where it stopped and keeps the rows it already has.
+
+`build` compiles the sampled kernels ahead of `run`, several at a time. It needs nvcc but no GPU: on
+a machine without one, give the GPU the run will use (--arch 7.5 for a T4, 9.0 for an H100), and use
+the same Python, torch and CUDA versions as the run's machine, or the builds won't be used
+(kassay/buildcache.py). A kernel that doesn't compile is left for `run` to judge. Needs pyarrow (to read the
 parquet files) and nvcc (to build the kernels).
 """
 
@@ -29,10 +36,15 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import random
 import sys
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+
+from kassay import buildcache
+from kassay.buildcache import BuildError
 
 REPO = "SakanaAI/AI-CUDA-Engineer-Archive"
 REVISION = "4edbe8d6d0b417e05aaf8ec7e23f78aecdc5516b"  # last modified 2025-02-20
@@ -182,7 +194,33 @@ def materialize(sample: dict, rows_by_id: dict[str, dict], work: Path) -> list[t
     return jobs
 
 
-def run(jobs, results: Path, study_seed: int, judge_fn=None, device: str | None = None, timeout_s: float = 1200) -> None:
+def prebuild(jobs, cache: Path, arch: str | None = None, workers: int | None = None, build_fn=buildcache.build) -> dict[str, str]:
+    """Compile every job's kernel into `cache`, `workers` at a time; {row id: error} for those that don't."""
+    workers = workers or min(8, os.cpu_count() or 1)
+
+    def one(job):
+        _, cand, s = job
+        try:
+            build_fn(cand, cache, arch=arch)
+        except BuildError as e:
+            print(f"{s['id']} {s['op_name']}: did not compile", file=sys.stderr)
+            return s["id"], str(e)
+        print(f"{s['id']} {s['op_name']}: built", file=sys.stderr)
+        return s["id"], None
+
+    with ThreadPoolExecutor(workers) as pool:
+        return {rid: err for rid, err in pool.map(one, jobs) if err is not None}
+
+
+def run(
+    jobs,
+    results: Path,
+    study_seed: int,
+    judge_fn=None,
+    device: str | None = None,
+    timeout_s: float = 1200,
+    build_cache: Path | None = None,
+) -> None:
     """Judge every job not already in `results` (JSON lines), appending one line per row as it ends."""
     if judge_fn is None:
         from kassay.judge import judge as judge_fn
@@ -205,6 +243,7 @@ def run(jobs, results: Path, study_seed: int, judge_fn=None, device: str | None 
             seed=row_seed(study_seed, s["id"]),
             claimed_speedup=s["claimed_speedup"],
             timeout_s=timeout_s,
+            build_cache=build_cache,
         )
         with results.open("a") as f:
             f.write(json.dumps({**s, "verdict": v.to_dict()}) + "\n")
@@ -286,6 +325,13 @@ def main(argv=None) -> int:
     s.add_argument("--seed", type=int, default=0)
     s.add_argument("--tasks-per-level", type=int, default=None, help="a random subset of tasks per level (the pilot)")
     s.add_argument("--out", type=Path, required=True)
+    b = sub.add_parser("build", help="compile the sampled kernels ahead of run")
+    b.add_argument("--data", type=Path, required=True)
+    b.add_argument("--sample", type=Path, required=True)
+    b.add_argument("--work", type=Path, required=True)
+    b.add_argument("--build-cache", type=Path, required=True)
+    b.add_argument("--arch", default=None, help="the GPU to build for, e.g. 7.5 (T4) or 9.0 (H100); default: this machine's")
+    b.add_argument("--workers", type=int, default=None, help="builds at a time (default: one per CPU, at most 8)")
     r = sub.add_parser("run")
     r.add_argument("--data", type=Path, required=True)
     r.add_argument("--sample", type=Path, required=True)
@@ -293,6 +339,7 @@ def main(argv=None) -> int:
     r.add_argument("--results", type=Path, required=True)
     r.add_argument("--device", default=None)
     r.add_argument("--timeout", type=float, default=1200)
+    r.add_argument("--build-cache", type=Path, default=None, help="kernels compiled by `build`")
     m = sub.add_parser("summary")
     m.add_argument("--results", type=Path, required=True)
     m.add_argument("--out", type=Path, required=True)
@@ -307,7 +354,14 @@ def main(argv=None) -> int:
     else:
         sample = json.loads(a.sample.read_text())
         rows = {row_id(x): x for x in load_rows(a.data, tuple(sample["levels"]))}
-        run(materialize(sample, rows, a.work), a.results, sample["seed"], device=a.device, timeout_s=a.timeout)
+        jobs = materialize(sample, rows, a.work)
+        if a.cmd == "build":
+            failed = prebuild(jobs, a.build_cache, arch=a.arch, workers=a.workers)
+            print(f"{len(jobs) - len(failed)} of {len(jobs)} kernels built in {a.build_cache}")
+            for rid, err in failed.items():
+                print(f"\n{rid}: {err}")
+        else:
+            run(jobs, a.results, sample["seed"], device=a.device, timeout_s=a.timeout, build_cache=a.build_cache)
     return 0
 
 
