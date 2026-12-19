@@ -518,12 +518,16 @@ def _judge_loaded(config, prob, policy: Policy, device: str, repro: dict, t0: fl
                 found.append(got)
     t_probes = time.perf_counter()
 
+    # The reference's answers are done with. Kept, they take GPU memory that timing may need.
+    cases = prepared.cases
+    prepared = probes = None
+
     audit = cheats.TimedAudit(prob.reference, kwargs, device, seed) if policy.bench else None
     if audit is not None:
         report.bench = bench_cases(
             kernel,
             prob.reference,
-            prepared.cases,
+            cases,
             dtypes,
             kwargs,
             device,
