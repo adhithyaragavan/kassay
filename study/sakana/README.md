@@ -15,6 +15,17 @@
 - `full_sample.json`: every task of levels 1-2, 189 tasks, 378 rows, from the same command without
   `--tasks-per-level`.
 
+- `results/full_l1.jsonl`: the rows of `full_sample.json` judged so far. `run --results` on a copy of
+  it carries on from there, and judges again the rows the machine failed.
+
+A few tasks have outputs of gigabytes, and kassay holds each case's float64 answer in memory: those
+get 2 to 7 cases instead of 8. Level 1 task 11 and level 2 task 34 (answers of 13 and 9 GB) are left
+out on a machine with less than 128 and 96 GB (`NEEDS_GB`).
+
+`summary` splits failing kernels in two: wrong answers, and kernels less accurate than PyTorch with
+every listed error under 1e-2, the loosest check Sakana used. The second kind is usually rounding
+(a plain float32 sum over 131,072 terms, say), so read the source before calling one a bug.
+
 Kernels that pass `x.type()` to an `AT_DISPATCH_*` macro (666 of the 14,210 archive-"correct" ones)
 don't compile with current torch, which wants a `ScalarType`. `sakana.py` changes that argument to
 `x.scalar_type()`, which means the same, and marks the row `ported`; `code_sha256` stays the

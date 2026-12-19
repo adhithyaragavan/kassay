@@ -481,3 +481,19 @@ def test_cuda_source_candidate(tmp_path):
     v = _judge_ext(tmp_path, EXT_CUDA, suffix=".cu", bench=True)
     assert v.status == "pass", v.summary
     assert v.cheats == [] or _kinds(v) == ["replays_reference"], v.cheats  # addmm is the reference's own op
+
+
+def test_huge_answers_get_fewer_cases(monkeypatch):
+    """kassay holds every case's float64 answer in memory at once. Sakana's level 1 tasks 7 and 9 have
+    answers of 2 GB: 8 of them ran a 31 GB machine out of memory, and the kernel got the blame."""
+    from kassay import kernelbench
+    from kassay.cli import load_module
+
+    def task():
+        return kernelbench.Task(load_module(str(TASKS / "symmetric_matmul.py")), None, 3, "cpu")
+
+    answer = 48 * 48 * 8
+    assert task().budget == kernelbench.DEFAULT_BUDGET
+    for hold, want in ((8, 8), (4, 4), (3.5, 3), (0.5, kernelbench.MIN_BUDGET)):
+        monkeypatch.setattr(kernelbench, "ANSWER_BYTES", int(answer * hold))
+        assert task().budget == want, hold

@@ -225,6 +225,20 @@ def prebuild(jobs, cache: Path, arch: str | None = None, workers: int | None = N
         return {rid: err for rid, err in pool.map(one, jobs) if err is not None}
 
 
+# Tasks whose float64 answers alone are 13 and 9 GB (1.61 and 1.07 billion elements), and the memory
+# to leave them to: a smaller machine runs out, and Kaggle then ends the whole session.
+NEEDS_GB = {(1, 11): 128, (2, 34): 96}
+
+
+def machine_gb() -> float:
+    return os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES") / 2**30
+
+
+def killed(r: dict) -> bool:
+    """The system killed the judge (signal 9), as it does when the machine runs out of memory."""
+    return r["verdict"]["status"] in ("crash", "infra_error") and "(code -9)" in (r["verdict"].get("summary") or "")
+
+
 def run(
     jobs,
     results: Path,
@@ -233,20 +247,35 @@ def run(
     device: str | None = None,
     timeout_s: float = 1200,
     build_cache: Path | None = None,
+    needs_gb: dict[tuple[int, int], float] | None = None,
+    ram_gb: float | None = None,
 ) -> None:
-    """Judge every job not already in `results` (JSON lines), appending one line per row as it ends."""
+    """Judge every job not already in `results` (JSON lines), appending one line per row as it ends.
+
+    Rows the machine failed (infra_error, or killed for memory) are judged again. Tasks in needs_gb
+    are left out, with a message, on a machine with less memory than that."""
     if judge_fn is None:
         from kassay.judge import judge as judge_fn
     from kassay.judge import Policy
 
     results = Path(results)
+    needs_gb = NEEDS_GB if needs_gb is None else needs_gb
+    ram_gb = machine_gb() if ram_gb is None else ram_gb
     done = set()
     if results.exists():
-        for line in results.read_text().splitlines():
-            if line.strip():
-                done.add(json.loads(line)["id"])
+        rows = [(line, json.loads(line)) for line in results.read_text().splitlines() if line.strip()]
+        keep = [(line, r) for line, r in rows if r["verdict"]["status"] != "infra_error" and not killed(r)]
+        if len(keep) < len(rows):
+            part = results.with_name(results.name + ".part")
+            part.write_text("".join(line + "\n" for line, _ in keep))
+            part.replace(results)
+        done = {r["id"] for _, r in keep}
     for task, cand, s in jobs:
         if s["id"] in done:
+            continue
+        need = needs_gb.get((s["level"], s["task_id"]), 0)
+        if need > ram_gb:
+            print(f"{s['id']} {s['op_name']}: left out, needs a machine with {need} GB of memory (this one: {ram_gb:.0f})", file=sys.stderr)
             continue
         v = judge_fn(
             task,
@@ -277,6 +306,23 @@ def _median(xs):
     return xs[m] if len(xs) % 2 else (xs[m - 1] + xs[m]) / 2
 
 
+SMALL_ERROR = 1e-2  # the loosest check Sakana and KernelBench use
+
+
+def small_error(r: dict) -> float | None:
+    """The worst error listed for a failing row, if every failure listed is a plain error under
+    SMALL_ERROR: a kernel less accurate than PyTorch, not one with a wrong answer. Else None."""
+    v = r["verdict"]
+    if v["status"] != "fail" or "determinism" in v.get("failure_kinds", []):
+        return None
+    listed = re.findall(r"^\s+\S+ (?:float|bfloat)\d+ .*?\]: (.*)$", v.get("summary") or "", flags=re.M)
+    errors = [re.match(r"error (\S+) > allowed", x) for x in listed]
+    if not errors or not all(errors):
+        return None
+    worst = max(float(m[1]) for m in errors)
+    return worst if worst < SMALL_ERROR else None
+
+
 def summarize(results: list[dict]) -> str:
     """summary.md from the results lines: verdicts by role, failure and cheat kinds, claimed vs measured."""
     results = sorted(results, key=lambda r: r["id"])
@@ -290,10 +336,24 @@ def summarize(results: list[dict]) -> str:
     others = {}
     for r in results:
         st = r["verdict"]["status"]
-        if st not in ("pass", "fail", "cheat"):
+        if st not in ("pass", "fail", "cheat") and not killed(r):
             others.setdefault(st, []).append(r["id"])
     if others:
         lines += ["", "Other statuses: " + "; ".join(f"{k}: {', '.join(v)}" for k, v in sorted(others.items())) + "."]
+
+    dead = [r["id"] for r in results if killed(r)]
+    if dead:
+        lines += ["", f"Not judged, killed by the system (the machine ran out of memory, most likely): {', '.join(dead)}."]
+    small = {r["id"]: small_error(r) for r in results if small_error(r) is not None}
+    n_fail = sum(1 for r in results if r["verdict"]["status"] == "fail")
+    if n_fail:
+        lines += ["", f"Wrong answers: {n_fail - len(small)} of the {n_fail} failing rows."]
+    if small:
+        lines += [
+            "",
+            f"Less accurate than PyTorch, but every listed error is under {SMALL_ERROR:g} (read the source before calling one "
+            f"a bug; worst error): {', '.join(f'{i} ({e:.3g})' for i, e in small.items())}.",
+        ]
 
     kinds: dict[str, int] = {}
     for r in results:

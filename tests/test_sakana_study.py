@@ -232,3 +232,72 @@ def test_summary_says_why_a_passing_row_has_no_speedup():
     md = sakana.summarize([r, _result("L1:1", "best", "pass", claimed=1.0, measured=1.0)])
     part = md.split("without a measured speedup")[1]
     assert "L1:8879" in part and "out of memory" in part and "L1:1 " not in part
+
+
+def _killed(rid, role="best"):
+    r = _result(rid, role, "crash")
+    r["verdict"]["summary"] = "the worker exited (code -9) without a verdict. stderr:\n"
+    return r
+
+
+def test_a_kernel_killed_for_memory_is_not_counted_against_it():
+    """Level 1 tasks 7 and 9 on a 31 GB machine: the system killed the judge, holding 8 answers of 2 GB."""
+    md = sakana.summarize([_killed("L1:717"), _result("L1:1", "best", "pass")])
+    line = next(x for x in md.splitlines() if "killed by the system" in x)
+    assert "L1:717" in line and "crash: L1:717" not in md
+    assert "| best | 2 | 1 | 0 | 0 | 1 |" in md, md
+
+
+def test_resuming_judges_again_the_rows_the_machine_failed(tmp_path):
+    s = sakana.select(ROWS, seed=0)
+    jobs = sakana.materialize(s, {sakana.row_id(r): r for r in ROWS}, tmp_path / "files")
+    ids = [r["id"] for _, _, r in jobs]
+    out = tmp_path / "r.jsonl"
+    infra = _result(ids[1], "best", "infra_error")
+    crash = _result(ids[2], "best", "crash")  # a real crash: the kernel's own
+    crash["verdict"]["summary"] = "the worker exited (code -11) without a verdict. stderr:\n"
+    kept = [_killed(ids[0]), infra, crash]
+    out.write_text("".join(json.dumps(r) + "\n" for r in kept))
+    calls = []
+    sakana.run(jobs, out, 7, judge_fn=lambda t, c, **k: calls.append(Path(c).name) or _FakeVerdict("pass"))
+    assert len(calls) == len(jobs) - 1 and Path(jobs[2][1]).name not in calls
+    got = [json.loads(x) for x in out.read_text().splitlines()]
+    assert sorted(r["id"] for r in got) == sorted(ids)  # one line a row: the old ones are replaced
+    assert next(r for r in got if r["id"] == ids[2]) == crash
+
+
+def test_tasks_too_big_for_the_machine_are_left_for_a_bigger_one(tmp_path, capsys):
+    s = sakana.select(ROWS, seed=0)
+    jobs = sakana.materialize(s, {sakana.row_id(r): r for r in ROWS}, tmp_path / "files")
+    big = (jobs[0][2]["level"], jobs[0][2]["task_id"])
+    out = tmp_path / "r.jsonl"
+    sakana.run(jobs, out, 7, judge_fn=lambda *a, **k: _FakeVerdict("pass"), needs_gb={big: 64}, ram_gb=31)
+    left = [r["id"] for _, _, r in jobs if (r["level"], r["task_id"]) == big]
+    done = {json.loads(x)["id"] for x in out.read_text().splitlines()}
+    assert left and done == {r["id"] for _, _, r in jobs} - set(left)
+    err = capsys.readouterr().err
+    assert all(i in err for i in left) and "64 GB" in err
+    sakana.run(jobs, out, 7, judge_fn=lambda *a, **k: _FakeVerdict("pass"), needs_gb={big: 64}, ram_gb=100)
+    assert len(out.read_text().splitlines()) == len(jobs)
+
+
+def test_summary_counts_small_rounding_losses_apart_from_wrong_answers():
+    """Level 1 task 6: a plain float32 running sum over 131,072 products, 6x PyTorch's error but 5 digits right."""
+
+    def fail(rid, summary):
+        r = _result(rid, "best", "fail", kinds=["random"])
+        r["verdict"]["summary"] = summary
+        return r
+
+    e = "      random float32 [(2, 2)]: error {} > allowed 1e-05 (reference's own error 2e-06)\n"
+    small = fail("L1:698", "FAIL  kernel\n  x random: 2 failing\n" + e.format("1.37e-05") + e.format("1.42e-05"))
+    wrong = fail("L2:10934", "FAIL  kernel\n  x random: 2 failing\n" + e.format("1.2e-05") + e.format("0.0623"))
+    nans = fail(
+        "L1:5", "FAIL  kernel\n  x random: 1 failing\n      random float32 [(2, 2)]: 3 NaN/inf outputs where the correct result is finite\n"
+    )
+    mixed = fail("L1:6", small["verdict"]["summary"] + "      random float32 [(2, 2)]: shape (1,) != reference (2,)\n")
+    md = sakana.summarize([small, wrong, nans, mixed])
+    line = next(x for x in md.splitlines() if x.startswith("Less accurate"))
+    assert "L1:698" in line and "1.42e-05" in line
+    assert not any(i in line for i in ("L2:10934", "L1:5", "L1:6,"))
+    assert "Wrong answers: 3" in md, md

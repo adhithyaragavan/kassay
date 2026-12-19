@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- First part of the full study, level 1 (G4, ab575d6, Kaggle T4): 20 of 182 rows (`study/sakana/results/full_l1.jsonl`), 14 pass, 2 fail (task 6), 4 killed for memory (tasks 7 and 9), 0 cheats. The run ended before task 11, whose answers need far more memory than the machine has
+- Fix: kassay ran a 31 GB machine out of memory on tasks with 2 GB float64 answers and the kernel was reported as a `crash`. The comparison no longer copies outputs through a mask when nothing is masked, and a KernelBench task whose answers would take over 8 GB together gets fewer cases (at least 2; 4 for a 16384 x 16384 output). Host memory at the peak, scaled-down task 7 on MPS: 15.9 float64 answers before, 8.8 after (34 and 19 GB at full size). The error and the pass rule are unchanged. Not yet run at full size on a GPU
+- `sakana.py run` judges again the rows the machine failed (`infra_error`, or killed with signal 9), and leaves out the two tasks whose answers need 96 GB or more of memory on a smaller machine
+- `sakana.py summary` lists rows killed by the system apart from crashes, and splits failures into wrong answers and "less accurate than PyTorch" (every listed error under 1e-2)
 - `study/sakana/full_sample.json` (G4): the full study's sample, 189 tasks of levels 1-2, 378 rows, seed 0. Running time estimated from the pilot (ROADMAP)
 - Fix: `judge()` kept its reference outputs (one per correctness case, two for the probes) in GPU memory while timing, with nothing left to use them. With 0.8 GB outputs (Sakana level 1 task 75) a T4 ran out and the kernel got no speedup. They are freed before timing. Checked on a scaled-down task on MPS (11 outputs held at the peak instead of 21); T4 2026-12-19 at d0bd981: both task 75 kernels are timed
 - Sakana pilot failures triaged on a T4 without kassay (G4): all 4 reproduce. `findings/sakana-l2-84-wrong-function.md` (two kernels that compute a different function) and `findings/sakana-l2-21-variance-cancellation.md` (two that lose accuracy when the variance is small)

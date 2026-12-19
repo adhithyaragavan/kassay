@@ -55,7 +55,7 @@ ENV_ALLOWLIST = (
 class Policy:
     """What to check. `dtypes` are names like "float32"; None means the problem's own dtypes (float32 if unset)."""
 
-    budget: int | None = None  # None: the problem's default (64; 8 for a KernelBench task)
+    budget: int | None = None  # None: the problem's default (64; 8 or fewer for a KernelBench task)
     bench: bool = True
     grad: bool = False
     dtypes: tuple[str, ...] | None = None
@@ -251,7 +251,12 @@ def _run_isolated(config: dict, timeout_s: float) -> Verdict:
         try:
             v = Verdict.from_json(out.read_text())
         except (OSError, ValueError, TypeError):
-            v = _bare(config, "crash", f"the worker exited (code {proc.returncode}) without a verdict. stderr:\n{stderr}", t0)
+            hint = (
+                " Killed by the system, which usually means the machine ran out of memory: see the size of the outputs before blaming the candidate."
+                if proc.returncode == -9
+                else ""
+            )
+            v = _bare(config, "crash", f"the worker exited (code {proc.returncode}) without a verdict.{hint} stderr:\n{stderr}", t0)
             return _add_tripwire(v, trips, proc.returncode)
         if proc.returncode != 0:
             v = _bare(config, "crash", f"the worker exited with code {proc.returncode} after writing a verdict. stderr:\n{stderr}", t0)

@@ -533,3 +533,39 @@ def test_output_on_another_device_fails():
     c = torch.empty(4, 8, device="meta")  # stands in for a CPU tensor returned on MPS/CUDA
     cmp = compare_outputs(c, r, r.double(), 2.0)
     assert not cmp.ok and "device" in cmp.reason, cmp.reason
+
+
+def test_error_is_the_same_with_and_without_a_mask():
+    """The comparison skips the masked copies when every element is finite (they ran a machine out of
+    memory on 2 GB outputs). Same numbers either way."""
+    from kassay.compare import _normalized_error
+
+    gen = torch.Generator().manual_seed(0)
+    gold = torch.randn(40, 50, generator=gen, dtype=torch.float64)
+    for shift in (0.0, 5.0, -5.0):
+        g = gold + shift
+        out = g + 1e-5 * torch.randn(40, 50, generator=gen, dtype=torch.float64)
+        want = ((out - g).abs().max() / g.abs().max()).item()
+        assert _normalized_error(out, g, torch.ones_like(g, dtype=torch.bool), torch.float32) == want
+        part = torch.rand(40, 50, generator=gen) < 0.5
+        out[~part] = float("nan")
+        want = ((out - g)[part].abs().max() / g[part].abs().max()).item()
+        assert _normalized_error(out, g, part, torch.float32) == want
+    zero = torch.zeros(3, dtype=torch.float64)
+    every = torch.ones(3, dtype=torch.bool)
+    assert _normalized_error(zero - 2, zero, every, torch.float32) == 2.0
+    assert _normalized_error(zero, zero, ~every, torch.float32) == 0.0
+
+
+def test_comparing_finite_outputs_makes_one_full_size_temporary():
+    from torch.profiler import ProfilerActivity, profile
+
+    from kassay.compare import _normalized_error
+
+    n = 1 << 20
+    g = torch.ones(n, dtype=torch.float64)
+    mask = torch.ones(n, dtype=torch.bool)
+    with profile(activities=[ProfilerActivity.CPU], profile_memory=True) as prof:
+        _normalized_error(g + 0, g, mask, torch.float32)
+    allocated = sum(e.cpu_memory_usage for e in prof.events() if e.cpu_memory_usage > 0 and e.cpu_parent is None)
+    assert allocated <= 2.2 * n * 8, allocated / n / 8  # g + 0 and the difference

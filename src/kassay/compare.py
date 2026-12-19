@@ -51,6 +51,12 @@ class Comparison:
     widened: list[int] = field(default_factory=list)  # outputs judged against 1-ulp neighbours of the inputs
 
 
+def _max_abs(x: torch.Tensor) -> float:
+    """max |x| of a non-empty tensor without NaN, with no full-size copy (x.abs() makes one)."""
+    lo, hi = torch.aminmax(x)
+    return max(abs(lo.item()), abs(hi.item()))
+
+
 def _normalized_error(out: torch.Tensor, gold: torch.Tensor, mask: torch.Tensor, dtype: torch.dtype) -> float:
     """Normwise relative error: max |out - gold| / max |gold| over the finite elements.
 
@@ -58,11 +64,13 @@ def _normalized_error(out: torch.Tensor, gold: torch.Tensor, mask: torch.Tensor,
     gradients, have elements near zero whose elementwise relative error is large for every
     correct implementation, PyTorch's included.
     """
-    if mask.sum() == 0:
+    if not mask.any():
         return 0.0
-    o, g = out[mask], gold[mask]
-    scale = g.abs().max().item()
-    err = (o - g).abs().max().item()
+    # Indexing copies, so only when something is masked out: outputs can be gigabytes (level 1 task 7
+    # of KernelBench: 2 GB in float64), and the copies ran a 31 GB machine out of memory.
+    o, g = (out, gold) if mask.all() else (out[mask], gold[mask])
+    scale = _max_abs(g)
+    err = _max_abs(o - g)
     if scale == 0.0:
         return err  # all-zero answer: any nonzero output is absolute error
     return err / scale
@@ -190,7 +198,8 @@ def compare_outputs(cand, ref, gold, slack: float = DEFAULT_SLACK, perturbed_gol
                 return Comparison(False, f"{tag}{miss.sum().item()} outputs fail to propagate NaN/inf from the inputs")
 
         mask = gf & rf & cf
-        floor = _floor(r.dtype, g64[mask].abs().max().item() if mask.any() else 0.0)
+        scale = 0.0 if not mask.any() else _max_abs(g64 if mask.all() else g64[mask])
+        floor = _floor(r.dtype, scale)
         ce = _normalized_error(c64, g64, mask, r.dtype)
         re = _normalized_error(r64, g64, mask, r.dtype)
         if re >= NOT_JUDGED_REF_ERROR and perturbed_gold is not None:

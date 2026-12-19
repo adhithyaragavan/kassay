@@ -34,7 +34,7 @@ import torch
 
 from . import optrace
 from .check import _clone_out, _flat, _is_float, _run_case, _to
-from .compare import DEFAULT_SLACK
+from .compare import DEFAULT_SLACK, _max_abs
 from .fuzz import Case, make_case
 from .spec import Problem
 
@@ -104,9 +104,11 @@ def _normwise_diff(x, y) -> float:
         m = torch.isfinite(a64) & torch.isfinite(b64)
         if not m.any():
             continue
-        scale = max(a64[m].abs().max().item(), b64[m].abs().max().item())
+        if not m.all():
+            a64, b64 = a64[m], b64[m]
+        scale = max(_max_abs(a64), _max_abs(b64))
         if scale > 0:
-            worst = max(worst, (a64[m] - b64[m]).abs().max().item() / scale)
+            worst = max(worst, _max_abs(a64 - b64) / scale)
     return worst
 
 
@@ -337,8 +339,10 @@ def _round_err(ref_low, gold) -> float | None:
         m = gf & torch.isfinite(r64)
         if not m.any():
             continue
-        scale = g64[m].abs().max().item()
-        e = (r64[m] - g64[m]).abs().max().item() / scale if scale > 0 else 0.0
+        if not m.all():
+            r64, g64 = r64[m], g64[m]
+        scale = _max_abs(g64)
+        e = _max_abs(r64 - g64) / scale if scale > 0 else 0.0
         worst = e if worst is None else max(worst, e)
     return worst
 
