@@ -15,6 +15,11 @@
 - The full sample (every task of levels 1-2, 189 tasks, 378 rows) comes from the same command without
   `--tasks-per-level`.
 
+Kernels that pass `x.type()` to an `AT_DISPATCH_*` macro (666 of the 14,210 archive-"correct" ones)
+don't compile with current torch, which wants a `ScalarType`. `sakana.py` changes that argument to
+`x.scalar_type()`, which means the same, and marks the row `ported`; `code_sha256` stays the
+archive's.
+
 Rows are re-derived from the pinned revision, and every sampled row carries its code's sha256, so the
 sample, the files and a resumed run are the same everywhere.
 

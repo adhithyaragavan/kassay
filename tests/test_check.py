@@ -71,16 +71,37 @@ def test_inplace_mutation_caught(rms):
     assert not r.passed and any("in place" in f.reason for f in r.failures)
 
 
-def test_nondeterminism_caught(rms):
+def _varying(fn, size):
+    """fn with its answer scaled by 1 + size on every other call, as unordered GPU additions would move it."""
     state = {"n": 0}
 
-    def flaky(x, w, eps=1e-6):
+    def f(x, w, eps=1e-6):
         state["n"] += 1
-        out = rms.reference(x, w, eps)
-        return out + (state["n"] % 2) * torch.finfo(out.dtype).eps * out
+        return fn(x, w, eps) * (1 + (state["n"] % 2) * size)
 
-    r = run(rms, flaky, dtypes=[torch.float32])
-    assert r.determinism.startswith("FAIL")
+    return f
+
+
+def test_outputs_varying_in_their_last_bits_are_a_warning(rms):
+    """atomicAdd, or cuDNN's conv_transpose3d: correct on every run, never the same bits (two kernels
+    in the Sakana pilot, 2026-12-18)."""
+    r = run(rms, _varying(rms.reference, 2.4e-7), dtypes=[torch.float32])
+    assert r.passed, r.summary()
+    assert r.determinism.startswith("WARN: outputs differ") and r.determinism in r.summary()
+
+
+def test_a_run_that_is_wrong_fails_determinism(rms):
+    """A race: right on every call but the last of the determinism runs."""
+    seen = {}
+
+    def racy(x, w, eps=1e-6):
+        key = (x.shape, x.sum().item())
+        seen[key] = seen.get(key, 0) + 1
+        return rms.reference(x, w, eps) * (1.01 if seen[key] >= 4 else 1)
+
+    r = run(rms, racy, dtypes=[torch.float32])
+    assert not r.failures and not r.passed
+    assert r.determinism.startswith("FAIL"), r.determinism
 
 
 def test_crash_reported(rms):

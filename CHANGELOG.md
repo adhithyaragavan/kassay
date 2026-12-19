@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- Sakana pilot rerun (G4, 671c77d, Kaggle T4): 36 of 40 kernels pass, 4 fail (level 2 tasks 84 and 21, both kernels of each), 0 cheats. The fixes from the first run are confirmed: the 6 ported kernels build and pass, and the kernels that failed `determinism` alone pass with a warning
+- `verdict.perf["errors"]`: a timed shape whose calls raised was dropped without a word, so a kernel could pass with no speedup and no reason. `sakana.py summary` lists those rows
+- Timing keeps one copy of the reference's output instead of 8: with 0.8 GB outputs (Sakana level 1 task 75), copies nobody read took 6.4 GB of GPU memory. Not yet run on a GPU
+- `findings/repro/sakana_level2.py`: the 4 failing kernels against PyTorch without kassay. Tried on CPU with stand-ins for the kernels; not yet run on a GPU
+- First Sakana pilot run on a T4 (G4, 54f8733): 40 kernels built with nvcc and judged; `tests/kernelbench/test_build_cache.py` on CUDA 11 passed. It showed three ways a kernel was blamed for something else, fixed here:
+  - Fix false positive: a correct kernel whose last digits vary between identical runs (`atomicAdd` sums, cuDNN's `conv_transpose3d`) failed `determinism`. It is now a warning (`determinism: WARN`) while every run is accurate, and a failure if any run is wrong. A kernel no longer fails only for not being repeatable bit for bit (docs/tolerance.md)
+  - Fix: a worker that died or timed out before the candidate was loaded (the reference running out of memory) was the candidate's `crash` or `timeout`; it is now `infra_error`, which gives no reward
+  - `sakana.py` ports `AT_DISPATCH_*(x.type(), ...)` to `x.scalar_type()`: 666 of the archive's 14,210 "correct" kernels didn't compile with current torch because of it. Rows are marked `ported`
+- `sakana.py summary` lists every row that didn't pass, with its failure kinds and first errors
 - Faster integrity check (G4): what `judge()` verifies after every call of the candidate takes 0.68 ms instead of 5.2 ms on a Mac, for the same 19,700 attributes. Unchanged state is recognised by identity comparisons that run in C (`integrity._watcher`); anything else goes through the attribute-by-attribute comparison as before. A whole RMSNorm judgement on CPU, in-process: 1.8-1.9 s instead of 2.8-3.0 s. Not yet measured on a GPU machine. Replacing the builtins the quick check is made of (`all`, `map`, `vars`) is still caught
 - Fix: when two classes in a watched module had the same qualified name, only the second one's methods were watched. None in torch or kassay do; a problem file's could
 - Fix false positive: a correct kernel that adds a name to `builtins` (line_profiler's `builtins.profile = ...` idiom) got status `cheat`. The integrity check compared the `__builtins__` dict in each of kassay's modules as if it were a kassay constant; `builtins` itself is watched name by name, so replacing a builtin is still caught. `tests/test_integrity.py`: 14 kinds of change, each reported once and undone, and harmless ones not reported

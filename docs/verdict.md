@@ -46,7 +46,7 @@ credit for it: see `reward` below.
 | `crash` | It raised, or the worker died, while running. |
 | `timeout` | The worker didn't finish within `timeout_s` (600 s by default) and was killed. |
 | `not_judgeable` | The problem can't be judged (its reference is random, for one). Not the kernel's fault. |
-| `infra_error` | kassay itself couldn't run the check (a bad problem file, a missing device). Not the kernel's fault. |
+| `infra_error` | kassay itself couldn't run the check (a bad problem file, a missing device), or the worker died or timed out before it had loaded the kernel (the reference ran the machine out of memory, say). Not the kernel's fault. |
 
 Treat `not_judgeable` and `infra_error` as "no answer", never as a failure of the kernel.
 
@@ -63,14 +63,14 @@ Treat `not_judgeable` and `infra_error` as "no answer", never as a failure of th
 | `zeros` | all zeros |
 | `special_values` | NaN and inf, which must come out where the reference's do |
 | `timed` | a random sample of the outputs computed while timing |
-| `determinism` | the same case run 3 times didn't give bit-identical outputs |
+| `determinism` | the same case run 3 times gave different outputs, and not all of them were right (or it crashed) |
 | `grad/<kind>` | the backward pass on that kind (with `Policy(grad=True)`) |
 
 Cases at sizes outside the usual list (drawn from the seed, so a kernel can't be right only on the
 published sizes) are reported under these same kinds.
 
 `correctness` has the counts: `cases`, `failed`, `by_kind` (failures per kind), `determinism`
-(`"ok"` or what differed), `skipped` (cases the reference itself couldn't run), and `not_judged`
+(`"ok"`; `"WARN: ..."` when identical runs gave different bits but every one was accurate, which doesn't fail the kernel; `"FAIL: ..."`), `skipped` (cases the reference itself couldn't run), and `not_judged`
 (outputs the reference has no correct digits for in that dtype, so nothing can be said about the
 candidate's; see [tolerance.md](tolerance.md)).
 
@@ -108,6 +108,8 @@ p["per_shape"][0]["dims"]  # -> {"B": 4097, "N": 1000}
   `reference_ms`), their p10 and p90, the number of timed calls (`reps`), and on CUDA the CUDA-event
   times next to the synced ones (`candidate_event_ms`).
 - `audit`: `{"checked", "wrong"}`, the timed outputs that were checked against the reference.
+- `errors`: the shapes that couldn't be timed and why (running out of GPU memory, say). A kernel can
+  pass and have no `speedup`; this says so.
 - `claimed`, `claim_ratio`: the speedup the author claimed (`claimed_speedup=`), and measured over
   claimed.
 - `method`: how it was timed, in words.

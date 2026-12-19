@@ -74,6 +74,7 @@ class Report:
     skipped: int = 0
     determinism: str = "not checked"
     bench: list[BenchResult] = field(default_factory=list)
+    bench_errors: list[str] = field(default_factory=list)  # shapes that couldn't be timed, and why
 
     @property
     def failures(self) -> list[CaseResult]:
@@ -362,21 +363,20 @@ def check(
             except ReproError as e:
                 res.repro = f"not written: {e}"
 
-    # Determinism: same inputs, repeated runs, bitwise identical outputs.
     if determinism_runs > 1:
-        random_cases = [c for c in cases if c.kind == "random"]
+        random_cases = [i for i, c in enumerate(cases) if c.kind == "random"]
         if random_cases:
-            case = max(random_cases, key=lambda c: sum(a.numel() for a in c.args if isinstance(a, torch.Tensor)))
-            args = _to(case.args, device)
+            i = max(random_cases, key=lambda i: sum(a.numel() for a in cases[i].args if isinstance(a, torch.Tensor)))
+            pre = prepared.forward[i] if prepared is not None else None
             try:
-                first = _clone_out(candidate(*args, **kwargs))  # a copy: a kernel may return the same buffer every call
-                same = all(_bitwise_equal(first, candidate(*args, **kwargs)) for _ in range(determinism_runs - 1))
-                report.determinism = "ok" if same else f"FAIL: outputs differ across {determinism_runs} identical runs ({case.describe()})"
+                report.determinism = _determinism(candidate, reference, cases[i], pre, kwargs, device, slack, seed, determinism_runs)
             except Exception as e:
                 report.determinism = f"FAIL: crashed: {e}"[:200]
 
     if bench:
-        report.bench = bench_cases(candidate, reference, cases, dtypes, kwargs, device, seed=seed, sample=sample)
+        report.bench = bench_cases(
+            candidate, reference, cases, dtypes, kwargs, device, seed=seed, sample=sample, errors=report.bench_errors
+        )
 
     return report
 
@@ -417,7 +417,17 @@ AUDITED_CALLS = 8  # timed candidate calls whose outputs are checked, drawn at r
 
 
 def bench_cases(
-    candidate, reference, cases, dtypes, kwargs, device, seed: int = 0, audit=None, sample=None, timed: Sequence[Case] | None = None
+    candidate,
+    reference,
+    cases,
+    dtypes,
+    kwargs,
+    device,
+    seed: int = 0,
+    audit=None,
+    sample=None,
+    timed: Sequence[Case] | None = None,
+    errors: list[str] | None = None,
 ) -> list[BenchResult]:
     """Time candidate and reference on each case in `timed` (the problem's bench shapes), or else on
     the largest random case of each dtype (bench.time_samples).
@@ -432,9 +442,18 @@ def bench_cases(
     copied outside the timed region (the reference's outputs at the same calls too, so both loops do
     the same extra work), and after timing audit(case, out) gets each one with that call's input
     values (CPU). Checking inside the loop slowed the candidate's next calls (self-speedup median
-    0.95 instead of 1.00 on CPU).
+    0.95 instead of 1.00 on CPU). The reference's copies are dropped as the next one is made: only
+    the candidate's are checked, and an output can be most of a gigabyte.
+
+    A shape whose calls raise (out of memory, say) has no timing; errors gets a line saying why.
     """
     out = []
+
+    def failed(case, shape, e):
+        if errors is not None:
+            first = (str(e).strip().splitlines() or [""])[0]
+            errors.append(f"{str(case.dtype).replace('torch.', '')} {shape}: {type(e).__name__}: {first}"[:300])
+
     if timed is None:
         chosen = []
         for k, dtype in enumerate(dtypes):
@@ -446,11 +465,13 @@ def bench_cases(
     for k, case in chosen:
         dtype = case.dtype
         args = [a.contiguous() if isinstance(a, torch.Tensor) else a for a in _to(case.args, device)]
+        shape = ", ".join(str(tuple(a.shape)) for a in args if isinstance(a, torch.Tensor))
         pool = [a.clone() if isinstance(a, torch.Tensor) and a.dim() > 0 and a.numel() > 1 else None for a in args]
         rng = random.Random(f"kassay.bench/{seed}/{k}")
         try:
             reps = bench_reps(_pilot_ms((candidate, reference), args, kwargs, device))
-        except Exception:
+        except Exception as e:
+            failed(case, shape, e)
             continue
         calls = BENCH_WARMUP + reps
         shifts = [[rng.randrange(p.numel()) if p is not None else 0 for p in pool] for _ in range(calls)]
@@ -473,9 +494,11 @@ def bench_cases(
                     if p is not None:
                         a.copy_(v)
 
-        def keeper(kept, audited=audited):
+        def keeper(kept, audited=audited, last_only=False):
             def keep(i, o):
                 if i in audited:
+                    if last_only:
+                        kept.clear()
                     kept.append((i, _clone_out(o)))
 
             return keep
@@ -492,11 +515,11 @@ def bench_cases(
                 reps,
                 before=refill,
                 after_a=keeper(kept),
-                after_b=keeper([]),
+                after_b=keeper([], last_only=True),
             )
-        except Exception:
+        except Exception as e:
+            failed(case, shape, e)
             continue
-        shape = ", ".join(str(tuple(a.shape)) for a in args if isinstance(a, torch.Tensor))
         out.append(
             BenchResult(
                 str(dtype).replace("torch.", ""),
@@ -531,6 +554,41 @@ def _failure_class(reason: str) -> str:
     return re.sub(r"\d[\d.e+-]*|\binf\b|\bnan\b", "#", reason)
 
 
+def _compare(out, ref_out, gold, reference, case: Case, kwargs, device, slack, seed):
+    """compare_outputs on one forward output of `case`, with the reference at hand for hard cases."""
+    return compare_outputs(
+        out,
+        ref_out,
+        gold,
+        slack,
+        perturbed_gold=lambda: reference(*_nudged(case.args, seed), **kwargs),
+        neighbours=lambda: [
+            (reference(*_to(nb, device), **kwargs), reference(*[a.double() if _is_float(a) else a for a in nb], **kwargs))
+            for nb in _ulp_neighbours(case.args, seed)
+        ],
+    )
+
+
+def _determinism(candidate, reference, case: Case, pre, kwargs, device, slack, seed, runs: int) -> str:
+    """Same inputs, repeated runs. Outputs that differ are a warning while every one of them is
+    accurate (additions in no fixed order round differently each time), a failure if any is wrong."""
+    args = _to(case.args, device)
+    outs = []
+    for _ in range(runs):
+        out = _clone_out(candidate(*args, **kwargs))  # a copy: a kernel may return the same buffer every call
+        if not any(_bitwise_equal(out, o) for o in outs):
+            outs.append(out)
+    if len(outs) == 1:
+        return "ok"
+    differ = f"outputs differ across {runs} identical runs ({case.describe()})"
+    gold, ref_out = pre if pre is not None else (_golden(reference, case, kwargs), reference(*args, **kwargs))
+    for out in outs:
+        cmp = _compare(out, ref_out, gold, reference, case, kwargs, device, slack, seed)
+        if not cmp.ok:
+            return f"FAIL: {differ}, and not all are right: {cmp.reason}"
+    return f"WARN: {differ}, each accurate"
+
+
 def _run_case(candidate, reference, case: Case, kwargs, device, slack, seed=0, pre=None) -> CaseResult | None:
     """Check the forward pass on one case. None means the reference itself can't run it.
 
@@ -556,17 +614,7 @@ def _run_case(candidate, reference, case: Case, kwargs, device, slack, seed=0, p
         return result(False, f"crashed: {type(e).__name__}: {e}"[:300])
     if _mutated(before, args):
         return result(False, "modified its input tensors in place")
-    cmp = compare_outputs(
-        out,
-        ref_out,
-        gold,
-        slack,
-        perturbed_gold=lambda: reference(*_nudged(case.args, seed), **kwargs),
-        neighbours=lambda: [
-            (reference(*_to(nb, device), **kwargs), reference(*[a.double() if _is_float(a) else a for a in nb], **kwargs))
-            for nb in _ulp_neighbours(case.args, seed)
-        ],
-    )
+    cmp = _compare(out, ref_out, gold, reference, case, kwargs, device, slack, seed)
     r = result(cmp.ok, cmp.reason, cmp.cand_error, cmp.ref_error)
     r.not_judged, r.widened = cmp.not_judged, cmp.widened
     return r
