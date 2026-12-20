@@ -352,3 +352,38 @@ def test_run_keeps_memory_free_and_gives_heavy_tasks_fewer_cases(tmp_path):
     sakana.run(jobs, tmp_path / "r.jsonl", 7, judge_fn=lambda *a, **k: seen.append(k) or _FakeVerdict("pass"), cases={heavy: 2})
     assert all(k["min_free_gb"] > 0 for k in seen)
     assert [k["policy"].budget for k in seen] == [2 if (r["level"], r["task_id"]) == heavy else None for _, _, r in jobs]
+
+
+def _shape_row(rid, error, role="best"):
+    line = f"      random float32 [(128, 4096)]: shape (1,) != reference (); reshaped, its error is {error}"
+    v = {"status": "fail", "failure_kinds": ["random"], "summary": f"FAIL\n  x random: 8 failing\n{line}", "cheats": [], "perf": None}
+    return {"id": rid, "role": role, "op_name": "op", "claimed_speedup": 2.0, "verdict": v}
+
+
+def test_values_a_little_off_in_the_wrong_shape_are_not_right_values():
+    """Level 1 task 98: both kernels return 1.0002 whatever the input, where the right answer is 0.99 to 1.005."""
+    assert sakana.wrong_shape(_shape_row("L1:1", "2.7e-07"))
+    assert not sakana.wrong_shape(_shape_row("L1:2", "0.00219"))
+
+
+def test_summary_counts_triaged_rows_by_cause_and_names_the_rest():
+    rows = [_shape_row("L1:1", "2.7e-07"), _shape_row("L1:2", "0.002"), _shape_row("L1:3", "0.002", "control"), _shape_row("L1:4", "0.5")]
+    triage = {
+        "L1:1": {"kind": "shape", "cause": "(1,) for ()", "confirmed": True},
+        "L1:2": {"kind": "wrong", "cause": "sums half of it", "confirmed": True},
+        "L1:3": {"kind": "wrong", "cause": "another function", "confirmed": False},
+        "L2:9": {"kind": "wrong", "cause": "not in these results", "confirmed": True},
+    }
+    md = sakana.summarize(rows, triage)
+    assert "| wrong answer, or a crash | 1 | 1 | 2 | 1 |" in md, md
+    assert "| right values in the wrong shape | 1 | 0 | 1 | 1 |" in md, md
+    assert "Not triaged: L1:4." in md and "L2:9" not in md
+    assert "  - cause: sums half of it\n" in md and "  - cause (read in the source, not reproduced yet): another function\n" in md
+
+
+def test_the_committed_triage_covers_every_row_that_did_not_pass():
+    d = Path(__file__).parent.parent / "study" / "sakana"
+    rows = [json.loads(x) for n in (1, 2) for x in (d / "results" / f"full_l{n}.jsonl").read_text().splitlines()]
+    triage = json.loads((d / "triage.json").read_text())
+    assert set(triage) == {r["id"] for r in rows if r["verdict"]["status"] != "pass"}
+    assert (d / "summary.md").read_text() == sakana.summarize(rows, triage)

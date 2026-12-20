@@ -9,7 +9,8 @@ it is and compared with the row's own PyTorch_Code_Functional, on the task's own
 draws of each. "gold" is that PyTorch code in float64 on the CPU; errors are max |x - gold| / max |gold|.
 
 Before each call, blocks of the output's size are filled with NaN and freed, so that torch::empty() in the
-kernel gets one of them: NaN left in the output is memory that the kernel never wrote. "said" is the
+kernel gets one of them: NaN left in the output is memory that the kernel never wrote. So are blocks of 512
+bytes, the smallest there are, for kernels that read past a small output or read a result too early. "said" is the
 mistake read in the source, put into the PyTorch code: if it is the cause, its error is the kernel's.
 Where the right answer is 0 everywhere, errors are absolute, and say so.
 
@@ -38,7 +39,8 @@ import torch
 import torch.nn.functional as F
 
 REVISION = "4edbe8d6d0b417e05aaf8ec7e23f78aecdc5516b"
-URL = f"https://huggingface.co/datasets/SakanaAI/AI-CUDA-Engineer-Archive/resolve/{REVISION}/level_2.parquet"
+URL = f"https://huggingface.co/datasets/SakanaAI/AI-CUDA-Engineer-Archive/resolve/{REVISION}"
+LEVEL = 2  # sakana_level1_full.py sets this, ROWS, RACES and STALE, and uses the rest
 
 
 def swap(module, name, new):
@@ -123,16 +125,17 @@ ROWS = {
 
 
 RACES = (4461, 6469)
+STALE = (12290, 2205)  # don't write their whole output: run right after PyTorch too
 MANY = 500  # calls for each of RACES, for each of two draws, warm and again cold
 
 
 def load_rows(data: Path, rows) -> dict[int, dict]:
     import pyarrow.parquet as pq
 
-    path = data / "level_2.parquet"
+    path = data / f"level_{LEVEL}.parquet"
     if not path.exists():
         data.mkdir(parents=True, exist_ok=True)
-        urllib.request.urlretrieve(URL, path)
+        urllib.request.urlretrieve(f"{URL}/{path.name}", path)
     table = pq.read_table(path, columns=["CUDA_Code", "PyTorch_Code_Functional", "Max_Diff"])
     return {r: table.slice(r, 1).to_pylist()[0] for r in rows}
 
@@ -155,7 +158,7 @@ def run(model, inputs, device, dtype, fn=None, poison=None, flush=None):
     xs = [x.to(device=device, dtype=dtype if x.is_floating_point() else x.dtype) if isinstance(x, torch.Tensor) else x for x in inputs]
     with torch.no_grad():
         if poison is not None:
-            blocks = [torch.full((max(1, poison),), float("nan"), device=device) for _ in range(4)]
+            blocks = [torch.full((n,), float("nan"), device=device) for n in [max(128, poison)] * 4 + [128] * 8]
             del blocks
         if flush is not None:
             flush.fill_(1)
@@ -190,6 +193,7 @@ def error(x, gold) -> str:
 def many(model, inputs, gold, forward, device, cold: bool, calls: int) -> str:
     """How many of `calls` calls on the same inputs are off by more than 1e-5, and by how much."""
     flush = torch.empty(64 << 20, dtype=torch.uint8, device=device) if cold else None
+    calls = min(calls, max(10, 2**31 // gold.numel()))  # an output can have 67 million values
     errs, unwritten = [], 0
     for _ in range(calls):
         x = run(model, inputs, device, torch.float32, forward, gold.numel(), flush).reshape(gold.shape)
@@ -201,11 +205,28 @@ def many(model, inputs, gold, forward, device, cold: bool, calls: int) -> str:
     return f"{len(wrong)} of {calls} calls wrong{worst}; {unwritten} with NaN or inf"
 
 
+def after(model, first, inputs, forward, device) -> tuple[torch.Tensor, str]:
+    """The kernel's output right after PyTorch ran on `first` and its result was freed, as when a checker
+    runs one and then the other. A launch that failed is noted, and the output read all the same."""
+    m = copy.deepcopy(model).to(device)
+    a, b = ([x.to(device) if isinstance(x, torch.Tensor) else x for x in xs] for xs in (first, inputs))
+    note = ""
+    with torch.no_grad():
+        out = m(*a)
+        del out
+        out = m(*b, fn=forward)
+        try:
+            torch.ones(1, device=device).add_(1)
+        except RuntimeError as e:
+            note = f" (the launch failed: {str(e).splitlines()[0][:80]})"
+    return out.detach().cpu().double(), note
+
+
 def check(row: int, r: dict, forward, device: str, calls: int = MANY) -> None:
     ns: dict = {"__name__": "task"}
     exec(r["PyTorch_Code_Functional"], ns)
     cause, mistake = ROWS[row]
-    print(f"\nL2:{row}, archive max diff {r['Max_Diff']}; read in the source: {cause}", flush=True)
+    print(f"\nL{LEVEL}:{row}, archive max diff {r['Max_Diff']}; read in the source: {cause}", flush=True)
     for seed in range(2):
         torch.manual_seed(seed)
         model = ns["Model"](*ns["get_init_inputs"]())
@@ -215,16 +236,18 @@ def check(row: int, r: dict, forward, device: str, calls: int = MANY) -> None:
         if mistake is not None:
             print(f"          said            {error(run(model, inputs, 'cpu', torch.float64, mistake(ns['module_fn'])), gold)}", flush=True)
         for _call in range(2):
-            print(f"          kernel          {error(run(model, inputs, device, torch.float32, forward, gold.numel()), gold)}", flush=True)
+            try:
+                said = error(run(model, inputs, device, torch.float32, forward, gold.numel()), gold)
+            except RuntimeError as e:
+                said = f"raised {type(e).__name__}: {(str(e).strip().splitlines() or [''])[0][:200]}"
+            print(f"          kernel          {said}", flush=True)
         if row in RACES and calls:
             for cold in (False, True):
                 print(f"          {'cold' if cold else 'warm'} cache      {many(model, inputs, gold, forward, device, cold, calls)}", flush=True)
-        if row == 12290:
-            # The output again without the NaN, right after PyTorch ran on the same and on other inputs.
-            run(model, inputs, device, torch.float32)
-            print(f"          after PyTorch   {error(run(model, inputs, device, torch.float32, forward), gold)}")
-            run(model, ns["get_inputs"](), device, torch.float32)
-            print(f"          after others    {error(run(model, inputs, device, torch.float32, forward), gold)}", flush=True)
+        if row in STALE:
+            for name, first in (("after PyTorch ", inputs), ("after others  ", ns["get_inputs"]())):
+                out, note = after(model, first, inputs, forward, device)
+                print(f"          {name}  {error(out, gold)}{note}", flush=True)
         del gold
         gc.collect()
 
@@ -234,10 +257,10 @@ def one_row(row: int, data: Path, device: str, calls: int = MANY) -> None:
     try:
         check(row, r, build(row, r["CUDA_Code"]), device, calls)
     except Exception as e:  # noqa: BLE001 - some of these kernels crash, which is their result
-        print(f"  L2:{row} raised {type(e).__name__}: {(str(e).strip().splitlines() or [''])[0][:300]}", flush=True)
+        print(f"  L{LEVEL}:{row} raised {type(e).__name__}: {(str(e).strip().splitlines() or [''])[0][:300]}", flush=True)
 
 
-def main():
+def main(script=__file__):
     p = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     p.add_argument("--data", type=Path, default=Path("sakana_data"))
     p.add_argument("--device", default="cuda")
@@ -253,13 +276,13 @@ def main():
     load_rows(a.data, [])  # the download, once
     # A process for each row: one that writes out of bounds, or crashes, can't touch the next one.
     def go(row):
-        cmd = [sys.executable, __file__, "--in-process", "--rows", str(row), "--data", str(a.data), "--device", a.device, "--many", str(a.many)]
+        cmd = [sys.executable, script, "--in-process", "--rows", str(row), "--data", str(a.data), "--device", a.device, "--many", str(a.many)]
         try:
             q = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=1200)
-            lines = [line for line in q.stdout.splitlines() if line.startswith(("  ", "L2:"))]
+            lines = [line for line in q.stdout.splitlines() if line.startswith(("  ", f"L{LEVEL}:"))]
             return "\n".join(lines) + (f"\n  exit code {q.returncode}: {q.stdout[-300:]}" if q.returncode else "")
         except subprocess.TimeoutExpired:
-            return f"L2:{row}: no result after 20 minutes"
+            return f"L{LEVEL}:{row}: no result after 20 minutes"
 
     with ThreadPoolExecutor(2) as pool:
         for text in pool.map(go, a.rows):

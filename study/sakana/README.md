@@ -25,7 +25,12 @@ out on a machine with less than 128 and 96 GB (`NEEDS_GB`). Level 2 task 3 gets 
 its reference needs 16 GB on the way. A judge that leaves the machine less than 1.5 GB is stopped, and its row is judged again
 by the next `run`.
 
-`summary` splits failing kernels in three: wrong answers, right values in the wrong shape, and kernels less accurate than PyTorch with
+- `summary.md` is generated:
+  `sakana.py summary --results results/full_l1.jsonl results/full_l2.jsonl --triage triage.json --out summary.md`
+  (from this folder). `triage.json` has the cause of every row that didn't pass, read in its source, and whether it was
+  `confirmed` on a GPU without kassay (`findings/repro/sakana_level1_full.py`, `sakana_level2_full.py`).
+
+Without `--triage`, `summary` splits failing kernels in three: wrong answers, right values in the wrong shape, and kernels less accurate than PyTorch with
 every listed error under 1e-2, the loosest check Sakana used. The second kind is usually rounding
 (a plain float32 sum over 131,072 terms, say), so read the source before calling one a bug.
 

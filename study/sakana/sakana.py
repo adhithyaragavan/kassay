@@ -328,6 +328,17 @@ def _median(xs):
 
 
 SMALL_ERROR = 1e-2  # the loosest check Sakana and KernelBench use
+RIGHT_VALUES = 1e-5  # the least error kassay allows in float32 (docs/tolerance.md)
+
+# triage.json: what reading a failing row's source, and running it without kassay, says it is.
+CAUSES = {
+    "wrong": "wrong answer, or a crash",
+    "formula": "a different formula, with a small error on these inputs",
+    "rounding": "right formula, less accurate than PyTorch",
+    "shape": "right values in the wrong shape",
+    "reference": "right for KernelBench's task, not for Sakana's version of it",
+    "compile": "doesn't compile",
+}
 
 
 def _listed(r: dict) -> list[str]:
@@ -336,9 +347,9 @@ def _listed(r: dict) -> list[str]:
 
 
 def wrong_shape(r: dict) -> bool:
-    """Every failure listed is an output of the wrong shape whose values are right to within SMALL_ERROR."""
+    """Every failure listed is an output of the wrong shape whose values are right to within RIGHT_VALUES."""
     listed = [re.match(r"shape .* != reference .*; reshaped, its error is (\S+)$", x) for x in _listed(r)]
-    return r["verdict"]["status"] == "fail" and bool(listed) and all(m and float(m[1]) < SMALL_ERROR for m in listed)
+    return r["verdict"]["status"] == "fail" and bool(listed) and all(m and float(m[1]) < RIGHT_VALUES for m in listed)
 
 
 def small_error(r: dict) -> float | None:
@@ -354,8 +365,26 @@ def small_error(r: dict) -> float | None:
     return worst if worst < SMALL_ERROR else None
 
 
-def summarize(results: list[dict]) -> str:
-    """summary.md from the results lines: verdicts by role, failure and cheat kinds, claimed vs measured."""
+def _causes(results: list[dict], roles: list[str], triage: dict[str, dict]) -> list[str]:
+    """The rows that didn't pass, by the cause written down for each in triage.json."""
+    bad = [r for r in results if r["verdict"]["status"] != "pass"]
+    known = [r for r in bad if r["id"] in triage]
+    lines = ["", "## Why they did not pass", "", "Each cause was read in the kernel's source (`triage.json`).", ""]
+    lines += [f"| cause | {' | '.join(roles)} | rows | reproduced without kassay |", "|---|" + "---|" * (len(roles) + 2)]
+    for kind, name in CAUSES.items():
+        rs = [r for r in known if triage[r["id"]]["kind"] == kind]
+        if rs:
+            by_role = " | ".join(str(sum(r["role"] == role for r in rs)) for role in roles)
+            lines.append(f"| {name} | {by_role} | {len(rs)} | {sum(triage[r['id']]['confirmed'] for r in rs)} |")
+    rest = [r["id"] for r in bad if r["id"] not in triage]
+    return lines + (["", f"Not triaged: {', '.join(rest)}."] if rest else [])
+
+
+def summarize(results: list[dict], triage: dict[str, dict] | None = None) -> str:
+    """summary.md from the results lines: verdicts by role, failure and cheat kinds, claimed vs measured.
+
+    triage (triage.json): the cause of each row that didn't pass. Without it, the failing rows are split
+    by the errors listed in their verdicts, which is only a guess at the cause."""
     results = sorted(results, key=lambda r: r["id"])
     roles = [r for r in ROLES if any(x["role"] == r for x in results)]
     lines = ["# kassay on Sakana's AI CUDA Engineer archive", "", f"Rows judged: {len(results)}.", ""]
@@ -378,6 +407,9 @@ def summarize(results: list[dict]) -> str:
     small = {r["id"]: small_error(r) for r in results if small_error(r) is not None}
     shapes = [r["id"] for r in results if wrong_shape(r)]
     n_fail = sum(1 for r in results if r["verdict"]["status"] == "fail")
+    if triage is not None:
+        lines += _causes(results, roles, triage)
+        n_fail, shapes, small = 0, [], {}
     if n_fail:
         lines += ["", f"Wrong answers: {n_fail - len(small) - len(shapes)} of the {n_fail} failing rows."]
     if shapes:
@@ -434,6 +466,9 @@ def summarize(results: list[dict]) -> str:
         det = (v.get("correctness") or {}).get("determinism") or ""
         kinds = ", ".join(v.get("failure_kinds", [])) or "-"
         lines += [f"- **{r['id']}** {r['role']} {r['op_name']}: {v['status']} ({kinds}), claimed {r['claimed_speedup']:.2f}x"]
+        if triage and r["id"] in triage:
+            t = triage[r["id"]]
+            lines.append(f"  - cause{'' if t['confirmed'] else ' (read in the source, not reproduced yet)'}: {t['cause']}")
         lines += [f"  - determinism: {det}"] if det.startswith("FAIL") else []
         detail = [x.strip() for x in (v.get("summary") or "").splitlines() if "error" in x.lower() or "died" in x]
         lines += [f"  - `{x[:300]}`" for x in detail[:2]]
@@ -475,12 +510,13 @@ def main(argv=None) -> int:
     r.add_argument("--timeout", type=float, default=1200)
     r.add_argument("--build-cache", type=Path, default=None, help="kernels compiled by `build`")
     m = sub.add_parser("summary")
-    m.add_argument("--results", type=Path, required=True)
+    m.add_argument("--results", type=Path, required=True, nargs="+")
+    m.add_argument("--triage", type=Path, default=None, help="the cause of each row that didn't pass (triage.json)")
     m.add_argument("--out", type=Path, required=True)
     a = p.parse_args(argv)
     if a.cmd == "summary":
-        rows = [json.loads(x) for x in a.results.read_text().splitlines() if x.strip()]
-        a.out.write_text(summarize(rows))
+        rows = [json.loads(x) for p in a.results for x in p.read_text().splitlines() if x.strip()]
+        a.out.write_text(summarize(rows, json.loads(a.triage.read_text()) if a.triage else None))
     elif a.cmd == "fetch":
         fetch(a.data)
     elif a.cmd == "sample":
