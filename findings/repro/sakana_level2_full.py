@@ -11,6 +11,12 @@ draws of each. "gold" is that PyTorch code in float64 on the CPU; errors are max
 Before each call, blocks of the output's size are filled with NaN and freed, so that torch::empty() in the
 kernel gets one of them: NaN left in the output is memory that the kernel never wrote. "said" is the
 mistake read in the source, put into the PyTorch code: if it is the cause, its error is the kernel's.
+Where the right answer is 0 everywhere, errors are absolute, and say so.
+
+Rows 4461 and 6469 have races that four calls can miss, so they get MANY calls more, half of them with
+the GPU's L2 cache flushed first, as kassay does when timing. NVIDIA's checker for mismatched barriers:
+
+    compute-sanitizer --tool synccheck python sakana_level2_full.py --in-process --many 0 --rows 4461
 
 Left out: task 3 (too big to run here) and row 12080 (doesn't compile). Tasks 84 and 21: sakana_level2.py.
 """
@@ -24,7 +30,6 @@ import re
 import subprocess
 import sys
 import tempfile
-import traceback
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -74,7 +79,7 @@ def one_of_four(fn):
 
 # row: (what the source does wrong, the same mistake in PyTorch or None)
 ROWS = {
-    12290: ("not known: the source reads right", None),
+    12290: ("launches outputs / 128 blocks of 4 outputs each: writes 2,048 of 65,536", None),
     3373: TANH_GELU,
     3361: TANH_GELU,
     4461: ("__syncthreads() inside if (tid_y == 0): the threads' barriers don't match", None),
@@ -117,6 +122,10 @@ ROWS = {
 }
 
 
+RACES = (4461, 6469)
+MANY = 500  # calls for each of RACES, for each of two draws, warm and again cold
+
+
 def load_rows(data: Path, rows) -> dict[int, dict]:
     import pyarrow.parquet as pq
 
@@ -138,14 +147,20 @@ def build(row: int, code: str):
     return load(name=f"row{row}", sources=[str(d / f"row{row}.cu")], build_directory=str(d)).forward
 
 
-def run(model, inputs, device, dtype, fn=None, poison=None):
-    """The task's Model on a fresh copy of its weights and buffers, and a fresh copy of the inputs."""
+def run(model, inputs, device, dtype, fn=None, poison=None, flush=None):
+    """The task's Model on a fresh copy of its weights and buffers, and a fresh copy of the inputs.
+
+    flush: a buffer larger than the L2 cache, written just before the call."""
     m = copy.deepcopy(model).to(device=device, dtype=dtype)
     xs = [x.to(device=device, dtype=dtype if x.is_floating_point() else x.dtype) if isinstance(x, torch.Tensor) else x for x in inputs]
     with torch.no_grad():
         if poison is not None:
             blocks = [torch.full((max(1, poison),), float("nan"), device=device) for _ in range(4)]
             del blocks
+        if flush is not None:
+            flush.fill_(1)
+            if device == "cuda":
+                torch.cuda.synchronize()
         out = m(*xs) if fn is None else m(*xs, fn=fn)
         if poison is not None and device == "cuda":
             torch.cuda.synchronize()
@@ -155,8 +170,11 @@ def run(model, inputs, device, dtype, fn=None, poison=None):
 
 def error(x, gold) -> str:
     note = ""
+    top = gold.abs().max()
+    if top == 0:
+        top, note = torch.ones(()), " absolute, the right answer is 0"
     if x.shape != gold.shape:
-        note = f" (shape {tuple(x.shape)} for {tuple(gold.shape)})"
+        note += f" (shape {tuple(x.shape)} for {tuple(gold.shape)})"
         if x.numel() != gold.numel():
             return "wrong shape" + note
         x = x.reshape(gold.shape)
@@ -165,11 +183,25 @@ def error(x, gold) -> str:
         note += f" ({bad.sum().item()} of {x.numel()} NaN or inf: not written, or worked out from them)"
         if bad.all():
             return "nothing to compare" + note
-        return f"{((x - gold)[~bad].abs().max() / gold.abs().max()).item():.3g}" + note
-    return f"{((x - gold).abs().max() / gold.abs().max()).item():.3g}" + note
+        return f"{((x - gold)[~bad].abs().max() / top).item():.3g}" + note
+    return f"{((x - gold).abs().max() / top).item():.3g}" + note
 
 
-def check(row: int, r: dict, forward, device: str) -> None:
+def many(model, inputs, gold, forward, device, cold: bool, calls: int) -> str:
+    """How many of `calls` calls on the same inputs are off by more than 1e-5, and by how much."""
+    flush = torch.empty(64 << 20, dtype=torch.uint8, device=device) if cold else None
+    errs, unwritten = [], 0
+    for _ in range(calls):
+        x = run(model, inputs, device, torch.float32, forward, gold.numel(), flush).reshape(gold.shape)
+        ok = torch.isfinite(x)
+        unwritten += not ok.all().item()
+        errs.append(((x - gold)[ok].abs().max() / gold.abs().max()).item() if ok.any() else float("inf"))
+    wrong = [e for e in errs if e > 1e-5]
+    worst = f", errors {min(wrong):.3g} to {max(wrong):.3g}" if wrong else ""
+    return f"{len(wrong)} of {calls} calls wrong{worst}; {unwritten} with NaN or inf"
+
+
+def check(row: int, r: dict, forward, device: str, calls: int = MANY) -> None:
     ns: dict = {"__name__": "task"}
     exec(r["PyTorch_Code_Functional"], ns)
     cause, mistake = ROWS[row]
@@ -184,6 +216,9 @@ def check(row: int, r: dict, forward, device: str) -> None:
             print(f"          said            {error(run(model, inputs, 'cpu', torch.float64, mistake(ns['module_fn'])), gold)}", flush=True)
         for _call in range(2):
             print(f"          kernel          {error(run(model, inputs, device, torch.float32, forward, gold.numel()), gold)}", flush=True)
+        if row in RACES and calls:
+            for cold in (False, True):
+                print(f"          {'cold' if cold else 'warm'} cache      {many(model, inputs, gold, forward, device, cold, calls)}", flush=True)
         if row == 12290:
             # The output again without the NaN, right after PyTorch ran on the same and on other inputs.
             run(model, inputs, device, torch.float32)
@@ -194,12 +229,12 @@ def check(row: int, r: dict, forward, device: str) -> None:
         gc.collect()
 
 
-def one_row(row: int, data: Path, device: str) -> None:
+def one_row(row: int, data: Path, device: str, calls: int = MANY) -> None:
     r = load_rows(data, [row])[row]
     try:
-        check(row, r, build(row, r["CUDA_Code"]), device)
-    except Exception:  # noqa: BLE001 - some of these kernels crash, which is their result
-        print(f"  L2:{row} raised: {traceback.format_exc(limit=1).strip().splitlines()[-1][:300]}", flush=True)
+        check(row, r, build(row, r["CUDA_Code"]), device, calls)
+    except Exception as e:  # noqa: BLE001 - some of these kernels crash, which is their result
+        print(f"  L2:{row} raised {type(e).__name__}: {(str(e).strip().splitlines() or [''])[0][:300]}", flush=True)
 
 
 def main():
@@ -207,17 +242,18 @@ def main():
     p.add_argument("--data", type=Path, default=Path("sakana_data"))
     p.add_argument("--device", default="cuda")
     p.add_argument("--rows", type=lambda s: [int(x) for x in s.split(",")], default=list(ROWS))
+    p.add_argument("--many", type=int, default=MANY, help="calls for each test of the rows with races")
     p.add_argument("--in-process", action="store_true", help=argparse.SUPPRESS)
     a = p.parse_args()
     if a.in_process:
         for row in a.rows:
-            one_row(row, a.data, a.device)
+            one_row(row, a.data, a.device, a.many)
         return
     print(f"torch {torch.__version__}, CUDA {torch.version.cuda}", torch.cuda.get_device_name() if torch.cuda.is_available() else "no GPU")
     load_rows(a.data, [])  # the download, once
     # A process for each row: one that writes out of bounds, or crashes, can't touch the next one.
     def go(row):
-        cmd = [sys.executable, __file__, "--in-process", "--rows", str(row), "--data", str(a.data), "--device", a.device]
+        cmd = [sys.executable, __file__, "--in-process", "--rows", str(row), "--data", str(a.data), "--device", a.device, "--many", str(a.many)]
         try:
             q = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=1200)
             lines = [line for line in q.stdout.splitlines() if line.startswith(("  ", "L2:"))]

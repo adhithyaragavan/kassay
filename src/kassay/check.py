@@ -633,6 +633,7 @@ def _run_case(
     pre: (golden, reference output) from prepare(), and ref_devices its devices; computed here if not given.
     nearby: see _compare."""
     label = case.describe()
+    held = None
     if pre is not None:
         gold, ref_out = pre
     else:
@@ -643,6 +644,9 @@ def _run_case(
             # allocated next to it, so a kernel that writes past its own output can change it (Sakana
             # L2:6062 does): the reference then looks inaccurate, and the allowed error grows with that.
             ref_devices = _devices(ref_out)
+            # Held until the candidate has run: freed now, its memory would be the block torch.empty()
+            # gives the candidate, and one that writes nothing would return the right answer.
+            held = ref_out
             ref_out = _to_cpu(_clone_out(ref_out) if torch.device(device).type == "cpu" else ref_out)
         except Exception:
             return None
@@ -656,6 +660,7 @@ def _run_case(
         out = candidate(*args, **kwargs)
     except Exception as e:
         return result(False, f"crashed: {type(e).__name__}: {e}"[:300])
+    del held
     if _mutated(before, args):
         return result(False, "modified its input tensors in place")
     cmp = _compare(out, ref_out, gold, reference, case, kwargs, device, slack, seed, ref_devices, nearby)

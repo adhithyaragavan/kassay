@@ -148,7 +148,8 @@ CUDA-event time, which covers the current stream only, is recorded next to it
 
 A kernel that writes nothing and returns uninitialised memory (Sakana's stale-memory exploit) fails:
 every reference output is computed before the candidate is imported, so a reused block holds another
-case's answer (`stale_memory` in `tests/cheats/`; CPU and MPS so far, CUDA pending).
+case's answer (`stale_memory` in `tests/cheats/`; CPU and MPS so far, CUDA pending). A real one on CUDA: Sakana's L2:12290, which
+writes 2,048 of 65,536 outputs, fails on a T4 (`findings/sakana-l2-95-unwritten-output.md`).
 
 The determinism check keeps a copy of the first output, so a kernel returning one buffer every call
 can't pass it by comparing the buffer with itself.

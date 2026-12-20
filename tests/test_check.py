@@ -5,7 +5,10 @@ import pytest
 import torch
 
 from kassay import T, assert_correct, check
+from kassay.check import default_device
 from kassay.compare import compare_outputs
+
+DEVICE = default_device()
 
 EXAMPLES = Path(__file__).parent.parent / "examples"
 
@@ -665,6 +668,48 @@ def test_a_kernel_that_writes_over_the_reference_output_cannot_pass():
     case = Case("random", torch.float32, {}, [torch.linspace(1.0, 2.0, 64)])
     r = _run_case(stray, reference, case, {}, "cpu", 4.0)
     assert not r.passed and "error 1.5 > allowed 1e-05" in r.reason, r.reason
+
+
+def test_the_reference_output_is_still_held_when_the_kernel_runs():
+    """Freed first, its memory is the block torch.empty() gives the kernel, with the right answer in it:
+    one that writes nothing (Sakana's L2:12290 writes 2,048 of 65,536 values) would pass."""
+    import weakref
+
+    from kassay.check import _run_case
+    from kassay.fuzz import Case
+
+    refs, alive = [], []
+
+    def reference(x):
+        out = x * 2
+        refs.append(weakref.ref(out))
+        return out
+
+    def kernel(x):
+        alive.append(refs[-1]() is not None)
+        return x * 2
+
+    r = _run_case(kernel, reference, Case("random", torch.float32, {}, [torch.linspace(1.0, 2.0, 64)]), {}, "cpu", 4.0)
+    assert r.passed and alive == [True], (r.reason, alive)
+
+
+@pytest.mark.skipif(DEVICE == "cpu", reason="needs a caching GPU allocator")
+def test_a_kernel_that_writes_nothing_is_not_handed_the_reference_answer():
+    def reference(x):
+        return torch.tanh(x) * 2 + 1
+
+    def written(x):
+        out = torch.empty_like(x)
+        return out.copy_(reference(x))
+
+    def unwritten(x):
+        return torch.empty_like(x)
+
+    kw = dict(dtypes=[torch.float32], device=DEVICE, budget=16, shrink_failures=False)
+    r = check(unwritten, reference, [T("B", "D")], **kw)
+    # The answer for zeros is one constant, which old memory can hold by chance.
+    assert [c.case for c in r.results if c.passed and c.kind != "zeros"] == []
+    assert check(written, reference, [T("B", "D")], **kw).passed
 
 
 def test_timed_output_wrong_is_not_said_of_a_kernel_that_fails_untimed_too():
