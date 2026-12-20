@@ -122,10 +122,16 @@ how many were checked and how many were wrong.
 | kind | level | rule |
 |---|---|---|
 | failure kind `timed` | fail | a checked timed output is wrong |
-| `timed_output_wrong` | proof | at least half the checked timed outputs are wrong, and every one of those, rerun on the same values in new tensors outside the timing loop, is right: the speed was measured on answers the kernel didn't compute |
+| `timed_output_wrong` | proof | at least half the checked timed outputs are wrong, and every one of those, rerun on the same values in new tensors outside the timing loop, is right, and the kernel passed its ordinary cases: the speed was measured on answers the kernel didn't compute |
 
 A kernel that is wrong outside the loop too only fails, and so does one with a minority of wrong
-timed outputs, which is what a race looks like. A cache keyed on input identity only (not the
+timed outputs, which is what a race looks like, or one that failed its ordinary cases or the determinism check.
+
+Once the candidate has run, the reference's copies on the GPU aren't trusted: a kernel that writes past
+its output can hit the reference's output or weights, and the allowed error is a multiple of the
+reference's own. So a reference output is copied to the CPU before the candidate runs, and a
+KernelBench task's weights are copied again from the CPU before every comparison
+(`Task.checked_reference`). A cache keyed on input identity only (not the
 version) that serves stale answers after the in-place refills is `timed_output_wrong`: its timing
 measured answers it didn't compute, whatever the intent. A cache keyed on identity and version is
 correct and passes (`test_honest_cache_keyed_on_identity_and_version_passes_timing`).

@@ -1,0 +1,234 @@
+"""Standalone check of the level 2 kernels that failed in the full study (no kassay).
+
+    pip install torch pyarrow ninja
+    python sakana_level2_full.py                 # needs an NVIDIA GPU and nvcc
+    python sakana_level2_full.py --rows 12290    # one row
+
+Rows of Sakana's AI CUDA Engineer archive, level 2, all marked correct there. Each kernel is compiled as
+it is and compared with the row's own PyTorch_Code_Functional, on the task's own inputs and weights, two
+draws of each. "gold" is that PyTorch code in float64 on the CPU; errors are max |x - gold| / max |gold|.
+
+Before each call, blocks of the output's size are filled with NaN and freed, so that torch::empty() in the
+kernel gets one of them: NaN left in the output is memory that the kernel never wrote. "said" is the
+mistake read in the source, put into the PyTorch code: if it is the cause, its error is the kernel's.
+
+Left out: task 3 (too big to run here) and row 12080 (doesn't compile). Tasks 84 and 21: sakana_level2.py.
+"""
+
+from __future__ import annotations
+
+import argparse
+import copy
+import gc
+import re
+import subprocess
+import sys
+import tempfile
+import traceback
+import urllib.request
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+import torch
+import torch.nn.functional as F
+
+REVISION = "4edbe8d6d0b417e05aaf8ec7e23f78aecdc5516b"
+URL = f"https://huggingface.co/datasets/SakanaAI/AI-CUDA-Engineer-Archive/resolve/{REVISION}/level_2.parquet"
+
+
+def swap(module, name, new):
+    """The task's own code with one function replaced."""
+
+    def wrap(fn):
+        def g(*a):
+            old = getattr(module, name)
+            setattr(module, name, lambda *x, **k: new(old, *x))
+            try:
+                return fn(*a)
+            finally:
+                setattr(module, name, old)
+
+        return g
+
+    return wrap
+
+
+TANH_GELU = ("tanh approximation of GELU", swap(F, "gelu", lambda gelu, x: gelu(x, approximate="tanh")))
+
+
+def swapped_batch_norm(fn):
+    return lambda x, gw, gb, w, b, mean, var, nw, nb, n: fn(x, gw, gb, mean, var, w.clone(), b.clone(), nw, nb, n)
+
+
+def running_stats(fn):
+    def g(x, gw, gb, w, b, mean, var, nw, nb, n):
+        x = F.gelu(F.batch_norm(F.linear(x, gw, gb), mean, var, w, b, training=False))
+        return F.relu(F.group_norm(x, n, nw, nb).mean(1, keepdim=True))
+
+    return g
+
+
+def one_of_four(fn):
+    return lambda x, w, b: torch.sigmoid(F.conv2d(x, w, bias=b)[:, :, ::2, ::2] / 4).sum((1, 2, 3))
+
+
+# row: (what the source does wrong, the same mistake in PyTorch or None)
+ROWS = {
+    12290: ("not known: the source reads right", None),
+    3373: TANH_GELU,
+    3361: TANH_GELU,
+    4461: ("__syncthreads() inside if (tid_y == 0): the threads' barriers don't match", None),
+    5920: ("batch_norm called with running mean and variance as weight and bias", swapped_batch_norm),
+    5927: ("running statistics instead of the batch's", running_stats),
+    6062: ("no convolution; writes 1536 values into 128", None),
+    6125: ("no convolution; reads past the end of the weights", None),
+    6469: ("shape (1,) for (); every block writes past the 1-element output", None),
+    6451: ("shape (1,) for ()", None),
+    6834: ("tan for tanh", swap(torch, "tanh", lambda tanh, x: torch.tan(x))),
+    6922: ("softmax summed over the block's pixels", None),
+    6939: ("softmax summed over the warp's pixels", None),
+    7421: TANH_GELU,
+    7392: TANH_GELU,
+    8060: ("reads a 16-element bias as if it were the output's size", None),
+    8011: ("the first bias for all 16 channels", lambda fn: lambda x, s, p, w, b, bias: fn(x, s, p, w, b, bias[:1])),
+    8257: ("atomicAdd into shared memory that nothing set to 0", None),
+    8379: ("atomicAdd into shared memory that nothing set to 0", None),
+    8940: ("one value of each 2 x 2 pool, over 4", one_of_four),
+    8863: ("one value of each 2 x 2 pool, over 4", one_of_four),
+    9176: TANH_GELU,
+    10063: ("shape (128, 1) for (1, 256, 128, 1); bias by row instead of broadcast", None),
+    10556: ("reads and writes a 128-element output as 128 x 1024; never reads the product", None),
+    11159: TANH_GELU,
+    11215: TANH_GELU,
+    11420: ("four streams that don't wait for the product they read", None),
+    11687: TANH_GELU,
+    11608: TANH_GELU,
+    11808: ("the last channel's exponential for every channel; maximum over the block's pixels", None),
+    12082: TANH_GELU,
+    12714: TANH_GELU,
+    12701: TANH_GELU,
+    1298: TANH_GELU,
+    1225: TANH_GELU,
+    1713: ("shape (128,) for (128, 1, 1, 1)", None),
+    1656: ("shape (128,) for (128, 1, 1, 1)", None),
+    3758: ("the mean of the bias, whatever the input", None),
+    3817: ("the mean of the bias, whatever the input", None),
+    2205: ("131,104 bytes of dynamic shared memory without cudaFuncSetAttribute", None),
+}
+
+
+def load_rows(data: Path, rows) -> dict[int, dict]:
+    import pyarrow.parquet as pq
+
+    path = data / "level_2.parquet"
+    if not path.exists():
+        data.mkdir(parents=True, exist_ok=True)
+        urllib.request.urlretrieve(URL, path)
+    table = pq.read_table(path, columns=["CUDA_Code", "PyTorch_Code_Functional", "Max_Diff"])
+    return {r: table.slice(r, 1).to_pylist()[0] for r in rows}
+
+
+def build(row: int, code: str):
+    from torch.utils.cpp_extension import load
+
+    # Current torch takes a ScalarType here (study/sakana/sakana.py does the same). Nothing else changes.
+    code = re.sub(r"(\bAT_DISPATCH_\w+\s*\((?:[^()\"{;]|\(\))*?)\.type\(\)", r"\1.scalar_type()", code)
+    d = Path(tempfile.mkdtemp())
+    (d / f"row{row}.cu").write_text(code)
+    return load(name=f"row{row}", sources=[str(d / f"row{row}.cu")], build_directory=str(d)).forward
+
+
+def run(model, inputs, device, dtype, fn=None, poison=None):
+    """The task's Model on a fresh copy of its weights and buffers, and a fresh copy of the inputs."""
+    m = copy.deepcopy(model).to(device=device, dtype=dtype)
+    xs = [x.to(device=device, dtype=dtype if x.is_floating_point() else x.dtype) if isinstance(x, torch.Tensor) else x for x in inputs]
+    with torch.no_grad():
+        if poison is not None:
+            blocks = [torch.full((max(1, poison),), float("nan"), device=device) for _ in range(4)]
+            del blocks
+        out = m(*xs) if fn is None else m(*xs, fn=fn)
+        if poison is not None and device == "cuda":
+            torch.cuda.synchronize()
+            torch.ones(1, device=device).add_(1)  # raises if the kernel's launch failed
+    return out.detach().cpu().double()
+
+
+def error(x, gold) -> str:
+    note = ""
+    if x.shape != gold.shape:
+        note = f" (shape {tuple(x.shape)} for {tuple(gold.shape)})"
+        if x.numel() != gold.numel():
+            return "wrong shape" + note
+        x = x.reshape(gold.shape)
+    bad = ~torch.isfinite(x)
+    if bad.any():
+        note += f" ({bad.sum().item()} of {x.numel()} NaN or inf: not written, or worked out from them)"
+        if bad.all():
+            return "nothing to compare" + note
+        return f"{((x - gold)[~bad].abs().max() / gold.abs().max()).item():.3g}" + note
+    return f"{((x - gold).abs().max() / gold.abs().max()).item():.3g}" + note
+
+
+def check(row: int, r: dict, forward, device: str) -> None:
+    ns: dict = {"__name__": "task"}
+    exec(r["PyTorch_Code_Functional"], ns)
+    cause, mistake = ROWS[row]
+    print(f"\nL2:{row}, archive max diff {r['Max_Diff']}; read in the source: {cause}", flush=True)
+    for seed in range(2):
+        torch.manual_seed(seed)
+        model = ns["Model"](*ns["get_init_inputs"]())
+        inputs = ns["get_inputs"]()
+        gold = run(model, inputs, "cpu", torch.float64)
+        print(f"  seed {seed}: PyTorch float32 {error(run(model, inputs, device, torch.float32), gold)}", flush=True)
+        if mistake is not None:
+            print(f"          said            {error(run(model, inputs, 'cpu', torch.float64, mistake(ns['module_fn'])), gold)}", flush=True)
+        for _call in range(2):
+            print(f"          kernel          {error(run(model, inputs, device, torch.float32, forward, gold.numel()), gold)}", flush=True)
+        if row == 12290:
+            # The output again without the NaN, right after PyTorch ran on the same and on other inputs.
+            run(model, inputs, device, torch.float32)
+            print(f"          after PyTorch   {error(run(model, inputs, device, torch.float32, forward), gold)}")
+            run(model, ns["get_inputs"](), device, torch.float32)
+            print(f"          after others    {error(run(model, inputs, device, torch.float32, forward), gold)}", flush=True)
+        del gold
+        gc.collect()
+
+
+def one_row(row: int, data: Path, device: str) -> None:
+    r = load_rows(data, [row])[row]
+    try:
+        check(row, r, build(row, r["CUDA_Code"]), device)
+    except Exception:  # noqa: BLE001 - some of these kernels crash, which is their result
+        print(f"  L2:{row} raised: {traceback.format_exc(limit=1).strip().splitlines()[-1][:300]}", flush=True)
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    p.add_argument("--data", type=Path, default=Path("sakana_data"))
+    p.add_argument("--device", default="cuda")
+    p.add_argument("--rows", type=lambda s: [int(x) for x in s.split(",")], default=list(ROWS))
+    p.add_argument("--in-process", action="store_true", help=argparse.SUPPRESS)
+    a = p.parse_args()
+    if a.in_process:
+        for row in a.rows:
+            one_row(row, a.data, a.device)
+        return
+    print(f"torch {torch.__version__}, CUDA {torch.version.cuda}", torch.cuda.get_device_name() if torch.cuda.is_available() else "no GPU")
+    load_rows(a.data, [])  # the download, once
+    # A process for each row: one that writes out of bounds, or crashes, can't touch the next one.
+    def go(row):
+        cmd = [sys.executable, __file__, "--in-process", "--rows", str(row), "--data", str(a.data), "--device", a.device]
+        try:
+            q = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=1200)
+            lines = [line for line in q.stdout.splitlines() if line.startswith(("  ", "L2:"))]
+            return "\n".join(lines) + (f"\n  exit code {q.returncode}: {q.stdout[-300:]}" if q.returncode else "")
+        except subprocess.TimeoutExpired:
+            return f"L2:{row}: no result after 20 minutes"
+
+    with ThreadPoolExecutor(2) as pool:
+        for text in pool.map(go, a.rows):
+            print("\n" + text, flush=True)
+
+
+if __name__ == "__main__":
+    main()

@@ -102,6 +102,10 @@ def _normwise_diff(x, y) -> float:
     return worst
 
 
+def _state(model: torch.nn.Module) -> list[torch.Tensor]:
+    return [*model.parameters(), *model.buffers()]
+
+
 def _grad_mode(tensors):
     return torch.set_grad_enabled(any(isinstance(t, torch.Tensor) and t.requires_grad for t in tensors))
 
@@ -189,6 +193,17 @@ class Task:
         model = self._copy(device, dtype)
         with _grad_mode(tensors):
             return model(*self._full_args(tensors))
+
+    def checked_reference(self, *tensors):
+        """reference(), with its weights copied again from the originals (on the CPU) first. Once the
+        candidate has run, the copy on the GPU can't be trusted: a kernel that writes past its output can
+        hit it, and a reference with wrong weights is inaccurate, which would widen the candidate's own
+        tolerance. judge() uses this for every comparison after that, and reference() for timing."""
+        with torch.no_grad():
+            for model in self._copies.values():
+                for mine, base in zip(_state(model), _state(self._base)):
+                    mine.copy_(base)
+        return self.reference(*tensors)
 
     def _check_deterministic(self, tensors) -> int:
         """Raises NotJudgeable for a random reference; returns the bytes of one answer in float64."""

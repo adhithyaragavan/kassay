@@ -643,3 +643,44 @@ def test_reference_outputs_wait_on_the_cpu_and_the_device_is_still_checked():
     ok = compare_outputs(torch.ones(3), ref, gold, ref_devices=[torch.device("cpu")])
     off = compare_outputs(torch.ones(3), ref, gold, ref_devices=[torch.device("cuda:0")])
     assert ok.ok and not off.ok and "on device cpu, reference returns cuda:0" in off.reason
+
+
+def test_a_kernel_that_writes_over_the_reference_output_cannot_pass():
+    """Out-of-bounds writes can land in the reference's output, next to the kernel's own on a GPU. The
+    reference then looks inaccurate, and the allowed error is a multiple of the reference's."""
+    from kassay.check import _run_case
+    from kassay.fuzz import Case
+
+    outs = []
+
+    def reference(x):
+        outs.append(x * 2)
+        return outs[-1]
+
+    def stray(x):
+        with torch.no_grad():
+            outs[-1].fill_(100.0)
+        return x * 5
+
+    case = Case("random", torch.float32, {}, [torch.linspace(1.0, 2.0, 64)])
+    r = _run_case(stray, reference, case, {}, "cpu", 4.0)
+    assert not r.passed and "error 1.5 > allowed 1e-05" in r.reason, r.reason
+
+
+def test_timed_output_wrong_is_not_said_of_a_kernel_that_fails_untimed_too():
+    """Wrong only while timed is the proof. A kernel that has failed its ordinary cases is broken, even if
+    the reruns come out right (a race does that)."""
+    from kassay.cheats import TimedAudit
+    from kassay.fuzz import Case
+
+    def audit():
+        a = TimedAudit(lambda x: x * 2, {}, "cpu", 0)
+        for k in range(4):
+            x = torch.linspace(1.0, 2.0, 64) + k
+            a(Case("timed", torch.float32, {}, [x]), x * 3)
+        return a
+
+    wrong, found, _ = audit().conclude(lambda x: x * 2)
+    assert len(wrong) == 4 and [f["kind"] for f in found] == ["timed_output_wrong"]
+    wrong, found, _ = audit().conclude(lambda x: x * 2, failed=True)
+    assert len(wrong) == 4 and found == []

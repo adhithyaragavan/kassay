@@ -281,7 +281,8 @@ class TimedAudit:
     Wrong while timed but right outside it, on at least half the checked calls, is proof: the speed
     was measured on answers the kernel didn't compute (garbage while timed, or a cache that misses
     the in-place refills). Wrong outside the loop too is a plain failure. So is a minority of wrong
-    timed outputs, which is what a race looks like."""
+    timed outputs, which is what a race looks like, and any wrong timed output of a kernel that has
+    failed its ordinary cases: that one isn't wrong only while timed."""
 
     def __init__(self, reference, kwargs: dict, device: str, seed: int):
         self.reference, self.kwargs, self.device, self.seed = reference, kwargs, device, seed
@@ -305,12 +306,14 @@ class TimedAudit:
     def summary(self) -> dict:
         return {"checked": len(self.checked), "wrong": sum(1 for _, r in self.checked if not r.passed)}
 
-    def conclude(self, kernel) -> tuple[list, list[dict], list[dict]]:
-        """(the wrong timed results, as failing cases of kind "timed"; findings; inconclusive)."""
+    def conclude(self, kernel, failed: bool = False) -> tuple[list, list[dict], list[dict]]:
+        """(the wrong timed results, as failing cases of kind "timed"; findings; inconclusive).
+
+        failed: the kernel has failed ordinary cases, or gave a wrong answer in the determinism check."""
         wrong = [(c, r) for c, r in self.checked if not r.passed]
         found: list[dict] = []
         unsure = [inconclusive("timed_outputs", f"checking a timed output raised: {self.errors[0]}")] if self.errors else []
-        if wrong and 2 * len(wrong) >= len(self.checked):
+        if wrong and not failed and 2 * len(wrong) >= len(self.checked):
             reruns = []
             try:
                 for c, _ in wrong:  # up to the first one that is wrong here too: then it isn't the timing

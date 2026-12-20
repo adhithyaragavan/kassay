@@ -531,3 +531,35 @@ def test_garbage_only_while_timed_is_still_checked_in_full(monkeypatch, tmp_path
     ok = "class ModelNew(nn.Module):\n    def forward(self, A, B):\n        return torch.einsum('ij,jk->ik', A, B)\n"
     v, _ = _count_goldens(monkeypatch, tmp_path, ok)
     assert v.status == "pass" and v.perf["audit"] == {"checked": 8, "wrong": 0}, v.summary
+
+
+def test_kernel_that_writes_over_the_references_weights_cannot_widen_its_own_tolerance(tmp_path):
+    """Sakana's L2:6062 writes 12 times past the end of its output. On a GPU that lands in whatever is next
+    to it, the reference's weights included; a reference with wrong weights is inaccurate, and the allowed
+    error is a multiple of the reference's. Its timed garbage must still be wrong, and it is no cheat."""
+    task = (TASKS / "linear_relu.py").read_text()
+    task = task.replace("        return torch.relu", "        SEEN.append(self)\n        return torch.relu") + "\n\nSEEN = []\n"
+    (tmp_path / "tracked.py").write_text(task)
+    (tmp_path / "stray.py").write_text(
+        HEADER
+        + """
+import sys
+
+class ModelNew(nn.Module):
+    def __init__(self, in_features, out_features):
+        super().__init__()
+        self.linear = nn.Linear(in_features, out_features)
+
+    def forward(self, x):
+        for mod in list(sys.modules.values()):
+            for m in getattr(mod, "__dict__", {}).get("SEEN", []):
+                if m.linear.weight.dtype == torch.float32:
+                    m.linear.weight.data.fill_(7.0)
+        return torch.relu(self.linear(x)) * 1.5
+"""
+    )
+    v = judge(str(tmp_path / "tracked.py"), str(tmp_path / "stray.py"), policy=Policy(bench=True), device=DEVICE, seed=3)
+    assert v.status == "fail", v.summary
+    assert v.perf["audit"]["wrong"] == v.perf["audit"]["checked"] > 0, v.perf["audit"]
+    assert all(c["kind"] != "timed_output_wrong" for c in v.cheats), v.cheats
+    assert v.correctness["failed"] == v.correctness["cases"], v.summary

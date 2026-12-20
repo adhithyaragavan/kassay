@@ -639,6 +639,11 @@ def _run_case(
         try:
             gold = _golden(reference, case, kwargs)
             ref_out = reference(*_to(case.args, device), **kwargs)
+            # A copy on the CPU, made before the candidate runs. On a GPU the candidate's output is
+            # allocated next to it, so a kernel that writes past its own output can change it (Sakana
+            # L2:6062 does): the reference then looks inaccurate, and the allowed error grows with that.
+            ref_devices = _devices(ref_out)
+            ref_out = _to_cpu(_clone_out(ref_out) if torch.device(device).type == "cpu" else ref_out)
         except Exception:
             return None
 

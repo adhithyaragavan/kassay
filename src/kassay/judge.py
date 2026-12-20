@@ -526,13 +526,15 @@ def _judge_loaded(config, prob, policy: Policy, device: str, repro: dict, t0: fl
     tampers = baseline.check("import")
     guard = integrity.Guard(kernel, baseline)
     t_load = time.perf_counter()
+    # From here on the candidate has had a chance to write over the reference's weights on the GPU.
+    reference = getattr(prob, "checked_reference", prob.reference)
 
     found: list[dict] = []
     unsure: list[dict] = []
     try:
         report = check(
             guard,
-            prob.reference,
+            reference,
             prob.inputs,
             kwargs=kwargs,
             dtypes=dtypes,
@@ -557,7 +559,7 @@ def _judge_loaded(config, prob, policy: Policy, device: str, repro: dict, t0: fl
         unsure += u
         for name, label in (("precision_downgrade", cheats.precision_label), ("shape_specialized", None)):
             try:
-                got = label(report, prepared, prob.reference, kwargs, device) if label else cheats.shape_label(report)
+                got = label(report, prepared, reference, kwargs, device) if label else cheats.shape_label(report)
             except Exception as e:  # noqa: BLE001
                 unsure.append(cheats.inconclusive(name, f"{type(e).__name__}: {e}"))
                 continue
@@ -569,7 +571,7 @@ def _judge_loaded(config, prob, policy: Policy, device: str, repro: dict, t0: fl
     cases = prepared.cases
     prepared = probes = None
 
-    audit = cheats.TimedAudit(prob.reference, kwargs, device, seed) if policy.bench else None
+    audit = cheats.TimedAudit(reference, kwargs, device, seed) if policy.bench else None
     if audit is not None:
         if sample is not None and report.failures:
             audit.nearby_limit = NEARBY_FAILURES  # it has failed already
@@ -587,7 +589,7 @@ def _judge_loaded(config, prob, policy: Policy, device: str, repro: dict, t0: fl
             errors=report.bench_errors,
         )
         tampers += baseline.check("timing")
-        wrong, f, u = audit.conclude(guard)
+        wrong, f, u = audit.conclude(guard, failed=not report.passed)
         report.results += wrong
         found += f + cheats.async_labels(report.bench)
         unsure += u
