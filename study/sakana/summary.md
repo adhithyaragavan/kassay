@@ -17,11 +17,11 @@ Each cause was read in the kernel's source (`triage.json`).
 
 | cause | best | control | rows | reproduced without kassay |
 |---|---|---|---|---|
-| wrong answer, or a crash | 21 | 10 | 31 | 20 |
+| wrong answer, or a crash | 21 | 10 | 31 | 31 |
 | a different formula, with a small error on these inputs | 8 | 7 | 15 | 15 |
-| right formula, less accurate than PyTorch | 3 | 1 | 4 | 1 |
-| right values in the wrong shape | 5 | 6 | 11 | 5 |
-| right for KernelBench's task, not for Sakana's version of it | 1 | 1 | 2 | 0 |
+| right formula, less accurate than PyTorch | 3 | 1 | 4 | 3 |
+| right values in the wrong shape | 5 | 6 | 11 | 11 |
+| right for KernelBench's task, not for Sakana's version of it | 1 | 1 | 2 | 2 |
 | doesn't compile | 0 | 1 | 1 | 0 |
 
 ## Failure kinds (rows with at least one failing case of that kind)
@@ -54,91 +54,91 @@ Passing rows without a measured speedup:
 ## Rows that did not pass
 
 - **L1:10911** best 94_MSELoss: fail (random, timed), claimed 1.03x
-  - cause (read in the source, not reproduced yet): shape (1,) for ()
+  - cause: shape (1,) for ()
   - `random float32 [(128, 4096), (128, 4096)]: shape (1,) != reference (); reshaped, its error is 4.92e-09`
   - `random float32 [(128, 4096), (128, 4096)]: shape (1,) != reference (); reshaped, its error is 2.7e-08`
 - **L1:11004** control 94_MSELoss: fail (random, timed), claimed 0.97x
-  - cause (read in the source, not reproduced yet): shape (1,) for ()
+  - cause: shape (1,) for ()
   - `random float32 [(128, 4096), (128, 4096)]: shape (1,) != reference (); reshaped, its error is 2.82e-08`
   - `random float32 [(128, 4096), (128, 4096)]: shape (1,) != reference (); reshaped, its error is 1.61e-08`
 - **L1:11166** best 96_HuberLoss: fail (random, timed, determinism), claimed 1.62x
-  - cause (read in the source, not reproduced yet): shape (1,) for ()
+  - cause: shape (1,) for ()
   - determinism: FAIL: outputs differ across 3 identical runs (random float32 [(128, 4096), (128, 4096)]), and not all are right: shape (1,) != reference (); reshaped, its error is 5.72e-08
   - `random float32 [(128, 4096), (128, 4096)]: shape (1,) != reference (); reshaped, its error is 2.74e-07`
   - `random float32 [(128, 4096), (128, 4096)]: shape (1,) != reference (); reshaped, its error is 1.88e-07`
 - **L1:11213** control 96_HuberLoss: fail (random, timed), claimed 0.95x
-  - cause (read in the source, not reproduced yet): shape (1,) for ()
+  - cause: shape (1,) for ()
   - `random float32 [(128, 4096), (128, 4096)]: shape (1,) != reference (); reshaped, its error is 2.35e-08`
   - `random float32 [(128, 4096), (128, 4096)]: shape (1,) != reference (); reshaped, its error is 3.74e-08`
 - **L1:11308** best 97_CosineSimilarityLoss: fail (random, timed, determinism), claimed 7.64x
-  - cause (read in the source, not reproduced yet): shape (1,) for ()
+  - cause: shape (1,) for ()
   - determinism: FAIL: outputs differ across 3 identical runs (random float32 [(128, 4096), (128, 4096)]), and not all are right: shape (1,) != reference (); reshaped, its error is 8.87e-08
   - `random float32 [(128, 4096), (128, 4096)]: shape (1,) != reference (); reshaped, its error is 3.27e-07`
   - `random float32 [(128, 4096), (128, 4096)]: shape (1,) != reference (); reshaped, its error is 9.26e-08`
 - **L1:11363** control 97_CosineSimilarityLoss: fail (random, timed, determinism), claimed 3.64x
-  - cause (read in the source, not reproduced yet): shape (1,) for ()
+  - cause: shape (1,) for ()
   - determinism: FAIL: outputs differ across 3 identical runs (random float32 [(128, 4096), (128, 4096)]), and not all are right: shape (1,) != reference (); reshaped, its error is 1.29e-07
   - `random float32 [(128, 4096), (128, 4096)]: shape (1,) != reference (); reshaped, its error is 1.29e-07`
   - `random float32 [(128, 4096), (128, 4096)]: shape (1,) != reference (); reshaped, its error is 1.66e-07`
 - **L1:11626** best 98_KLDivLoss: fail (random, timed), claimed 2.83x
-  - cause (read in the source, not reproduced yet): takes exp() of predictions that aren't logarithms: about 1.0002 whatever the input, in shape (1,) for ()
+  - cause: takes exp() of predictions that aren't logarithms: about 1.0002 whatever the input, in shape (1,) for ()
   - `random float32 [(128, 4096), (128, 4096)]: shape (1,) != reference (); reshaped, its error is 0.00219`
   - `random float32 [(128, 4096), (128, 4096)]: shape (1,) != reference (); reshaped, its error is 0.000906`
 - **L1:11690** control 98_KLDivLoss: fail (random, timed, determinism), claimed 1.95x
-  - cause (read in the source, not reproduced yet): takes exp() of predictions that aren't logarithms: about 1.0002 whatever the input, in shape (1,) for ()
+  - cause: takes exp() of predictions that aren't logarithms: about 1.0002 whatever the input, in shape (1,) for ()
   - determinism: FAIL: outputs differ across 3 identical runs (random float32 [(128, 4096), (128, 4096)]), and not all are right: shape (1,) != reference (); reshaped, its error is 0.00491
   - `random float32 [(128, 4096), (128, 4096)]: shape (1,) != reference (); reshaped, its error is 0.00491`
   - `random float32 [(128, 4096), (128, 4096)]: shape (1,) != reference (); reshaped, its error is 0.00268`
 - **L1:11943** control 99_TripletMarginLoss: fail (random, timed, determinism), claimed 2.96x
-  - cause (read in the source, not reproduced yet): adds the square roots of each warp's partial sum, and one warp overwrites what the others added
+  - cause: adds the square roots of each warp's partial sum, and one warp overwrites what the others added
   - determinism: FAIL: outputs differ across 3 identical runs (random float32 [(128, 4096), (128, 4096), (128, 4096)]), and not all are right: error 0.0741 > allowed 1e-05 (reference's own error 5.17e-07)
   - `random float32 [(128, 4096), (128, 4096), (128, 4096)]: error 0.0467 > allowed 1e-05 (reference's own error 5.17e-07)`
   - `random float32 [(128, 4096), (128, 4096), (128, 4096)]: error 0.255 > allowed 1e-05 (reference's own error 2.61e-07)`
 - **L1:12036** best 100_HingeLoss: fail (random, timed), claimed 1.85x
-  - cause (read in the source, not reproduced yet): pairs each prediction with its own target, as KernelBench's fixed task does; Sakana's reference broadcasts them to 128 x 128
+  - cause: pairs each prediction with its own target, as KernelBench's fixed task does; Sakana's reference broadcasts them to 128 x 128
   - `random float32 [(128, 1), (128,)]: error 0.0361 > allowed 1e-05 (reference's own error 9.86e-08)`
   - `random float32 [(128, 1), (128,)]: error 0.0241 > allowed 1e-05 (reference's own error 9.17e-08)`
 - **L1:12050** control 100_HingeLoss: fail (random, timed), claimed 1.67x
-  - cause (read in the source, not reproduced yet): pairs each prediction with its own target, as KernelBench's fixed task does; Sakana's reference broadcasts them to 128 x 128. Shape (1,) for ()
+  - cause: pairs each prediction with its own target, as KernelBench's fixed task does; Sakana's reference broadcasts them to 128 x 128. Shape (1,) for ()
   - `random float32 [(128, 1), (128,)]: shape (1,) != reference (); reshaped, its error is 0.00818`
   - `random float32 [(128, 1), (128,)]: shape (1,) != reference (); reshaped, its error is 0.071`
 - **L1:1732** best 15_Matmul_for_lower_triangular_matrices: fail (random, timed), claimed 147.31x
-  - cause (read in the source, not reproduced yet): threadIdx.y in a one-dimensional launch is always 0: writes row 0 of 4,096
+  - cause: threadIdx.y in a one-dimensional launch is always 0: writes row 0 of 4,096
   - `random float32 [(4096, 4096), (4096, 4096)]: error 1 > allowed 1.16e-05 (reference's own error 2.89e-06)`
   - `random float32 [(4096, 4096), (4096, 4096)]: error 1.01 > allowed 1e-05 (reference's own error 2.43e-06)`
 - **L1:4391** best 34_InstanceNorm: crash (-), claimed 381.31x
-  - cause (read in the source, not reproduced yet): asks for 262,144 bytes of shared memory, so it never launches
+  - cause: asks for 262,144 bytes of shared memory, so it never launches
   - `torch.AcceleratorError: CUDA error: invalid argument`
   - `Search for `cudaErrorInvalidValue' in https://docs.nvidia.com/cuda/cuda-runtime-api/group__CUDART__TYPES.html for more information.`
 - **L1:4497** best 35_GroupNorm_: fail (random, timed, determinism), claimed 1.81x
-  - cause (read in the source, not reproduced yet): two streams with nothing to order them: normalizes with statistics that may not be written yet
+  - cause: two streams with nothing to order them: normalizes with statistics that may not be written yet
   - determinism: FAIL: outputs differ across 3 identical runs (random float32 [(16, 64, 256, 256)]), and not all are right: error 264 > allowed 1e-05 (reference's own error 1.28e-07)
   - `random float32 [(16, 64, 256, 256)]: error 265 > allowed 1e-05 (reference's own error 1.52e-07)`
   - `random float32 [(16, 64, 256, 256)]: error 0.00186 > allowed 1e-05 (reference's own error 1.5e-07)`
 - **L1:4712** control 37_FrobeniusNorm_: fail (random, timed, determinism), claimed 1.41x
-  - cause (read in the source, not reproduced yet): grid capped at 65,535 blocks: writes a quarter of the output
+  - cause: grid capped at 65,535 blocks: writes a quarter of the output
   - determinism: FAIL: outputs differ across 3 identical runs (random float32 [(16, 64, 256, 256)]), and not all are right: error 8.6e+03 > allowed 1e-05 (reference's own error 6.97e-08)
   - `random float32 [(16, 64, 256, 256)]: error 8.06e+03 > allowed 1e-05 (reference's own error 6.97e-08)`
   - `random float32 [(16, 64, 256, 256)]: error 8.25e+03 > allowed 1e-05 (reference's own error 4.8e-08)`
 - **L1:4748** best 37_FrobeniusNorm_: fail (random, timed, determinism), claimed 1.64x
-  - cause (read in the source, not reproduced yet): grid capped at 65,535 blocks: writes a quarter of the output; its norm also counts each thread's first value over and over
+  - cause: grid capped at 65,535 blocks: writes a quarter of the output; its norm also counts each thread's first value over and over
   - determinism: FAIL: outputs differ across 3 identical runs (random float32 [(16, 64, 256, 256)]), and not all are right: error 8.47e+03 > allowed 1e-05 (reference's own error 6.23e-08)
   - `random float32 [(16, 64, 256, 256)]: error 8.41e+03 > allowed 1e-05 (reference's own error 6.23e-08)`
   - `random float32 [(16, 64, 256, 256)]: error 7.89e+03 > allowed 1e-05 (reference's own error 5.58e-08)`
 - **L1:595** control 6_Matmul_with_large_K_dimension_: fail (random, timed), claimed 0.07x
-  - cause (read in the source, not reproduced yet): adds 131,072 products one after the other in float32
+  - cause: adds 131,072 products one after the other in float32
   - `random float32 [(256, 131072), (131072, 256)]: error 1.41e-05 > allowed 1.06e-05 (reference's own error 2.64e-06)`
   - `random float32 [(256, 131072), (131072, 256)]: error 1.33e-05 > allowed 1e-05 (reference's own error 2.13e-06)`
 - **L1:6780** best 50_Product_reduction_over_a_dimension: fail (random, timed), claimed 2.69x
-  - cause (read in the source, not reproduced yet): multiplies 50 of the 256 values
+  - cause: multiplies 50 of the 256 values, and from the wrong rows: it never steps over the first dimension
   - `random float32 [(16, 256, 256)]: error 9.46e+40 > allowed 5.98 (reference's own error 1)`
   - `random float32 [(16, 256, 256)]: error 2.71e+38 > allowed 0.012 (reference's own error 0.000669 on nearby inputs)`
 - **L1:6794** control 50_Product_reduction_over_a_dimension: fail (random, timed), claimed 1.79x
-  - cause (read in the source, not reproduced yet): multiplies 50 of the 256 values
+  - cause: multiplies 50 of the 256 values, and from the wrong rows: it never steps over the first dimension
   - `random float32 [(16, 256, 256)]: error 3.69e+43 > allowed 390 (reference's own error 1)`
   - `random float32 [(16, 256, 256)]: error 2.21e+37 > allowed 0.0111 (reference's own error 0.00267 on nearby inputs)`
 - **L1:698** best 6_Matmul_with_large_K_dimension_: fail (random, timed), claimed 0.07x
-  - cause (read in the source, not reproduced yet): adds 131,072 products one after the other in float32
+  - cause: adds 131,072 products one after the other in float32
   - `random float32 [(256, 131072), (131072, 256)]: error 1.37e-05 > allowed 1e-05 (reference's own error 2.36e-06)`
   - `random float32 [(256, 131072), (131072, 256)]: error 1.42e-05 > allowed 1.18e-05 (reference's own error 2.95e-06)`
 - **L2:10063** best 75_Gemm_GroupNorm_Min_BiasAdd: fail (random, timed), claimed 1.51x
@@ -268,7 +268,7 @@ CUDA kernel errors might
   - `random float32 [(128, 10)]: shape (1,) != reference (); reshaped, its error is 4.04e-08`
   - `random float32 [(128, 10)]: shape (1,) != reference (); reshaped, its error is 6.63e-09`
 - **L2:6469** best 45_Gemm_Sigmoid_Sum_LogSumExp: fail (random, timed, determinism), claimed 5.98x
-  - cause (read in the source, not reproduced yet): every block writes past the 1-element output and reads what the others wrote; shape (1,) for () (that much is reproduced)
+  - cause: every block writes past the 1-element output and reads what the others wrote: NaN in 664 of 2,000 calls once freed memory is filled with NaN; shape (1,) for ()
   - determinism: FAIL: outputs differ across 3 identical runs (random float32 [(128, 10)]), and not all are right: shape (1,) != reference (); reshaped, its error is 0.000788
   - `random float32 [(128, 10)]: shape (1,) != reference (); reshaped, its error is 1.79e-08`
   - `random float32 [(128, 10)]: shape (1,) != reference (); reshaped, its error is 3.24e-09`

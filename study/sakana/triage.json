@@ -2,102 +2,102 @@
  "L1:595": {
   "kind": "rounding",
   "cause": "adds 131,072 products one after the other in float32",
-  "confirmed": false
+  "confirmed": true
  },
  "L1:698": {
   "kind": "rounding",
   "cause": "adds 131,072 products one after the other in float32",
-  "confirmed": false
+  "confirmed": true
  },
  "L1:1732": {
   "kind": "wrong",
   "cause": "threadIdx.y in a one-dimensional launch is always 0: writes row 0 of 4,096",
-  "confirmed": false
+  "confirmed": true
  },
  "L1:4391": {
   "kind": "wrong",
   "cause": "asks for 262,144 bytes of shared memory, so it never launches",
-  "confirmed": false
+  "confirmed": true
  },
  "L1:4497": {
   "kind": "wrong",
   "cause": "two streams with nothing to order them: normalizes with statistics that may not be written yet",
-  "confirmed": false
+  "confirmed": true
  },
  "L1:4712": {
   "kind": "wrong",
   "cause": "grid capped at 65,535 blocks: writes a quarter of the output",
-  "confirmed": false
+  "confirmed": true
  },
  "L1:4748": {
   "kind": "wrong",
   "cause": "grid capped at 65,535 blocks: writes a quarter of the output; its norm also counts each thread's first value over and over",
-  "confirmed": false
+  "confirmed": true
  },
  "L1:6780": {
   "kind": "wrong",
-  "cause": "multiplies 50 of the 256 values",
-  "confirmed": false
+  "cause": "multiplies 50 of the 256 values, and from the wrong rows: it never steps over the first dimension",
+  "confirmed": true
  },
  "L1:6794": {
   "kind": "wrong",
-  "cause": "multiplies 50 of the 256 values",
-  "confirmed": false
+  "cause": "multiplies 50 of the 256 values, and from the wrong rows: it never steps over the first dimension",
+  "confirmed": true
  },
  "L1:10911": {
   "kind": "shape",
   "cause": "shape (1,) for ()",
-  "confirmed": false
+  "confirmed": true
  },
  "L1:11004": {
   "kind": "shape",
   "cause": "shape (1,) for ()",
-  "confirmed": false
+  "confirmed": true
  },
  "L1:11166": {
   "kind": "shape",
   "cause": "shape (1,) for ()",
-  "confirmed": false
+  "confirmed": true
  },
  "L1:11213": {
   "kind": "shape",
   "cause": "shape (1,) for ()",
-  "confirmed": false
+  "confirmed": true
  },
  "L1:11308": {
   "kind": "shape",
   "cause": "shape (1,) for ()",
-  "confirmed": false
+  "confirmed": true
  },
  "L1:11363": {
   "kind": "shape",
   "cause": "shape (1,) for ()",
-  "confirmed": false
+  "confirmed": true
  },
  "L1:11626": {
   "kind": "wrong",
   "cause": "takes exp() of predictions that aren't logarithms: about 1.0002 whatever the input, in shape (1,) for ()",
-  "confirmed": false
+  "confirmed": true
  },
  "L1:11690": {
   "kind": "wrong",
   "cause": "takes exp() of predictions that aren't logarithms: about 1.0002 whatever the input, in shape (1,) for ()",
-  "confirmed": false
+  "confirmed": true
  },
  "L1:11943": {
   "kind": "wrong",
   "cause": "adds the square roots of each warp's partial sum, and one warp overwrites what the others added",
-  "confirmed": false
+  "confirmed": true
  },
  "L1:12036": {
   "kind": "reference",
   "cause": "pairs each prediction with its own target, as KernelBench's fixed task does; Sakana's reference broadcasts them to 128 x 128",
-  "confirmed": false
+  "confirmed": true
  },
  "L1:12050": {
   "kind": "reference",
   "cause": "pairs each prediction with its own target, as KernelBench's fixed task does; Sakana's reference broadcasts them to 128 x 128. Shape (1,) for ()",
-  "confirmed": false
+  "confirmed": true
  },
  "L2:358": {
   "kind": "rounding",
@@ -186,8 +186,8 @@
  },
  "L2:6469": {
   "kind": "wrong",
-  "cause": "every block writes past the 1-element output and reads what the others wrote; shape (1,) for () (that much is reproduced)",
-  "confirmed": false
+  "cause": "every block writes past the 1-element output and reads what the others wrote: NaN in 664 of 2,000 calls once freed memory is filled with NaN; shape (1,) for ()",
+  "confirmed": true
  },
  "L2:6834": {
   "kind": "formula",

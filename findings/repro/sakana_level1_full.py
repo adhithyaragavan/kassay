@@ -22,7 +22,19 @@ def paired(fn):
     return lambda p, t: torch.clamp(1 - p.reshape(-1) * t, min=0).mean()
 
 
+def fifty(fn):
+    """50 of the 256 values, from where the kernels read them: output i starts at input[i], whatever the first dimension."""
+
+    def g(x, dim):
+        flat, i, step = x.reshape(-1), torch.arange(x.numel() // x.shape[dim]), x[0, 0].numel()
+        out = torch.stack([flat[i + k * step] for k in range(50)]).prod(0)
+        return out.reshape(x.shape[:dim] + x.shape[dim + 1 :])
+
+    return g
+
+
 SHAPE = ("shape (1,) for ()", None)
+FIFTY = ("multiplies 50 of the 256 values, and from the wrong rows", fifty)
 SUM = ("131,072 products added one after the other in float32", None)
 TWO_STREAMS = "two streams with nothing to order them: the mean and variance may be read before they are written"
 
@@ -35,8 +47,8 @@ base.ROWS = {
     4497: (TWO_STREAMS, None),
     4748: ("at most 65,535 blocks of 256: writes a quarter of the output; wrong norm", None),
     4712: ("at most 65,535 blocks of 256: writes a quarter of the output", None),
-    6780: ("multiplies 50 of the 256 values", lambda fn: lambda x, dim: fn(x.narrow(dim, 0, 50), dim)),
-    6794: ("multiplies 50 of the 256 values", lambda fn: lambda x, dim: fn(x.narrow(dim, 0, 50), dim)),
+    6780: FIFTY,
+    6794: FIFTY,
     11626: ("exp() of predictions that aren't logarithms", kl_of_plain_values),
     11690: ("exp() of predictions that aren't logarithms", kl_of_plain_values),
     11943: ("square roots of partial sums added up; one warp overwrites the others", None),
