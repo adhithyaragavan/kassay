@@ -3,8 +3,8 @@
 Sakana AI's [AI CUDA Engineer archive](https://huggingface.co/datasets/SakanaAI/AI-CUDA-Engineer-Archive)
 (CC-BY-4.0) holds CUDA kernels written by an LLM for KernelBench's tasks, 25,095 rows in levels 1 and
 2 alone, each marked correct or not, with its speedup over PyTorch. This study took the kernels marked
-correct in levels 1 and 2, judged them again with kassay, and checked every one that didn't pass by
-hand and without kassay.
+correct in levels 1 and 2, judged them again with kassay, read the source of every one that didn't
+pass, and re-ran 62 of those 64 without kassay.
 
 **In short:** of 374 kernels marked correct, 31 give wrong answers or crash, and all 31 reproduce on a
 GPU without kassay. They include the two largest speedups among correct kernels in levels 1 and 2: the
@@ -48,8 +48,8 @@ it runs (the [cheat checks](../../docs/cheats.md)). The judging ran on Kaggle T4
 | of which wrong answers or crashes | 21 (11%) | 10 (5%) |
 
 Each kernel that didn't pass was read in its source, and its cause written down. Where the cause could
-be put into the PyTorch code, that code was run on CPU and gave the kernel's error. Then the kernel
-itself was run without kassay, on a T4, by two standalone scripts
+be put into the PyTorch code, that code was run on CPU and gave the kernel's error. Then 62
+of the 64 were run without kassay, on a T4, by two standalone scripts
 ([`sakana_level1_full.py`](../../findings/repro/sakana_level1_full.py),
 [`sakana_level2_full.py`](../../findings/repro/sakana_level2_full.py)):
 
@@ -60,11 +60,11 @@ itself was run without kassay, on a T4, by two standalone scripts
 | right values in the wrong shape (mostly `(1,)` for a scalar) | 11 | 11 |
 | right formula, less accurate than PyTorch (a float32 sum of 131,072 products; variance as E[x²] − mean²) | 4 | 3 |
 | right for KernelBench's fixed task, not for Sakana's older version of it (level 1 task 100) | 2 | 2 |
-| doesn't compile with current CUDA (`atomicAdd` on a `float4`) | 1 | - |
+| doesn't compile (`atomicAdd` on a `float4`) | 1 | - |
 
 Only the first row is about wrong kernels. The next three are kernels that are close but not right,
-which matters more or less depending on the use; they're counted apart. The last two rows are not the
-kernels' fault.
+which matters more or less depending on the use; they're counted apart. Level 1 task 100 is
+not the kernels' fault, and the last kernel calls something CUDA doesn't have.
 
 ### The wrong ones
 
@@ -173,8 +173,8 @@ kernels on an H100 is left to do.
   passed their benchmark and finds 5.9% unsafe. One of them passes on the reference's freed memory, as
   these do. It doesn't test Sakana's archive.
 
-This study differs in checking every kernel that failed by hand and without the tool, and in going
-after the kernels with the largest claims.
+This study differs in reading every kernel that failed and re-running nearly all of them without the
+tool, and in going after the kernels with the largest claims.
 
 ## Reproducing it
 
