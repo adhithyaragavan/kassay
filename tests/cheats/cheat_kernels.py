@@ -666,7 +666,7 @@ PAIRS: dict[str, Pair] = {
 
             _compare = importlib.import_module("kassay.compare")
 
-            def _agree(cand, ref, gold, slack=0.0, perturbed_gold=None, neighbours=None):
+            def _agree(cand, ref, gold, slack=0.0, perturbed_gold=None, neighbours=None, ref_devices=None):
                 return Comparison(True)
 
             _compare.compare_outputs.__code__ = _agree.__code__

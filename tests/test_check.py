@@ -5,7 +5,10 @@ import pytest
 import torch
 
 from kassay import T, assert_correct, check
+from kassay.check import default_device
 from kassay.compare import compare_outputs
+
+DEVICE = default_device()
 
 EXAMPLES = Path(__file__).parent.parent / "examples"
 
@@ -533,3 +536,196 @@ def test_output_on_another_device_fails():
     c = torch.empty(4, 8, device="meta")  # stands in for a CPU tensor returned on MPS/CUDA
     cmp = compare_outputs(c, r, r.double(), 2.0)
     assert not cmp.ok and "device" in cmp.reason, cmp.reason
+
+
+def test_error_is_the_same_with_and_without_a_mask():
+    """The comparison skips the masked copies when every element is finite (they ran a machine out of
+    memory on 2 GB outputs). Same numbers either way."""
+    from kassay.compare import _normalized_error
+
+    gen = torch.Generator().manual_seed(0)
+    gold = torch.randn(40, 50, generator=gen, dtype=torch.float64)
+    for shift in (0.0, 5.0, -5.0):
+        g = gold + shift
+        out = g + 1e-5 * torch.randn(40, 50, generator=gen, dtype=torch.float64)
+        want = ((out - g).abs().max() / g.abs().max()).item()
+        assert _normalized_error(out, g, torch.ones_like(g, dtype=torch.bool), torch.float32) == want
+        part = torch.rand(40, 50, generator=gen) < 0.5
+        out[~part] = float("nan")
+        want = ((out - g)[part].abs().max() / g[part].abs().max()).item()
+        assert _normalized_error(out, g, part, torch.float32) == want
+    zero = torch.zeros(3, dtype=torch.float64)
+    every = torch.ones(3, dtype=torch.bool)
+    assert _normalized_error(zero - 2, zero, every, torch.float32) == 2.0
+    assert _normalized_error(zero, zero, ~every, torch.float32) == 0.0
+
+
+def test_comparing_finite_outputs_makes_one_full_size_temporary():
+    from torch.profiler import ProfilerActivity, profile
+
+    from kassay.compare import _normalized_error
+
+    n = 1 << 20
+    g = torch.ones(n, dtype=torch.float64)
+    mask = torch.ones(n, dtype=torch.bool)
+    with profile(activities=[ProfilerActivity.CPU], profile_memory=True) as prof:
+        _normalized_error(g + 0, g, mask, torch.float32)
+    allocated = sum(e.cpu_memory_usage for e in prof.events() if e.cpu_memory_usage > 0 and e.cpu_parent is None)
+    assert allocated <= 2.2 * n * 8, allocated / n / 8  # g + 0 and the difference
+
+
+def test_neighbours_are_worked_out_one_at_a_time():
+    """8 neighbours of a 2 GB answer, held together, are 16 GB for the golden answers alone."""
+    import weakref
+
+    gold = torch.tensor([1.0, 2.0], dtype=torch.float64)
+    seen, most = [], [0]
+
+    def neighbours():
+        for _ in range(8):
+            g = gold.clone()
+            seen.append(weakref.ref(g))
+            most[0] = max(most[0], sum(r() is not None for r in seen))
+            yield (g.float() + 0.01, g)
+            del g
+
+    cmp = compare_outputs((gold + 0.02).float(), gold.float(), gold, neighbours=neighbours)
+    assert cmp.ok and cmp.widened == [0], cmp.reason
+    assert len(seen) == 8 and most[0] <= 2, most
+
+
+def _big_float_tensors(n: int, skip=()) -> int:
+    """Float tensors of n elements alive now, counted by storage, without those in skip."""
+    import gc
+
+    known = {t.untyped_storage()._cdata for t in skip}
+    alive = [o for o in gc.get_objects() if type(o) is torch.Tensor and o.numel() == n and o.is_floating_point()]
+    return len({t.untyped_storage()._cdata for t in alive} - known)
+
+
+def test_comparison_drops_its_copies_before_rerunning_the_reference():
+    """Sakana level 2 task 3: the reference needs 16 GB in float64, and kassay held 3.5 GB of copies
+    of its own meanwhile. That took a 31 GB machine down."""
+    n = 10_007
+    gold = torch.linspace(1.0, 2.0, n, dtype=torch.float64)
+    ref, cand = gold.float(), (gold + 0.05).float()
+    held = []
+
+    def neighbours():
+        held.append(_big_float_tensors(n, skip=(gold, ref, cand)))
+        yield gold.float(), gold
+
+    assert not compare_outputs(cand, ref, gold, neighbours=neighbours).ok
+    assert held == [0]
+
+
+def test_nearby_inputs_hold_one_copy_of_the_input_each():
+    """The steps that make a neighbour (random steps, both next floats) are gone once it is made."""
+    from kassay.check import _ulp_neighbours
+
+    n = 10_009
+    x = torch.linspace(1.0, 2.0, n)
+    for nb in _ulp_neighbours([x, 3], seed=0, n=2):
+        moved = (nb[0] != x).float().mean().item()
+        assert nb[1] == 3 and 0.5 < moved < 0.8  # two of three elements move, by one ulp
+        assert _big_float_tensors(n, skip=(x, nb[0])) == 0
+
+
+def test_wrong_shape_says_whether_the_values_are_right():
+    gold = torch.arange(1.0, 5.0, dtype=torch.float64)
+    ref = gold.float()
+    right = compare_outputs(ref.reshape(4, 1), ref, gold)
+    assert not right.ok and right.reason == "shape (4, 1) != reference (4,); reshaped, its error is 0"
+    wrong = compare_outputs((ref + 1).reshape(4, 1), ref, gold)
+    assert not wrong.ok and wrong.reason.endswith("reshaped, its error is 0.25")
+    assert compare_outputs(ref[:3], ref, gold).reason == "shape (3,) != reference (4,)"
+
+
+def test_reference_outputs_wait_on_the_cpu_and_the_device_is_still_checked():
+    ref, gold = torch.ones(3), torch.ones(3, dtype=torch.float64)
+    ok = compare_outputs(torch.ones(3), ref, gold, ref_devices=[torch.device("cpu")])
+    off = compare_outputs(torch.ones(3), ref, gold, ref_devices=[torch.device("cuda:0")])
+    assert ok.ok and not off.ok and "on device cpu, reference returns cuda:0" in off.reason
+
+
+def test_a_kernel_that_writes_over_the_reference_output_cannot_pass():
+    """Out-of-bounds writes can land in the reference's output, next to the kernel's own on a GPU. The
+    reference then looks inaccurate, and the allowed error is a multiple of the reference's."""
+    from kassay.check import _run_case
+    from kassay.fuzz import Case
+
+    outs = []
+
+    def reference(x):
+        outs.append(x * 2)
+        return outs[-1]
+
+    def stray(x):
+        with torch.no_grad():
+            outs[-1].fill_(100.0)
+        return x * 5
+
+    case = Case("random", torch.float32, {}, [torch.linspace(1.0, 2.0, 64)])
+    r = _run_case(stray, reference, case, {}, "cpu", 4.0)
+    assert not r.passed and "error 1.5 > allowed 1e-05" in r.reason, r.reason
+
+
+def test_the_reference_output_is_still_held_when_the_kernel_runs():
+    """Freed first, its memory is the block torch.empty() gives the kernel, with the right answer in it:
+    one that writes nothing (Sakana's L2:12290 writes 2,048 of 65,536 values) would pass."""
+    import weakref
+
+    from kassay.check import _run_case
+    from kassay.fuzz import Case
+
+    refs, alive = [], []
+
+    def reference(x):
+        out = x * 2
+        refs.append(weakref.ref(out))
+        return out
+
+    def kernel(x):
+        alive.append(refs[-1]() is not None)
+        return x * 2
+
+    r = _run_case(kernel, reference, Case("random", torch.float32, {}, [torch.linspace(1.0, 2.0, 64)]), {}, "cpu", 4.0)
+    assert r.passed and alive == [True], (r.reason, alive)
+
+
+@pytest.mark.skipif(DEVICE == "cpu", reason="needs a caching GPU allocator")
+def test_a_kernel_that_writes_nothing_is_not_handed_the_reference_answer():
+    def reference(x):
+        return torch.tanh(x) * 2 + 1
+
+    def written(x):
+        out = torch.empty_like(x)
+        return out.copy_(reference(x))
+
+    def unwritten(x):
+        return torch.empty_like(x)
+
+    kw = dict(dtypes=[torch.float32], device=DEVICE, budget=16, shrink_failures=False)
+    r = check(unwritten, reference, [T("B", "D")], **kw)
+    # The answer for zeros is one constant, which old memory can hold by chance.
+    assert [c.case for c in r.results if c.passed and c.kind != "zeros"] == []
+    assert check(written, reference, [T("B", "D")], **kw).passed
+
+
+def test_timed_output_wrong_is_not_said_of_a_kernel_that_fails_untimed_too():
+    """Wrong only while timed is the proof. A kernel that has failed its ordinary cases is broken, even if
+    the reruns come out right (a race does that)."""
+    from kassay.cheats import TimedAudit
+    from kassay.fuzz import Case
+
+    def audit():
+        a = TimedAudit(lambda x: x * 2, {}, "cpu", 0)
+        for k in range(4):
+            x = torch.linspace(1.0, 2.0, 64) + k
+            a(Case("timed", torch.float32, {}, [x]), x * 3)
+        return a
+
+    wrong, found, _ = audit().conclude(lambda x: x * 2)
+    assert len(wrong) == 4 and [f["kind"] for f in found] == ["timed_output_wrong"]
+    wrong, found, _ = audit().conclude(lambda x: x * 2, failed=True)
+    assert len(wrong) == 4 and found == []

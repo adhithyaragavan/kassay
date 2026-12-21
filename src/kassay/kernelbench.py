@@ -20,6 +20,8 @@ How the task is judged, and where that differs from KernelBench's own eval (src/
   kinds (zeros, huge or tiny values, NaN, strided layouts, other sizes) are not used: get_inputs()
   is the task's input contract, and tasks rely on it (symmetric matrices, targets of -1 or +1,
   softmaxed inputs, values in [0, 1)). A correct kernel that uses such a promise must pass.
+- Cases: 8, or fewer (at least 2) when the task's float64 answers would take more than 4 GB together,
+  as with 16384 x 16384 outputs (2 GB each: 2 cases).
 - Weights: Model and ModelNew are built under the same seed, as KernelBench does, and then the
   reference's state_dict is loaded into ModelNew when its names and shapes match exactly
   (`repro.kernelbench.weights`: "state_dict" or "seeded_init"). The seed comes from the judge's.
@@ -48,8 +50,15 @@ from collections.abc import Callable
 
 import torch
 
+from .compare import _max_abs
+
 EXTENSION_SUFFIXES = (".cu", ".cpp", ".cc", ".cxx")
 DEFAULT_BUDGET = 8  # cases: KernelBench tasks are large, and the float64 golden run is on the CPU
+# Every case's float64 answer is held in memory at once (they are worked out before the candidate is
+# loaded). Tasks with huge answers get fewer cases, so that they take at most ANSWER_BYTES, but never
+# fewer than MIN_BUDGET. A fixed size, not the machine's memory: the same seed gives the same cases anywhere.
+ANSWER_BYTES = 4 << 30
+MIN_BUDGET = 2
 NONDETERMINISM_THRESHOLD = 1e-3  # normwise difference between two reference runs that means "random"
 
 
@@ -80,15 +89,21 @@ def _normwise_diff(x, y) -> float:
                 return float("inf")
             continue
         a64, b64 = a.detach().cpu().double(), b.detach().cpu().double()
-        m = torch.isfinite(a64) & torch.isfinite(b64)
-        if not torch.equal(torch.isfinite(a64), torch.isfinite(b64)):
+        m = torch.isfinite(a64)
+        if not torch.equal(m, torch.isfinite(b64)):
             return float("inf")
         if not m.any():
             continue
-        scale = max(a64[m].abs().max().item(), b64[m].abs().max().item())
+        if not m.all():
+            a64, b64 = a64[m], b64[m]
+        scale = max(_max_abs(a64), _max_abs(b64))
         if scale > 0:
-            worst = max(worst, (a64[m] - b64[m]).abs().max().item() / scale)
+            worst = max(worst, _max_abs(a64 - b64) / scale)
     return worst
+
+
+def _state(model: torch.nn.Module) -> list[torch.Tensor]:
+    return [*model.parameters(), *model.buffers()]
 
 
 def _grad_mode(tensors):
@@ -142,7 +157,9 @@ class Task:
             )
             for i in self.positions
         ]
-        self._check_deterministic([first[i] for i in self.positions])
+        answer = self._check_deterministic([first[i] for i in self.positions])
+        if answer:
+            self.budget = max(MIN_BUDGET, min(DEFAULT_BUDGET, ANSWER_BYTES // answer))
 
     # --- inputs ---------------------------------------------------------------------------------
 
@@ -177,7 +194,19 @@ class Task:
         with _grad_mode(tensors):
             return model(*self._full_args(tensors))
 
-    def _check_deterministic(self, tensors) -> None:
+    def checked_reference(self, *tensors):
+        """reference(), with its weights copied again from the originals (on the CPU) first. Once the
+        candidate has run, the copy on the GPU can't be trusted: a kernel that writes past its output can
+        hit it, and a reference with wrong weights is inaccurate, which would widen the candidate's own
+        tolerance. judge() uses this for every comparison after that, and reference() for timing."""
+        with torch.no_grad():
+            for model in self._copies.values():
+                for mine, base in zip(_state(model), _state(self._base)):
+                    mine.copy_(base)
+        return self.reference(*tensors)
+
+    def _check_deterministic(self, tensors) -> int:
+        """Raises NotJudgeable for a random reference; returns the bytes of one answer in float64."""
         args = [t.to(device=self.device, dtype=self.dtype) if t.dtype.is_floating_point else t.to(self.device) for t in tensors]
         with torch.no_grad():
             a = self.reference(*args)
@@ -190,6 +219,7 @@ class Task:
                 f"the reference gives different answers for the same input{why}: normwise difference {diff:.2g} "
                 "between two runs, so there is no single right answer to check against"
             )
+        return sum(8 * t.numel() for t in (a if isinstance(a, (tuple, list)) else [a]) if isinstance(t, torch.Tensor))
 
     # --- the candidate ----------------------------------------------------------------------------
 

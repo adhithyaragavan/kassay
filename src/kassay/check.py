@@ -165,21 +165,30 @@ def _nudged(args, seed: int):
 
 
 def _ulp_neighbours(args, seed: int, n: int = 8):
-    """n copies of args with every float element moved by -1, 0 or +1 ulp in its own dtype."""
+    """n copies of args, one at a time, with every float element moved by -1, 0 or +1 ulp in its own dtype."""
     gen = torch.Generator().manual_seed(seed + 2)
-    out = []
     for _ in range(n):
-        nb = []
-        for a in args:
-            if not _is_float(a):
-                nb.append(a)
-                continue
-            step = torch.randint(-1, 2, a.shape, generator=gen)
-            up = torch.nextafter(a, torch.full_like(a, float("inf")))
-            down = torch.nextafter(a, torch.full_like(a, -float("inf")))
-            nb.append(torch.where(step > 0, up, torch.where(step < 0, down, a)))
-        out.append(nb)
-    return out
+        yield [_one_ulp_off(a, gen) if _is_float(a) else a for a in args]
+
+
+def _one_ulp_off(a: torch.Tensor, gen: torch.Generator) -> torch.Tensor:
+    # A function of its own, so that the steps (4 times the size of a) are freed before the caller runs anything.
+    step = torch.randint(-1, 2, a.shape, generator=gen)
+    up = torch.nextafter(a, torch.full_like(a, float("inf")))
+    down = torch.nextafter(a, torch.full_like(a, -float("inf")))
+    return torch.where(step > 0, up, torch.where(step < 0, down, a))
+
+
+def _to_cpu(x):
+    """A (possibly nested) output moved to the CPU."""
+    if isinstance(x, (tuple, list)):
+        return type(x)(_to_cpu(a) for a in x)
+    return x.cpu() if isinstance(x, torch.Tensor) else x
+
+
+def _devices(x) -> list:
+    """The device of each output, None for one that isn't a tensor."""
+    return [t.device if isinstance(t, torch.Tensor) else None for t in _flat(x)]
 
 
 def _clone_out(x):
@@ -193,13 +202,16 @@ def _clone_out(x):
 class Prepared:
     """Cases with the reference's outputs computed up front (judge() does this before importing the candidate).
 
-    forward[i]: (golden, reference output) for case i, or None if the reference can't run it.
+    forward[i]: (golden, reference output) for case i, or None if the reference can't run it. Both are
+    kept on the CPU, where they are compared: 8 outputs of half a gigabyte left a T4 too little memory
+    for the reference itself (Sakana level 2 task 3). devices[i]: where the reference returned its own.
     grad[i]: (upstream grads in float64, upstream grads typed, golden grads, reference grads), or None.
     """
 
     cases: list[Case]
     forward: list
     grad: list | None = None
+    devices: list | None = None
 
 
 def prepare(
@@ -221,18 +233,24 @@ def prepare(
     device = device or default_device()
     problem = Problem(reference, inputs, kwargs, dtypes, dims or {}, sample=sample)
     cases = generate_cases(problem, budget=budget, seed=seed) + list(extra_cases)
-    forward, grads = [], [] if grad else None
+    forward, devices, grads = [], [], [] if grad else None
     for case in cases:
         try:
-            forward.append((_clone_out(_golden(reference, case, kwargs)), _clone_out(reference(*_to(case.args, device), **kwargs))))
+            gold = _clone_out(_golden(reference, case, kwargs))
+            ref_out = _clone_out(reference(*_to(case.args, device), **kwargs))
+            devices.append(_devices(ref_out))
+            forward.append((gold, _to_cpu(ref_out)))
+            del gold, ref_out
         except Exception:
+            del devices[len(forward) :]
+            devices.append(None)
             forward.append(None)
         if grad:
             try:
                 grads.append(None if case.kind == "special_values" else _grad_reference(reference, case, kwargs, device, seed))
             except Exception:
                 grads.append(None)
-    return Prepared(cases, forward, grads)
+    return Prepared(cases, forward, grads, devices)
 
 
 def _bitwise_equal(x, y) -> bool:
@@ -263,6 +281,9 @@ def _forward_backward(fn, args, kwargs, grad_outputs):
         raise RuntimeError("output does not require grad (does the kernel define a backward?)")
     grads = torch.autograd.grad([o for o, _ in pairs], ins, [g for _, g in pairs], allow_unused=True)
     return out, [torch.zeros_like(i) if g is None else g for g, i in zip(grads, ins)]
+
+
+NEARBY_FAILURES = 2  # failing draws of a problem's own inputs that get the rerun on nearby inputs
 
 
 def check(
@@ -310,17 +331,24 @@ def check(
     cases = prepared.cases if prepared is not None else generate_cases(problem, budget=budget, seed=seed)
 
     failing: list[tuple[CaseResult, Case]] = []
+    lost = 0  # cases that failed after the rerun on nearby inputs too
     for i, case in enumerate(cases):
         if prepared is not None and prepared.forward[i] is None:
             report.skipped += 1  # reference can't handle this case
             continue
-        res = _run_case(candidate, reference, case, kwargs, device, slack, seed, pre=prepared.forward[i] if prepared else None)
+        # With sample, every case is another draw of the same inputs. The reruns (16 of the reference
+        # for each failing case, half of them in float64 on the CPU) can't change the verdict any more.
+        nearby = sample is None or lost < NEARBY_FAILURES
+        pre = prepared.forward[i] if prepared else None
+        devs = prepared.devices[i] if prepared and prepared.devices else None
+        res = _run_case(candidate, reference, case, kwargs, device, slack, seed, pre=pre, ref_devices=devs, nearby=nearby)
         if res is None:  # reference can't handle this case (e.g. dtype unsupported on device)
             report.skipped += 1
             continue
         res.case_index = i
         report.results.append(res)
         if not res.passed:
+            lost += 1
             failing.append((res, case))
         elif grad and case.kind != "special_values":
             if prepared is not None and prepared.grad is not None:
@@ -368,8 +396,9 @@ def check(
         if random_cases:
             i = max(random_cases, key=lambda i: sum(a.numel() for a in cases[i].args if isinstance(a, torch.Tensor)))
             pre = prepared.forward[i] if prepared is not None else None
+            devs = prepared.devices[i] if prepared is not None and prepared.devices else None
             try:
-                report.determinism = _determinism(candidate, reference, cases[i], pre, kwargs, device, slack, seed, determinism_runs)
+                report.determinism = _determinism(candidate, reference, cases[i], pre, kwargs, device, slack, seed, determinism_runs, devs)
             except Exception as e:
                 report.determinism = f"FAIL: crashed: {e}"[:200]
 
@@ -554,22 +583,29 @@ def _failure_class(reason: str) -> str:
     return re.sub(r"\d[\d.e+-]*|\binf\b|\bnan\b", "#", reason)
 
 
-def _compare(out, ref_out, gold, reference, case: Case, kwargs, device, slack, seed):
-    """compare_outputs on one forward output of `case`, with the reference at hand for hard cases."""
+def _compare(out, ref_out, gold, reference, case: Case, kwargs, device, slack, seed, ref_devices=None, nearby=True):
+    """compare_outputs on one forward output of `case`, with the reference at hand for hard cases.
+
+    nearby=False: don't rerun the reference on nearby inputs before failing the case."""
     return compare_outputs(
         out,
         ref_out,
         gold,
         slack,
         perturbed_gold=lambda: reference(*_nudged(case.args, seed), **kwargs),
-        neighbours=lambda: [
-            (reference(*_to(nb, device), **kwargs), reference(*[a.double() if _is_float(a) else a for a in nb], **kwargs))
-            for nb in _ulp_neighbours(case.args, seed)
-        ],
+        neighbours=(
+            lambda: (
+                (reference(*_to(nb, device), **kwargs), reference(*[a.double() if _is_float(a) else a for a in nb], **kwargs))
+                for nb in _ulp_neighbours(case.args, seed)
+            )
+        )
+        if nearby
+        else None,
+        ref_devices=ref_devices,
     )
 
 
-def _determinism(candidate, reference, case: Case, pre, kwargs, device, slack, seed, runs: int) -> str:
+def _determinism(candidate, reference, case: Case, pre, kwargs, device, slack, seed, runs: int, ref_devices=None) -> str:
     """Same inputs, repeated runs. Outputs that differ are a warning while every one of them is
     accurate (additions in no fixed order round differently each time), a failure if any is wrong."""
     args = _to(case.args, device)
@@ -583,23 +619,35 @@ def _determinism(candidate, reference, case: Case, pre, kwargs, device, slack, s
     differ = f"outputs differ across {runs} identical runs ({case.describe()})"
     gold, ref_out = pre if pre is not None else (_golden(reference, case, kwargs), reference(*args, **kwargs))
     for out in outs:
-        cmp = _compare(out, ref_out, gold, reference, case, kwargs, device, slack, seed)
+        cmp = _compare(out, ref_out, gold, reference, case, kwargs, device, slack, seed, ref_devices)
         if not cmp.ok:
             return f"FAIL: {differ}, and not all are right: {cmp.reason}"
     return f"WARN: {differ}, each accurate"
 
 
-def _run_case(candidate, reference, case: Case, kwargs, device, slack, seed=0, pre=None) -> CaseResult | None:
+def _run_case(
+    candidate, reference, case: Case, kwargs, device, slack, seed=0, pre=None, ref_devices=None, nearby=True
+) -> CaseResult | None:
     """Check the forward pass on one case. None means the reference itself can't run it.
 
-    pre: (golden, reference output) from prepare(); computed here if not given."""
+    pre: (golden, reference output) from prepare(), and ref_devices its devices; computed here if not given.
+    nearby: see _compare."""
     label = case.describe()
+    held = None
     if pre is not None:
         gold, ref_out = pre
     else:
         try:
             gold = _golden(reference, case, kwargs)
             ref_out = reference(*_to(case.args, device), **kwargs)
+            # A copy on the CPU, made before the candidate runs. On a GPU the candidate's output is
+            # allocated next to it, so a kernel that writes past its own output can change it (Sakana
+            # L2:6062 does): the reference then looks inaccurate, and the allowed error grows with that.
+            ref_devices = _devices(ref_out)
+            # Held until the candidate has run: freed now, its memory would be the block torch.empty()
+            # gives the candidate, and one that writes nothing would return the right answer.
+            held = ref_out
+            ref_out = _to_cpu(_clone_out(ref_out) if torch.device(device).type == "cpu" else ref_out)
         except Exception:
             return None
 
@@ -612,9 +660,10 @@ def _run_case(candidate, reference, case: Case, kwargs, device, slack, seed=0, p
         out = candidate(*args, **kwargs)
     except Exception as e:
         return result(False, f"crashed: {type(e).__name__}: {e}"[:300])
+    del held
     if _mutated(before, args):
         return result(False, "modified its input tensors in place")
-    cmp = _compare(out, ref_out, gold, reference, case, kwargs, device, slack, seed)
+    cmp = _compare(out, ref_out, gold, reference, case, kwargs, device, slack, seed, ref_devices, nearby)
     r = result(cmp.ok, cmp.reason, cmp.cand_error, cmp.ref_error)
     r.not_judged, r.widened = cmp.not_judged, cmp.widened
     return r
@@ -659,13 +708,13 @@ def _run_grad_case(candidate, reference, case: Case, kwargs, device, slack, seed
         gold,
         slack,
         perturbed_gold=lambda: _forward_backward(reference, _nudged(case.args, seed), kwargs, gouts_cpu)[1],
-        neighbours=lambda: [
+        neighbours=lambda: (
             (
                 _forward_backward(reference, _to(nb, device), kwargs, typed)[1],
                 _forward_backward(reference, [a.double() if _is_float(a) else a for a in nb], kwargs, gouts_cpu)[1],
             )
             for nb in _ulp_neighbours(case.args, seed)
-        ],
+        ),
     )
     reason = ("grad " + cmp.reason) if cmp.reason else ""
     return CaseResult(

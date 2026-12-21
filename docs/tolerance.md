@@ -177,6 +177,8 @@ Only when an output would fail:
 
 The report counts such cases on a `badly conditioned:` line, and a failing reason says "on nearby inputs". A reference that stays within a few ulps, the normal case, is never affected.
 
+For a problem with its own input distribution (a KernelBench task), every case is another draw of the same inputs, and each rerun is 8 float64 runs on the CPU. There, once 2 cases have failed, later ones are judged by the plain rule alone. The verdict is settled by then; only the count of failing cases can come out higher.
+
 What it gives up: across seeds 0-2 with `--grad`, 3 individual planted-bug cases flipped from fail to pass. Every planted kernel still fails overall. In all three the reference itself was 10% to 63% off, and the old failures were 1.1x to 1.5x over the threshold. That's the same coin flip that produced the false alarms, landing the other way:
 
 - `rmsnorm_eps_outside_sqrt` grad fp32 (3, 1)
@@ -197,6 +199,7 @@ These are correct in exact math but measurably less accurate than PyTorch. kassa
 
 - **Softmax with the max subtracted under autograd** (`x - x.amax(-1, keepdim=True)` without `.detach()`). Softmax doesn't depend on the max, so its true gradient through the max is 0. Autograd sends `-sum(dz)` (0 plus rounding) to the argmax element instead. On fp32 rows of 4097 that's an error of 1.7e-5, 150x PyTorch's. A planted bug produces errors of the same size (1.35e-5), so no tolerance can accept one without the other. Fix: `.detach()` the max, which is exact.
 - **`torch.compile`d DyT, d(alpha)**: a 256k-term sum where the compiled reduction order gives 1.8e-5, against 5.7e-7 for eager.
+- **Matmul with a plain running sum over a very long inner dimension** (Sakana's level 1 task 6, K = 131,072, seen 2026-12-19): 1.1-1.6e-5 in fp32 where PyTorch on a T4 is at 2-3e-6. Correct code, with five correct digits. PyTorch's own CPU matmul on a Mac is at 1.0-1.3e-5 on such inputs, so this verdict depends on how good the reference is on the device. It is the same size as the planted softmax bug above, so the floor stays. The Sakana study counts these apart from wrong answers.
 - **`torch.compile`d LayerNorm on CPU, inputs above ~1.8e19**: Inductor's Welford loses the answer once x² overflows fp32 (NaN or 0), where eager is still accurate. Compiled RMSNorm's dx does the same on a row with Σx² just under the fp32 max (`findings/pytorch-inductor-layer_norm-large-input.md`).
 - **`torch.compile`d DyT on CUDA, d(gamma) on inputs around 1e-37**: Triton-generated `tanh` returns 0 for subnormal inputs, so terms of the d(gamma) sum vanish (2-7% error). Liger's DyT kernel has the identical error (`findings/liger-dyt-grad-tiny.md`).
 

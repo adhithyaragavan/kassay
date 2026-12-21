@@ -1,0 +1,39 @@
+# Publishing a GitHub release puts that version on PyPI. No token is stored: PyPI trusts this workflow
+# (owner adhithyaragavan, repository kassay, workflow publish.yml, environment pypi).
+name: publish
+on:
+  release:
+    types: [published]
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - run: pip install build twine
+      - name: The tag is the package's version
+        env:
+          TAG: ${{ github.event.release.tag_name }}
+        run: grep -qxF "__version__ = \"${TAG#v}\"" src/kassay/__init__.py
+      - run: python tests/package_check.py --out dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist
+          path: dist/
+          if-no-files-found: error
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    environment: pypi
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist
+          path: dist/
+      - uses: pypa/gh-action-pypi-publish@release/v1

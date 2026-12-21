@@ -12,8 +12,27 @@
   Python, torch and CUDA versions as the one that runs the study. `run --build-cache DIR` then loads
   them; each row's `repro.kernelbench.build` says whether its kernel was `prebuilt` or built from
   `source`.
-- The full sample (every task of levels 1-2, 189 tasks, 378 rows) comes from the same command without
+- `full_sample.json`: every task of levels 1-2, 189 tasks, 378 rows, from the same command without
   `--tasks-per-level`.
+
+- `results/full_l1.jsonl`, `full_l2.jsonl`: the rows of `full_sample.json` judged so far. `run
+  --results` on a copy carries on from there, and judges again the rows the machine failed, and the
+  timeouts if `--timeout` is longer.
+
+A few tasks have outputs of gigabytes, and kassay holds each case's float64 answer in memory: those
+get 2 to 7 cases instead of 8 (4 GB of answers at most, but at least 2 cases). Level 1 task 11 and level 2 task 34 (answers of 13 and 9 GB) are left
+out on a machine with less than 128 and 96 GB (`NEEDS_GB`). Level 2 task 3 gets 2 cases (`CASES`): its answer is 1 GB, but
+its reference needs 16 GB on the way. A judge that leaves the machine less than 1.5 GB is stopped, and its row is judged again
+by the next `run`.
+
+- `summary.md` is generated:
+  `sakana.py summary --results results/full_l1.jsonl results/full_l2.jsonl --triage triage.json --sample full_sample.json --out summary.md`
+  (from this folder). `triage.json` has the cause of every row that didn't pass, read in its source, and whether it was
+  `confirmed` on a GPU without kassay (`findings/repro/sakana_level1_full.py`, `sakana_level2_full.py`).
+
+Without `--triage`, `summary` splits failing kernels in three: wrong answers, right values in the wrong shape, and kernels less accurate than PyTorch with
+every listed error under 1e-2, the loosest check Sakana used. The second kind is usually rounding
+(a plain float32 sum over 131,072 terms, say), so read the source before calling one a bug.
 
 Kernels that pass `x.type()` to an `AT_DISPATCH_*` macro (666 of the 14,210 archive-"correct" ones)
 don't compile with current torch, which wants a `ScalarType`. `sakana.py` changes that argument to

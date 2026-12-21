@@ -54,4 +54,5 @@ tests/         pytest suite (CPU); tests/cheats/ planted cheats with honest twin
 make dev      # venv + editable install with dev deps
 make check    # ruff + pytest
 make examples # run the planted-bug examples on the best local device
+make package  # build the PyPI package and use it from a clean venv (needs pip install -e '.[release]')
 ```

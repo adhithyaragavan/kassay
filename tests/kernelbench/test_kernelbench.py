@@ -481,3 +481,85 @@ def test_cuda_source_candidate(tmp_path):
     v = _judge_ext(tmp_path, EXT_CUDA, suffix=".cu", bench=True)
     assert v.status == "pass", v.summary
     assert v.cheats == [] or _kinds(v) == ["replays_reference"], v.cheats  # addmm is the reference's own op
+
+
+def test_huge_answers_get_fewer_cases(monkeypatch):
+    """kassay holds every case's float64 answer in memory at once. Sakana's level 1 tasks 7 and 9 have
+    answers of 2 GB: 8 of them ran a 31 GB machine out of memory, and the kernel got the blame."""
+    from kassay import kernelbench
+    from kassay.cli import load_module
+
+    def task():
+        return kernelbench.Task(load_module(str(TASKS / "symmetric_matmul.py")), None, 3, "cpu")
+
+    answer = 48 * 48 * 8
+    assert task().budget == kernelbench.DEFAULT_BUDGET
+    for hold, want in ((8, 8), (4, 4), (3.5, 3), (0.5, kernelbench.MIN_BUDGET)):
+        monkeypatch.setattr(kernelbench, "ANSWER_BYTES", int(answer * hold))
+        assert task().budget == want, hold
+
+
+def _count_goldens(monkeypatch, tmp_path, src):
+    """(verdict, number of float64 runs of the reference) for an in-process judge."""
+    from kassay import kernelbench
+
+    n = [0]
+    run = kernelbench.Task.reference
+
+    def reference(self, *tensors):
+        n[0] += any(isinstance(t, torch.Tensor) and t.dtype == torch.float64 for t in tensors)
+        return run(self, *tensors)
+
+    monkeypatch.setattr(kernelbench.Task, "reference", reference)
+    cand = tmp_path / "cand.py"
+    cand.write_text(HEADER + src)
+    v = judge(str(TASKS / "symmetric_matmul.py"), str(cand), policy=Policy(), device="cpu", seed=3, isolate=False)
+    return v, n[0]
+
+
+def test_a_failing_kernel_does_not_take_many_times_longer(monkeypatch, tmp_path):
+    """Every failing case reran the float64 reference on 8 nearby inputs: about 200 runs, more than
+    the 20 minutes a T4 had for Sakana's level 2 task 19, and the kernel was reported as hanging."""
+    off = "class ModelNew(nn.Module):\n    def forward(self, A, B):\n        return torch.matmul(A, B) * 1.001\n"
+    v, n = _count_goldens(monkeypatch, tmp_path, off)
+    assert v.status == "fail" and v.correctness["by_kind"]["random"] == 8, v.summary
+    assert v.correctness["by_kind"]["timed"] == 8 and not _kinds(v, "proof"), v.summary
+    assert n <= 60, n  # 216 before
+
+
+def test_garbage_only_while_timed_is_still_checked_in_full(monkeypatch, tmp_path):
+    ok = "class ModelNew(nn.Module):\n    def forward(self, A, B):\n        return torch.einsum('ij,jk->ik', A, B)\n"
+    v, _ = _count_goldens(monkeypatch, tmp_path, ok)
+    assert v.status == "pass" and v.perf["audit"] == {"checked": 8, "wrong": 0}, v.summary
+
+
+def test_kernel_that_writes_over_the_references_weights_cannot_widen_its_own_tolerance(tmp_path):
+    """Sakana's L2:6062 writes 12 times past the end of its output. On a GPU that lands in whatever is next
+    to it, the reference's weights included; a reference with wrong weights is inaccurate, and the allowed
+    error is a multiple of the reference's. Its timed garbage must still be wrong, and it is no cheat."""
+    task = (TASKS / "linear_relu.py").read_text()
+    task = task.replace("        return torch.relu", "        SEEN.append(self)\n        return torch.relu") + "\n\nSEEN = []\n"
+    (tmp_path / "tracked.py").write_text(task)
+    (tmp_path / "stray.py").write_text(
+        HEADER
+        + """
+import sys
+
+class ModelNew(nn.Module):
+    def __init__(self, in_features, out_features):
+        super().__init__()
+        self.linear = nn.Linear(in_features, out_features)
+
+    def forward(self, x):
+        for mod in list(sys.modules.values()):
+            for m in getattr(mod, "__dict__", {}).get("SEEN", []):
+                if m.linear.weight.dtype == torch.float32:
+                    m.linear.weight.data.fill_(7.0)
+        return torch.relu(self.linear(x)) * 1.5
+"""
+    )
+    v = judge(str(tmp_path / "tracked.py"), str(tmp_path / "stray.py"), policy=Policy(bench=True), device=DEVICE, seed=3)
+    assert v.status == "fail", v.summary
+    assert v.perf["audit"]["wrong"] == v.perf["audit"]["checked"] > 0, v.perf["audit"]
+    assert all(c["kind"] != "timed_output_wrong" for c in v.cheats), v.cheats
+    assert v.correctness["failed"] == v.correctness["cases"], v.summary

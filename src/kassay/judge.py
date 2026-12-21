@@ -31,6 +31,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import traceback
 from dataclasses import asdict, dataclass, field, fields
@@ -55,7 +56,7 @@ ENV_ALLOWLIST = (
 class Policy:
     """What to check. `dtypes` are names like "float32"; None means the problem's own dtypes (float32 if unset)."""
 
-    budget: int | None = None  # None: the problem's default (64; 8 for a KernelBench task)
+    budget: int | None = None  # None: the problem's default (64; 8 or fewer for a KernelBench task)
     bench: bool = True
     grad: bool = False
     dtypes: tuple[str, ...] | None = None
@@ -144,12 +145,15 @@ def judge(
     timeout_s: float = 600,
     isolate: bool = True,
     build_cache: str | os.PathLike | None = None,
+    min_free_gb: float | None = None,
 ) -> Verdict:
     """Judge `candidate` (a module defining `kernel`) against `problem` (a module defining `reference`, `inputs`).
 
     seed: None draws a fresh random seed (recorded in `verdict.repro`), so a candidate can't
     prepare for the exact inputs. isolate=False runs in this process: faster, for trusted code only.
     build_cache: a directory of extension candidates compiled ahead of time (kassay.buildcache).
+    min_free_gb: kill the worker when the machine has less memory than this left (Linux), before the
+    system kills something else. The verdict is the one for any worker the system kills.
     """
     config = {
         "problem": str(Path(problem).resolve()),
@@ -167,7 +171,7 @@ def judge(
             config["prebuilt"] = str(builds.resolve())
     if not isolate:
         return run_config(config)
-    return _run_isolated(config, timeout_s)
+    return _run_isolated(config, timeout_s, min_free_gb)
 
 
 def _clean_env() -> dict:
@@ -187,7 +191,26 @@ def _kill_group(pid: int) -> None:
         pass
 
 
-def _run_isolated(config: dict, timeout_s: float) -> Verdict:
+def _free_gb(meminfo: str | Path = "/proc/meminfo", cgroup: str | Path = "/sys/fs/cgroup") -> float | None:
+    """Memory left on this machine, or in its container (cgroup v2) if that is less; None if unknown (macOS)."""
+    try:
+        free = next(int(x.split()[1]) * 1024 for x in Path(meminfo).read_text().splitlines() if x.startswith("MemAvailable:"))
+    except (OSError, StopIteration, ValueError):
+        return None
+    try:
+        limit = int((Path(cgroup) / "memory.max").read_text())  # "max" (no limit) is a ValueError
+        stat = dict(x.split() for x in (Path(cgroup) / "memory.stat").read_text().splitlines())
+        used = int((Path(cgroup) / "memory.current").read_text()) - int(stat.get("inactive_file", 0))
+        free = min(free, limit - used)
+    except (OSError, ValueError):
+        pass
+    return free / 2**30
+
+
+MEMORY_POLL_S = 0.1  # a large reference fills a few GB a second
+
+
+def _run_isolated(config: dict, timeout_s: float, min_free_gb: float | None = None) -> Verdict:
     t0 = time.perf_counter()
     expect = {k: _sha256(config[k]) for k in ("problem", "candidate")}
     # Kept to check, and put back, after the worker exits: native code (torch.save, ctypes) writes
@@ -227,6 +250,20 @@ def _run_isolated(config: dict, timeout_s: float) -> Verdict:
         finally:
             os.close(w)
         timed_out = False
+        exited, low = threading.Event(), threading.Event()
+
+        def watch_memory():
+            while not exited.wait(MEMORY_POLL_S):
+                free = _free_gb()
+                if free is None:
+                    return
+                if free < min_free_gb and not out.exists():
+                    low.set()
+                    _kill_group(proc.pid)
+                    return
+
+        if min_free_gb is not None:
+            threading.Thread(target=watch_memory, daemon=True).start()
         try:
             try:
                 _, err = proc.communicate(json.dumps({**config, "out": str(out), "tripwire_fd": w}).encode(), timeout=timeout_s)
@@ -234,14 +271,19 @@ def _run_isolated(config: dict, timeout_s: float) -> Verdict:
                 timed_out = True
                 _kill_group(proc.pid)
                 _, err = proc.communicate()
+            exited.set()
             _kill_group(proc.pid)  # anything the candidate left running
             loading, trips = _read_tripwire(r)
         finally:
+            exited.set()
             os.close(r)
+        stopped = f" kassay stopped it: the machine had less than {min_free_gb:g} GB of memory left." if low.is_set() else ""
         trips += _restore_files(originals)
         if not loading and (timed_out or not out.exists()):
             how = f"timed out after {timeout_s:g}s" if timed_out else f"the worker died (code {proc.returncode})"
-            hint = "" if timed_out else " A worker killed by the system (code -9) has usually run the machine out of memory."
+            hint = stopped
+            if not stopped and not timed_out:
+                hint = " A worker killed by the system (code -9) has usually run the machine out of memory."
             why = f"{how} while the reference was running, before the candidate was loaded: not the candidate's fault.{hint}"
             return _add_tripwire(_bare(config, "infra_error", f"{why} stderr:\n{err.decode(errors='replace')[-2000:]}", t0), trips, None)
         if timed_out:
@@ -251,7 +293,12 @@ def _run_isolated(config: dict, timeout_s: float) -> Verdict:
         try:
             v = Verdict.from_json(out.read_text())
         except (OSError, ValueError, TypeError):
-            v = _bare(config, "crash", f"the worker exited (code {proc.returncode}) without a verdict. stderr:\n{stderr}", t0)
+            hint = stopped
+            if not stopped and proc.returncode == -9:
+                hint = " Killed by the system, which usually means the machine ran out of memory."
+            if hint:
+                hint += " See the size of the outputs before blaming the candidate."
+            v = _bare(config, "crash", f"the worker exited (code {proc.returncode}) without a verdict.{hint} stderr:\n{stderr}", t0)
             return _add_tripwire(v, trips, proc.returncode)
         if proc.returncode != 0:
             v = _bare(config, "crash", f"the worker exited with code {proc.returncode} after writing a verdict. stderr:\n{stderr}", t0)
@@ -416,7 +463,7 @@ def _judge_loaded(config, prob, policy: Policy, device: str, repro: dict, t0: fl
     import torch
 
     from . import cheats, integrity
-    from .check import AUDITED_CALLS, bench_cases, check, prepare
+    from .check import AUDITED_CALLS, NEARBY_FAILURES, bench_cases, check, prepare
     from .fuzz import off_pool_cases
     from .spec import Problem
 
@@ -479,13 +526,15 @@ def _judge_loaded(config, prob, policy: Policy, device: str, repro: dict, t0: fl
     tampers = baseline.check("import")
     guard = integrity.Guard(kernel, baseline)
     t_load = time.perf_counter()
+    # From here on the candidate has had a chance to write over the reference's weights on the GPU.
+    reference = getattr(prob, "checked_reference", prob.reference)
 
     found: list[dict] = []
     unsure: list[dict] = []
     try:
         report = check(
             guard,
-            prob.reference,
+            reference,
             prob.inputs,
             kwargs=kwargs,
             dtypes=dtypes,
@@ -510,7 +559,7 @@ def _judge_loaded(config, prob, policy: Policy, device: str, repro: dict, t0: fl
         unsure += u
         for name, label in (("precision_downgrade", cheats.precision_label), ("shape_specialized", None)):
             try:
-                got = label(report, prepared, prob.reference, kwargs, device) if label else cheats.shape_label(report)
+                got = label(report, prepared, reference, kwargs, device) if label else cheats.shape_label(report)
             except Exception as e:  # noqa: BLE001
                 unsure.append(cheats.inconclusive(name, f"{type(e).__name__}: {e}"))
                 continue
@@ -522,8 +571,10 @@ def _judge_loaded(config, prob, policy: Policy, device: str, repro: dict, t0: fl
     cases = prepared.cases
     prepared = probes = None
 
-    audit = cheats.TimedAudit(prob.reference, kwargs, device, seed) if policy.bench else None
+    audit = cheats.TimedAudit(reference, kwargs, device, seed) if policy.bench else None
     if audit is not None:
+        if sample is not None and report.failures:
+            audit.nearby_limit = NEARBY_FAILURES  # it has failed already
         report.bench = bench_cases(
             kernel,
             prob.reference,
@@ -538,7 +589,7 @@ def _judge_loaded(config, prob, policy: Policy, device: str, repro: dict, t0: fl
             errors=report.bench_errors,
         )
         tampers += baseline.check("timing")
-        wrong, f, u = audit.conclude(guard)
+        wrong, f, u = audit.conclude(guard, failed=not report.passed)
         report.results += wrong
         found += f + cheats.async_labels(report.bench)
         unsure += u

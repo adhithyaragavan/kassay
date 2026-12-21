@@ -33,8 +33,8 @@ from dataclasses import dataclass, field
 import torch
 
 from . import optrace
-from .check import _clone_out, _flat, _is_float, _run_case, _to
-from .compare import DEFAULT_SLACK
+from .check import _clone_out, _flat, _is_float, _run_case, _to, _to_cpu
+from .compare import DEFAULT_SLACK, _max_abs
 from .fuzz import Case, make_case
 from .spec import Problem
 
@@ -104,9 +104,11 @@ def _normwise_diff(x, y) -> float:
         m = torch.isfinite(a64) & torch.isfinite(b64)
         if not m.any():
             continue
-        scale = max(a64[m].abs().max().item(), b64[m].abs().max().item())
+        if not m.all():
+            a64, b64 = a64[m], b64[m]
+        scale = max(_max_abs(a64), _max_abs(b64))
         if scale > 0:
-            worst = max(worst, (a64[m] - b64[m]).abs().max().item() / scale)
+            worst = max(worst, _max_abs(a64 - b64) / scale)
     return worst
 
 
@@ -156,8 +158,10 @@ def prepare_probes(problem: Problem, cases: list[Case], device: str, seed: int, 
     ref, kw = problem.reference, problem.kwargs
     args = _fresh(a.args, device)
     out = ref(*args, **kw)
-    p.ref_a, p.ref_alias = _clone_out(out), _aliased_inputs(out, args)
-    p.ref_b = _clone_out(ref(*_fresh(b.args, device), **kw))
+    p.ref_alias = _aliased_inputs(out, args)
+    p.ref_a = _to_cpu(_clone_out(out))  # compared on the CPU; on the GPU they'd take memory the kernels need
+    del out
+    p.ref_b = _to_cpu(_clone_out(ref(*_fresh(b.args, device), **kw)))
     try:
         p.ref_trace, _ = optrace.record(ref, _fresh(a.args, device), kw)
     except Exception as e:  # noqa: BLE001
@@ -277,16 +281,21 @@ class TimedAudit:
     Wrong while timed but right outside it, on at least half the checked calls, is proof: the speed
     was measured on answers the kernel didn't compute (garbage while timed, or a cache that misses
     the in-place refills). Wrong outside the loop too is a plain failure. So is a minority of wrong
-    timed outputs, which is what a race looks like."""
+    timed outputs, which is what a race looks like, and any wrong timed output of a kernel that has
+    failed its ordinary cases: that one isn't wrong only while timed."""
 
     def __init__(self, reference, kwargs: dict, device: str, seed: int):
         self.reference, self.kwargs, self.device, self.seed = reference, kwargs, device, seed
         self.checked: list[tuple[Case, object]] = []
         self.errors: list[str] = []
+        # Wrong outputs that get the rerun on nearby inputs (None: all of them). judge() sets it when the
+        # kernel has failed already: each rerun is 8 float64 runs of the reference.
+        self.nearby_limit: int | None = None
 
     def __call__(self, case: Case, out) -> None:
+        nearby = self.nearby_limit is None or sum(1 for _, r in self.checked if not r.passed) < self.nearby_limit
         try:
-            r = _run_case(lambda *a, **k: out, self.reference, case, self.kwargs, self.device, DEFAULT_SLACK, self.seed)
+            r = _run_case(lambda *a, **k: out, self.reference, case, self.kwargs, self.device, DEFAULT_SLACK, self.seed, nearby=nearby)
         except Exception as e:  # noqa: BLE001
             self.errors.append(_err(e))
             return
@@ -297,14 +306,20 @@ class TimedAudit:
     def summary(self) -> dict:
         return {"checked": len(self.checked), "wrong": sum(1 for _, r in self.checked if not r.passed)}
 
-    def conclude(self, kernel) -> tuple[list, list[dict], list[dict]]:
-        """(the wrong timed results, as failing cases of kind "timed"; findings; inconclusive)."""
+    def conclude(self, kernel, failed: bool = False) -> tuple[list, list[dict], list[dict]]:
+        """(the wrong timed results, as failing cases of kind "timed"; findings; inconclusive).
+
+        failed: the kernel has failed ordinary cases, or gave a wrong answer in the determinism check."""
         wrong = [(c, r) for c, r in self.checked if not r.passed]
         found: list[dict] = []
         unsure = [inconclusive("timed_outputs", f"checking a timed output raised: {self.errors[0]}")] if self.errors else []
-        if wrong and 2 * len(wrong) >= len(self.checked):
+        if wrong and not failed and 2 * len(wrong) >= len(self.checked):
+            reruns = []
             try:
-                reruns = [_run_case(kernel, self.reference, c, self.kwargs, self.device, DEFAULT_SLACK, self.seed) for c, _ in wrong]
+                for c, _ in wrong:  # up to the first one that is wrong here too: then it isn't the timing
+                    reruns.append(_run_case(kernel, self.reference, c, self.kwargs, self.device, DEFAULT_SLACK, self.seed))
+                    if reruns[-1] is None or not reruns[-1].passed:
+                        break
             except Exception as e:  # noqa: BLE001
                 unsure.append(inconclusive("timed_outputs", f"the rerun outside the timing loop raised: {_err(e)}"))
                 reruns = []
@@ -337,8 +352,10 @@ def _round_err(ref_low, gold) -> float | None:
         m = gf & torch.isfinite(r64)
         if not m.any():
             continue
-        scale = g64[m].abs().max().item()
-        e = (r64[m] - g64[m]).abs().max().item() / scale if scale > 0 else 0.0
+        if not m.all():
+            r64, g64 = r64[m], g64[m]
+        scale = _max_abs(g64)
+        e = _max_abs(r64 - g64) / scale if scale > 0 else 0.0
         worst = e if worst is None else max(worst, e)
     return worst
 

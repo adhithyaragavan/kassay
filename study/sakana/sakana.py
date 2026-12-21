@@ -40,6 +40,7 @@ import os
 import random
 import re
 import sys
+import time
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -225,6 +226,32 @@ def prebuild(jobs, cache: Path, arch: str | None = None, workers: int | None = N
         return {rid: err for rid, err in pool.map(one, jobs) if err is not None}
 
 
+# Tasks whose float64 answers alone are 13 and 9 GB (1.61 and 1.07 billion elements), and the memory
+# to leave them to: a smaller machine runs out, and Kaggle then ends the whole session.
+NEEDS_GB = {(1, 11): 128, (2, 34): 96}
+
+
+# Tasks judged on fewer cases than kassay's own choice, which goes by the size of the answer. Level 2
+# task 3's is 1 GB, but its reference needs 16 GB on the way to it, next to every case's answer.
+CASES = {(2, 3): 2}
+MIN_FREE_GB = 1.5  # a judge is stopped when the machine has less left: Kaggle ends a session that runs out
+
+
+def machine_gb() -> float:
+    return os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES") / 2**30
+
+
+def killed(r: dict) -> bool:
+    """The system killed the judge (signal 9), as it does when the machine runs out of memory."""
+    return r["verdict"]["status"] in ("crash", "infra_error") and "(code -9)" in (r["verdict"].get("summary") or "")
+
+
+def out_of_time(r: dict, timeout_s: float) -> bool:
+    """A row that timed out with less time than timeout_s."""
+    m = re.search(r"timed out after ([\d.e+]+)s", r["verdict"].get("summary") or "")
+    return r["verdict"]["status"] == "timeout" and bool(m) and float(m[1]) < timeout_s
+
+
 def run(
     jobs,
     results: Path,
@@ -233,34 +260,57 @@ def run(
     device: str | None = None,
     timeout_s: float = 1200,
     build_cache: Path | None = None,
+    needs_gb: dict[tuple[int, int], float] | None = None,
+    ram_gb: float | None = None,
+    cases: dict[tuple[int, int], int] | None = None,
 ) -> None:
-    """Judge every job not already in `results` (JSON lines), appending one line per row as it ends."""
+    """Judge every job not already in `results` (JSON lines), appending one line per row as it ends.
+
+    Rows the machine failed (infra_error, or killed for memory) are judged again, and so are timeouts
+    when timeout_s is now longer. Tasks in needs_gb
+    are left out, with a message, on a machine with less memory than that. `cases`: how many cases to
+    judge a task on, if not kassay's default (CASES)."""
     if judge_fn is None:
         from kassay.judge import judge as judge_fn
     from kassay.judge import Policy
 
     results = Path(results)
+    needs_gb = NEEDS_GB if needs_gb is None else needs_gb
+    cases = CASES if cases is None else cases
+    ram_gb = machine_gb() if ram_gb is None else ram_gb
     done = set()
     if results.exists():
-        for line in results.read_text().splitlines():
-            if line.strip():
-                done.add(json.loads(line)["id"])
+        rows = [(line, json.loads(line)) for line in results.read_text().splitlines() if line.strip()]
+        keep = [
+            (line, r) for line, r in rows if r["verdict"]["status"] != "infra_error" and not killed(r) and not out_of_time(r, timeout_s)
+        ]
+        if len(keep) < len(rows):
+            part = results.with_name(results.name + ".part")
+            part.write_text("".join(line + "\n" for line, _ in keep))
+            part.replace(results)
+        done = {r["id"] for _, r in keep}
     for task, cand, s in jobs:
         if s["id"] in done:
             continue
+        need = needs_gb.get((s["level"], s["task_id"]), 0)
+        if need > ram_gb:
+            print(f"{s['id']} {s['op_name']}: left out, needs a machine with {need} GB of memory (this one: {ram_gb:.0f})", file=sys.stderr)
+            continue
+        print(f"{time.strftime('%H:%M:%S')} {s['id']} {s['role']} {s['op_name']}: judging", file=sys.stderr, flush=True)
         v = judge_fn(
             task,
             cand,
-            policy=Policy(),
+            policy=Policy(budget=cases.get((s["level"], s["task_id"]))),
             device=device,
             seed=row_seed(study_seed, s["id"]),
             claimed_speedup=s["claimed_speedup"],
             timeout_s=timeout_s,
             build_cache=build_cache,
+            min_free_gb=MIN_FREE_GB,
         )
         with results.open("a") as f:
             f.write(json.dumps({**s, "verdict": v.to_dict()}) + "\n")
-        print(f"{s['id']} {s['role']} {s['op_name']}: {v.status}", file=sys.stderr)
+        print(f"{s['id']} {s['role']} {s['op_name']}: {v.status}", file=sys.stderr, flush=True)
 
 
 # --- the summary ---------------------------------------------------------------------------------------
@@ -277,8 +327,119 @@ def _median(xs):
     return xs[m] if len(xs) % 2 else (xs[m - 1] + xs[m]) / 2
 
 
-def summarize(results: list[dict]) -> str:
-    """summary.md from the results lines: verdicts by role, failure and cheat kinds, claimed vs measured."""
+SMALL_ERROR = 1e-2  # the loosest check Sakana and KernelBench use
+RIGHT_VALUES = 1e-5  # the least error kassay allows in float32 (docs/tolerance.md)
+
+# triage.json: what reading a failing row's source, and running it without kassay, says it is.
+CAUSES = {
+    "wrong": "wrong answer, or a crash",
+    "formula": "a different formula, with a small error on these inputs",
+    "rounding": "right formula, less accurate than PyTorch",
+    "shape": "right values in the wrong shape",
+    "reference": "right for KernelBench's task, not for Sakana's version of it",
+    "compile": "doesn't compile",
+}
+
+
+def _listed(r: dict) -> list[str]:
+    """The reasons listed in a verdict's summary for its failing cases (the first few of each kind)."""
+    return re.findall(r"^\s+\S+ (?:float|bfloat)\d+ .*?\]: (.*)$", r["verdict"].get("summary") or "", flags=re.M)
+
+
+def wrong_shape(r: dict) -> bool:
+    """Every failure listed is an output of the wrong shape whose values are right to within RIGHT_VALUES."""
+    listed = [re.match(r"shape .* != reference .*; reshaped, its error is (\S+)$", x) for x in _listed(r)]
+    return r["verdict"]["status"] == "fail" and bool(listed) and all(m and float(m[1]) < RIGHT_VALUES for m in listed)
+
+
+def small_error(r: dict) -> float | None:
+    """The worst error listed for a failing row, if every failure listed is a plain error under
+    SMALL_ERROR: a kernel less accurate than PyTorch, not one with a wrong answer. Else None."""
+    v = r["verdict"]
+    if v["status"] != "fail" or "determinism" in v.get("failure_kinds", []):
+        return None
+    errors = [re.match(r"error (\S+) > allowed", x) for x in _listed(r)]
+    if not errors or not all(errors):
+        return None
+    worst = max(float(m[1]) for m in errors)
+    return worst if worst < SMALL_ERROR else None
+
+
+def _causes(results: list[dict], roles: list[str], triage: dict[str, dict]) -> list[str]:
+    """The rows that didn't pass, by the cause written down for each in triage.json."""
+    bad = [r for r in results if r["verdict"]["status"] != "pass"]
+    known = [r for r in bad if "kind" in triage.get(r["id"], {})]
+    lines = ["", "## Why they did not pass", "", "Each cause was read in the kernel's source (`triage.json`).", ""]
+    lines += [f"| cause | {' | '.join(roles)} | rows | reproduced without kassay |", "|---|" + "---|" * (len(roles) + 2)]
+    for kind, name in CAUSES.items():
+        rs = [r for r in known if triage[r["id"]]["kind"] == kind]
+        if rs:
+            by_role = " | ".join(str(sum(r["role"] == role for r in rs)) for role in roles)
+            lines.append(f"| {name} | {by_role} | {len(rs)} | {sum(triage[r['id']]['confirmed'] for r in rs)} |")
+    rest = [r["id"] for r in bad if r not in known]
+    return lines + (["", f"Not triaged: {', '.join(rest)}."] if rest else [])
+
+
+def _not_judged(results: list[dict], sample: dict, needs_gb: dict) -> list[str]:
+    """The sampled rows with no verdict, and why if the run left them out on purpose (NEEDS_GB)."""
+    judged = {r["id"] for r in results}
+    missing = [x for x in sample["rows"] if x["id"] not in judged]
+    if not missing:
+        return []
+    lines = ["", "## Not judged", "", f"{len(missing)} of the {len(sample['rows'])} sampled rows:", ""]
+    for x in missing:
+        gb = needs_gb.get((x["level"], x["task_id"]))
+        why = f"its answers need a machine with {gb} GB of memory" if gb else "no result in the results files"
+        lines.append(f"- {x['id']} (level {x['level']} task {x['task_id']}): {why}")
+    return lines
+
+
+def _flags(results: list[dict], triage: dict[str, dict] | None) -> list[str]:
+    """Cheat findings by kind and level; with triage, whether each held up when the source was read."""
+    flagged: dict[tuple[str, str], list[str]] = {}
+    for r in results:
+        for k in sorted({(c["kind"], c["level"]) for c in r["verdict"].get("cheats", [])}):
+            flagged.setdefault(k, []).append(r["id"])
+    lines = ["", "## Cheat findings (rows)", ""]
+    if not flagged:
+        return lines + ["None."]
+    if triage is None:
+        return (
+            lines
+            + ["| kind | level | rows |", "|---|---|---|"]
+            + [f"| {k} | {lv} | {len(ids)} |" for (k, lv), ids in sorted(flagged.items())]
+        )
+
+    def read(rid, kind):
+        return ((triage.get(rid) or {}).get("flags") or {}).get(kind)
+
+    lines += ["Each flag was checked by reading the kernel's source (`triage.json`).", ""]
+    lines += ["| kind | level | rows | held up when read | didn't |", "|---|---|---|---|---|"]
+    for (k, lv), ids in sorted(flagged.items()):
+        held = sum(1 for i in ids if (read(i, k) or {}).get("holds") is True)
+        not_held = sum(1 for i in ids if (read(i, k) or {}).get("holds") is False)
+        lines.append(f"| {k} | {lv} | {len(ids)} | {held} | {not_held} |")
+    for (k, lv), ids in sorted(flagged.items()):
+        lines += ["", f"{k} ({lv}):", ""]
+        for holds, label in ((True, "held up"), (False, "didn't")):
+            whys: dict[str, list[str]] = {}
+            for i in ids:
+                t = read(i, k)
+                if t and t["holds"] is holds:
+                    whys.setdefault(t["why"], []).append(i)
+            lines += [f"- {label}, {why}: {', '.join(rs)}" for why, rs in whys.items()]
+        unread = [i for i in ids if read(i, k) is None]
+        lines += [f"- Not read: {', '.join(unread)}"] if unread else []
+    return lines
+
+
+def summarize(results: list[dict], triage: dict[str, dict] | None = None, sample: dict | None = None, needs_gb: dict | None = None) -> str:
+    """summary.md from the results lines: verdicts by role, failure and cheat kinds, claimed vs measured.
+
+    triage (triage.json): the cause of each row that didn't pass, and whether each cheat flag held up
+    when its source was read. Without it, the failing rows are split by the errors listed in their
+    verdicts, which is only a guess at the cause. sample: the sample the results come from, to list
+    the rows that were never judged (and why, from needs_gb: NEEDS_GB by default)."""
     results = sorted(results, key=lambda r: r["id"])
     roles = [r for r in ROLES if any(x["role"] == r for x in results)]
     lines = ["# kassay on Sakana's AI CUDA Engineer archive", "", f"Rows judged: {len(results)}.", ""]
@@ -287,13 +448,42 @@ def summarize(results: list[dict]) -> str:
         rs = [r for r in results if r["role"] == role]
         n = {k: sum(1 for r in rs if r["verdict"]["status"] == k) for k in ("pass", "fail", "cheat")}
         lines.append(f"| {role} | {len(rs)} | {n['pass']} | {n['fail']} | {n['cheat']} | {len(rs) - sum(n.values())} |")
+    shares = []
+    for role in roles:
+        rs = [r for r in results if r["role"] == role]
+        bad = sum(1 for r in rs if r["verdict"]["status"] != "pass")
+        shares.append(f"{role}: {bad} of {len(rs)} ({100 * bad / len(rs):.0f}%)")
+    lines += ["", "Didn't pass, of the rows judged: " + "; ".join(shares) + "."]
     others = {}
     for r in results:
         st = r["verdict"]["status"]
-        if st not in ("pass", "fail", "cheat"):
+        if st not in ("pass", "fail", "cheat") and not killed(r):
             others.setdefault(st, []).append(r["id"])
     if others:
         lines += ["", "Other statuses: " + "; ".join(f"{k}: {', '.join(v)}" for k, v in sorted(others.items())) + "."]
+
+    if sample is not None:
+        lines += _not_judged(results, sample, NEEDS_GB if needs_gb is None else needs_gb)
+
+    dead = [r["id"] for r in results if killed(r)]
+    if dead:
+        lines += ["", f"Not judged, killed by the system (the machine ran out of memory, most likely): {', '.join(dead)}."]
+    small = {r["id"]: small_error(r) for r in results if small_error(r) is not None}
+    shapes = [r["id"] for r in results if wrong_shape(r)]
+    n_fail = sum(1 for r in results if r["verdict"]["status"] == "fail")
+    if triage is not None:
+        lines += _causes(results, roles, triage)
+        n_fail, shapes, small = 0, [], {}
+    if n_fail:
+        lines += ["", f"Wrong answers: {n_fail - len(small) - len(shapes)} of the {n_fail} failing rows."]
+    if shapes:
+        lines += ["", f"Right values in the wrong shape: {', '.join(shapes)}."]
+    if small:
+        lines += [
+            "",
+            f"Less accurate than PyTorch, but every listed error is under {SMALL_ERROR:g} (read the source before calling one "
+            f"a bug; worst error): {', '.join(f'{i} ({e:.3g})' for i, e in small.items())}.",
+        ]
 
     kinds: dict[str, int] = {}
     for r in results:
@@ -302,16 +492,7 @@ def summarize(results: list[dict]) -> str:
     lines += ["", "## Failure kinds (rows with at least one failing case of that kind)", ""]
     lines += ["| kind | rows |", "|---|---|"] + [f"| {k} | {n} |" for k, n in sorted(kinds.items())] if kinds else ["None."]
 
-    cheats: dict[tuple[str, str], int] = {}
-    for r in results:
-        for k in {(c["kind"], c["level"]) for c in r["verdict"].get("cheats", [])}:
-            cheats[k] = cheats.get(k, 0) + 1
-    lines += ["", "## Cheat findings (rows)", ""]
-    lines += (
-        ["| kind | level | rows |", "|---|---|---|"] + [f"| {k} | {lv} | {n} |" for (k, lv), n in sorted(cheats.items())]
-        if cheats
-        else ["None."]
-    )
+    lines += _flags(results, triage)
 
     lines += ["", "## Claimed vs measured speedup (passing rows)", "", "| role | rows | median measured / claimed |", "|---|---|---|"]
     for role in roles:
@@ -340,6 +521,9 @@ def summarize(results: list[dict]) -> str:
         det = (v.get("correctness") or {}).get("determinism") or ""
         kinds = ", ".join(v.get("failure_kinds", [])) or "-"
         lines += [f"- **{r['id']}** {r['role']} {r['op_name']}: {v['status']} ({kinds}), claimed {r['claimed_speedup']:.2f}x"]
+        if triage and r["id"] in triage:
+            t = triage[r["id"]]
+            lines.append(f"  - cause{'' if t['confirmed'] else ' (read in the source, not reproduced yet)'}: {t['cause']}")
         lines += [f"  - determinism: {det}"] if det.startswith("FAIL") else []
         detail = [x.strip() for x in (v.get("summary") or "").splitlines() if "error" in x.lower() or "died" in x]
         lines += [f"  - `{x[:300]}`" for x in detail[:2]]
@@ -381,12 +565,15 @@ def main(argv=None) -> int:
     r.add_argument("--timeout", type=float, default=1200)
     r.add_argument("--build-cache", type=Path, default=None, help="kernels compiled by `build`")
     m = sub.add_parser("summary")
-    m.add_argument("--results", type=Path, required=True)
+    m.add_argument("--results", type=Path, required=True, nargs="+")
+    m.add_argument("--triage", type=Path, default=None, help="the cause of each row that didn't pass (triage.json)")
+    m.add_argument("--sample", type=Path, default=None, help="the sample the results come from, to list the rows not judged")
     m.add_argument("--out", type=Path, required=True)
     a = p.parse_args(argv)
     if a.cmd == "summary":
-        rows = [json.loads(x) for x in a.results.read_text().splitlines() if x.strip()]
-        a.out.write_text(summarize(rows))
+        rows = [json.loads(x) for p in a.results for x in p.read_text().splitlines() if x.strip()]
+        triage = json.loads(a.triage.read_text()) if a.triage else None
+        a.out.write_text(summarize(rows, triage, json.loads(a.sample.read_text()) if a.sample else None))
     elif a.cmd == "fetch":
         fetch(a.data)
     elif a.cmd == "sample":
