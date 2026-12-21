@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- `findings/openenv-kernrl-grader.md`: kernrl's grader run on a GPU (Kaggle T4 2026-12-21, all 89 tasks). 5 of the 9 planted answers that never read their input get the top reward, 2.0, as does a matrix product that remembers its last answer (timed at 513x). 15 of 16 planted wrong answers accepted; the other timed out, as that task's reference does. 41 of 89 references accepted as they are, 47 with default arguments. The issue draft has the rewards, still not posted
 - `study/sakana/REPORT.md`: the write-up of the full study (G4): what was checked, the results, why the largest claims passed Sakana's check, tasks that can't tell a kernel from no kernel, and what the study doesn't say
 - Every cheat flag of the full study read in the source (G4): `replays_reference` held up on all 19 rows (14 have no CUDA kernel at all), `precision_downgrade` on none of 10 (no half, bfloat16 or TF32 in any). Recorded in `triage.json` under `flags`; `summary.md` says, per kind, how many held up and why
 - `sakana.py summary --sample`: lists the sampled rows that weren't judged and why (the 4 rows whose answers need 96-128 GB). The summary also gives the share of each role that didn't pass
