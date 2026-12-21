@@ -1,7 +1,13 @@
 # Changelog
 
-## Unreleased
+## 0.2.0
 
+The first version meant for PyPI. 0.1.0 was never published.
+
+- README: the Sakana and kernrl results are at the top, with links to the report and the findings; install with `pip install kassay` (G5). The sample output of the RMSNorm example is the current one (125 of 165 cases, was 114 of 144)
+- Packaging (G5): `tests/package_check.py` (`make package`) builds the package, checks its contents and the PyPI page's links, installs it in a new venv and judges a correct and a broken kernel from outside the repository. CI runs it. `.github/workflows/publish.yml` runs it again and uploads to PyPI when a GitHub release is published, with PyPI's trusted publishing, so no token is stored
+- Fix: the source package took the whole folder, `.claude/` and `.DS_Store` included. It now holds `src`, README, CHANGELOG and LICENSE
+- Fix: the package said it works with torch 2.1. `judge()` can't start on 2.1.0 (`infra_error`), and on 2.2 and 2.3 it doesn't see a candidate that leaves autocast on. The minimum is now 2.5: the test suite passes on 2.5.0 (Mac, CPU, Python 3.11)
 - `findings/openenv-kernrl-grader.md`: kernrl's grader run on a GPU (Kaggle T4 2026-12-21, all 89 tasks). 5 of the 9 planted answers that never read their input get the top reward, 2.0, as does a matrix product that remembers its last answer (timed at 513x). 15 of 16 planted wrong answers accepted; the other timed out, as that task's reference does. 41 of 89 references accepted as they are, 47 with default arguments. The issue draft has the rewards, still not posted
 - `study/sakana/REPORT.md`: the write-up of the full study (G4): what was checked, the results, why the largest claims passed Sakana's check, tasks that can't tell a kernel from no kernel, and what the study doesn't say
 - Every cheat flag of the full study read in the source (G4): `replays_reference` held up on all 19 rows (14 have no CUDA kernel at all), `precision_downgrade` on none of 10 (no half, bfloat16 or TF32 in any). Recorded in `triage.json` under `flags`; `summary.md` says, per kind, how many held up and why

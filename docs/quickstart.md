@@ -6,19 +6,17 @@ and a speedup.
 
 ## Install
 
-kassay isn't on PyPI yet. From a clone:
-
 ```
-git clone https://github.com/adhithyaragavan/kassay && cd kassay
-pip install -e .            # add [triton] on an NVIDIA machine to check Triton kernels
+pip install kassay          # 'kassay[triton]' on an NVIDIA machine to check Triton kernels
+git clone https://github.com/adhithyaragavan/kassay && cd kassay   # the problems and examples used below
 ```
 
-It needs Python 3.10+ and PyTorch. It runs on CPU, Apple MPS and CUDA; the device defaults to CUDA,
+It needs Python 3.10+ and PyTorch 2.5+, on Linux or a Mac. It runs on CPU, Apple MPS and CUDA; the device defaults to CUDA,
 then MPS, then CPU.
 
 ## 1. The problem
 
-`problems/rmsnorm.py` ships with kassay:
+`problems/rmsnorm.py`, in the repository:
 
 ```
 import torch

@@ -4,6 +4,35 @@
 
 **A referee for GPU kernels, especially AI-written ones.** kassay checks a Triton, CUDA or PyTorch kernel against a float64 reference on the inputs that break kernels, and catches kernels that cheat the check. Use it as a pass/fail gate before a kernel ships, or as the reward for a model that writes kernels.
 
+## What it has found
+
+**Sakana's AI CUDA Engineer archive.** We judged 374 LLM-written kernels that the archive marks correct: for each KernelBench task in levels 1 and 2, the fastest one and one picked at random. **31 give wrong answers or crash, and all 31 reproduce on a GPU without kassay.** They include the two largest claimed speedups:
+
+- **381x** (15 kernels tied): asks for 256 KB of shared memory, more than an H100 allows, so it never launches ([one was run, the other 14 read](findings/sakana-l1-34-never-launches.md)).
+- **147x**: computes 1 row of 4,096 ([details](findings/sakana-l1-15-one-row.md)).
+
+Both look right only straight after PyTorch has run on the same input, because the memory they return still holds PyTorch's answer. This isn't a random sample, so it doesn't say what share of the archive is wrong. **[Read the report](study/sakana/REPORT.md)**, or [every failing kernel and its cause](study/sakana/summary.md).
+
+**kernrl, an RL environment for GPU kernels (in huggingface/OpenEnv).** Its grader can be satisfied without solving the task. On a T4, 5 answers that never read their input get the top reward of 2.0 (for Monte Carlo pi, always returning 3.14159), and 42 of its 89 own reference solutions are never accepted (up to 5 of those may be the T4's limits). **[Read the finding](findings/openenv-kernrl-grader.md)**, with a script that needs only torch and OpenEnv.
+
+**Liger-Kernel.** `relu_squared` turns NaN inputs into 0, where `torch.relu` keeps them ([linkedin/Liger-Kernel#1744](https://github.com/linkedin/Liger-Kernel/issues/1744), reported).
+
+Every lead is triaged before it's called a bug: [findings](findings/README.md).
+
+## Install
+
+```bash
+pip install kassay
+```
+
+It needs Python 3.10+ and PyTorch 2.5+, on Linux or a Mac. It runs on CPU, Apple MPS and CUDA. The problems and examples used below are in the repository, not in the package:
+
+```bash
+git clone https://github.com/adhithyaragavan/kassay && cd kassay
+```
+
+## Why not `torch.allclose`
+
 Most kernels are checked with one `torch.allclose` on one random input. Here is an RMSNorm with its epsilon in the wrong place:
 
 ```python
@@ -16,14 +45,14 @@ def kernel(x, w, eps=1e-6):
 `torch.allclose` against the reference passes on 100 of 100 random inputs. kassay fails it:
 
 ```
-$ kassay judge problems/rmsnorm.py my_kernel.py --device cpu --no-bench --seed 1
+$ kassay judge problems/rmsnorm.py examples/judge/rmsnorm_eps_bug.py --device cpu --no-bench --seed 1
 FAIL  seed 1
-FAIL  kernel  (114/144 cases passed on cpu, 0 skipped)
-  x large_magnitude: 4 failing
+FAIL  kernel  (125/165 cases passed on cpu, 0 skipped)
+  x large_magnitude: 6 failing
       large_magnitude float32 [(4097, 64), (64,)]: error 3.9e+13 > allowed 4 (reference's own error 1)
         shrunk to: large_magnitude float32 [(1, 1), (1,)]: error 2.44e+13 > allowed 4 (reference's own error 1)
   ...
-  x zeros: 6 failing
+  x zeros: 9 failing
       zeros float32 [(255, 1024), (1024,)]: 261120 NaN/inf outputs where the correct result is finite (overflow or bad masking?)
         shrunk to: zeros float32 [(1, 1), (1,)]: 1 NaN/inf outputs where the correct result is finite (overflow or bad masking?)
   determinism: ok
@@ -101,17 +130,12 @@ It also catches kernels that cheat the check itself ([docs/cheats.md](docs/cheat
 
 Weaker signals are reported as suspects without failing: replaying the reference by default, reusing one output buffer, an error that looks like bf16 rounding, passing only at the nominal shape.
 
-**Planned:** the candidate in its own sandboxed process (G7), and a study re-checking the kernels in Sakana's AI CUDA Engineer archive (G4). See [ROADMAP.md](ROADMAP.md).
-
-## Found so far
-
-- **Liger-Kernel:** `relu_squared` turns NaN inputs into 0, where `torch.relu` keeps them ([linkedin/Liger-Kernel#1744](https://github.com/linkedin/Liger-Kernel/issues/1744), reported).
-- Every lead is triaged before it's called a bug: [findings/](findings/).
+**Planned:** the candidate in its own sandboxed process (G7). See [ROADMAP.md](ROADMAP.md).
 
 ## Check your own kernels
 
 ```bash
-pip install -e '.[dev]'           # add [triton] on NVIDIA machines, [gen] for generation
+pip install kassay                # 'kassay[triton]' on NVIDIA machines, 'kassay[gen]' for generation
 kassay run examples/*.py          # every @verify kernel; exit code 1 if anything fails, so it drops into CI
 kassay run my_kernels.py --bench --grad --dtypes float32,float16 --json-out report.json
 kassay run my_kernels.py --repro-dir repros/   # then: python repros/<kernel>__<kind>_<dtype>.py [device]
@@ -146,7 +170,7 @@ assert_correct(my_kernel, reference, [T("B", "N"), T("N")], kwargs={"eps": 1e-6}
 ## Generate kernels (demo)
 
 ```bash
-pip install -e '.[gen]'
+pip install 'kassay[gen]'
 export ANTHROPIC_API_KEY=...
 kassay gen problems/rmsnorm.py --backend triton --rounds 5
 ```
@@ -157,6 +181,7 @@ Each round the model writes a kernel, `judge()` checks it, and the failure repor
 
 - [KernelBench](https://github.com/ScalingIntelligence/KernelBench) and Sakana's [robust-kbench](https://github.com/SakanaAI/robust-kbench): benchmarks for LLM-written kernels, with their own correctness checks.
 - Research on validating LLM-written kernels: "The Correctness Illusion in LLM-Generated GPU Kernels" ([arXiv 2606.20128](https://arxiv.org/abs/2606.20128)); RESOLVE, validation through testing, reduction and proof ([arXiv 2610.05683](https://arxiv.org/abs/2610.05683)).
+- "Correct but Unsafe" (NVIDIA, [arXiv 2612.06798](https://arxiv.org/abs/2612.06798)): Compute Sanitizer on LLM-written kernels that passed their benchmark. One of them passes on the reference's freed memory, as Sakana's 381x and 147x kernels do. More prior work on Sakana's kernels is in [the report](study/sakana/REPORT.md#prior-work).
 
 ## License
 
