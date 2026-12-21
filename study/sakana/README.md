@@ -26,7 +26,7 @@ its reference needs 16 GB on the way. A judge that leaves the machine less than 
 by the next `run`.
 
 - `summary.md` is generated:
-  `sakana.py summary --results results/full_l1.jsonl results/full_l2.jsonl --triage triage.json --out summary.md`
+  `sakana.py summary --results results/full_l1.jsonl results/full_l2.jsonl --triage triage.json --sample full_sample.json --out summary.md`
   (from this folder). `triage.json` has the cause of every row that didn't pass, read in its source, and whether it was
   `confirmed` on a GPU without kassay (`findings/repro/sakana_level1_full.py`, `sakana_level2_full.py`).
 

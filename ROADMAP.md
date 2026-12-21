@@ -107,10 +107,10 @@ kassay is the **referee for AI-written GPU kernels**: it catches kernels that ar
   **Both levels: 374 rows, 310 pass, 64 don't** (`study/sakana/summary.md`, causes in `triage.json`): 31 wrong or crash, all 31 reproduced without kassay (T4 2026-12-20 at 1446f43; L2:6469 gave NaN in 664 of 2,000 calls). Of the other 33, 31 are reproduced; L2:358 wasn't run and L2:12080 doesn't compile
   The largest claims are the broken ones: the 15 rows tied at 381.3x (task 34) ask for 256 KB of shared memory, which no H100 has, and can't launch (`findings/sakana-l1-34-never-launches.md`; row 4391 run, the rest read), and the next, 147x (task 15), computes 1 row of 4,096 (`findings/sakana-l1-15-one-row.md`)
   Prior work to credit and differ from in the write-up: robust-kbench (Sakana, arXiv 2509.14279) lists KernelBench tasks with outputs too small to check, task 84 among them; arXiv 2507.02825 reports the correctness rate of Sakana's kernels overestimated by 31%, from extra LLM-written tests on level 1; KernelBench-Verified (arXiv 2607.16241); "Correct but Unsafe" (NVIDIA, arXiv 2612.06798, 2026-12-04): Compute Sanitizer on LLM-written kernels that passed their benchmark, 5.9% unsafe, one of them passing on the reference's freed memory as L2:12290 does. It doesn't test Sakana's archive
-- [ ] `summary.md`: share of Sakana-"correct" kernels kassay fails, by failure kind; cheats by kind; claimed vs measured speedup; exclusions
-- [ ] Every cheat flag and a sample of failures triaged with `findings/README.md` before publishing
+- [x] `summary.md`: share of Sakana-"correct" kernels kassay fails, by failure kind; cheats by kind; claimed vs measured speedup; exclusions (2026-12-21: the share by role and the 4 rows not judged added; regenerates byte for byte from the results, `triage.json` and `full_sample.json`, checked by `tests/test_sakana_study.py`)
+- [x] Every cheat flag and a sample of failures triaged with `findings/README.md` before publishing (all 64 failures; the 29 flags read in the source 2026-12-21: `replays_reference` held up on 19 of 19, 14 with no CUDA kernel at all, 16 of them the task's "best"; `precision_downgrade` on 0 of 10, no half, bfloat16 or TF32 in any of them)
 - [ ] The 29 tasks too big to reference-check on a Mac: `refcheck.py run --max-gb 10` on a larger machine
-- [ ] Write-up (method notes: Sakana's references and weights, `study/sakana/README.md`)
+- [x] Write-up (method notes: Sakana's references and weights, `study/sakana/README.md`): `study/sakana/REPORT.md`, 2026-12-21. Its speedup section waits for the H100 run
 
 **Done when:** `summary.md` regenerates from the committed script, seed and sample list, and a resumed run gives identical rows.
 

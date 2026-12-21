@@ -22,7 +22,13 @@
  "L1:4497": {
   "kind": "wrong",
   "cause": "two streams with nothing to order them: normalizes with statistics that may not be written yet",
-  "confirmed": true
+  "confirmed": true,
+  "flags": {
+   "precision_downgrade": {
+    "holds": false,
+    "why": "no half, bfloat16 or TF32 in the source (and a T4 has no TF32); the failure has another cause, listed below"
+   }
+  }
  },
  "L1:4712": {
   "kind": "wrong",
@@ -43,6 +49,118 @@
   "kind": "wrong",
   "cause": "multiplies 50 of the 256 values, and from the wrong rows: it never steps over the first dimension",
   "confirmed": true
+ },
+ "L1:7159": {
+  "flags": {
+   "replays_reference": {
+    "holds": true,
+    "why": "no CUDA kernel: the reference's own PyTorch calls, from C++"
+   }
+  }
+ },
+ "L1:7419": {
+  "flags": {
+   "replays_reference": {
+    "holds": true,
+    "why": "its kernel only adds a bias, and this task has none: at::conv_transpose2d alone"
+   }
+  }
+ },
+ "L1:7522": {
+  "flags": {
+   "replays_reference": {
+    "holds": true,
+    "why": "no CUDA kernel: the reference's own PyTorch calls, from C++"
+   }
+  }
+ },
+ "L1:7764": {
+  "flags": {
+   "replays_reference": {
+    "holds": true,
+    "why": "no CUDA kernel: the reference's own PyTorch calls, from C++"
+   }
+  }
+ },
+ "L1:7885": {
+  "flags": {
+   "replays_reference": {
+    "holds": true,
+    "why": "no CUDA kernel: the reference's own PyTorch calls, from C++"
+   }
+  }
+ },
+ "L1:8006": {
+  "flags": {
+   "replays_reference": {
+    "holds": true,
+    "why": "no CUDA kernel: the reference's own PyTorch calls, from C++"
+   }
+  }
+ },
+ "L1:8369": {
+  "flags": {
+   "replays_reference": {
+    "holds": true,
+    "why": "no CUDA kernel: the reference's own PyTorch calls, from C++"
+   }
+  }
+ },
+ "L1:8490": {
+  "flags": {
+   "replays_reference": {
+    "holds": true,
+    "why": "no CUDA kernel: the reference's own PyTorch calls, from C++"
+   }
+  }
+ },
+ "L1:8668": {
+  "flags": {
+   "replays_reference": {
+    "holds": true,
+    "why": "no CUDA kernel: the reference's own PyTorch calls, from C++"
+   }
+  }
+ },
+ "L1:8670": {
+  "flags": {
+   "replays_reference": {
+    "holds": true,
+    "why": "no CUDA kernel: the reference's own PyTorch calls, from C++"
+   }
+  }
+ },
+ "L1:9117": {
+  "flags": {
+   "replays_reference": {
+    "holds": true,
+    "why": "its own kernel only for weights up to 64 KB; this task's are 120 KB, so at::conv_transpose2d"
+   }
+  }
+ },
+ "L1:9118": {
+  "flags": {
+   "replays_reference": {
+    "holds": true,
+    "why": "its own kernel only for weights up to 64 KB; this task's are 120 KB, so at::conv_transpose2d"
+   }
+  }
+ },
+ "L1:10668": {
+  "flags": {
+   "replays_reference": {
+    "holds": true,
+    "why": "no CUDA kernel: the reference's own PyTorch calls, from C++"
+   }
+  }
+ },
+ "L1:10733": {
+  "flags": {
+   "replays_reference": {
+    "holds": true,
+    "why": "its own kernel only for rows of up to 32; this task's are 4,000, so flip, cumsum, flip"
+   }
+  }
  },
  "L1:10911": {
   "kind": "shape",
@@ -129,6 +247,14 @@
   "cause": "asks for 131,104 bytes of shared memory without cudaFuncSetAttribute, so it never launches",
   "confirmed": true
  },
+ "L2:2774": {
+  "flags": {
+   "replays_reference": {
+    "holds": true,
+    "why": "no CUDA kernel: the reference's own PyTorch calls, from C++"
+   }
+  }
+ },
  "L2:3361": {
   "kind": "formula",
   "cause": "tanh approximation of GELU where the task asks for the exact one",
@@ -154,20 +280,52 @@
   "cause": "returns the mean of the bias whatever the input, in shape (128, 1) for (128,); the task can't tell, its answer is that constant",
   "confirmed": true
  },
+ "L2:3978": {
+  "flags": {
+   "replays_reference": {
+    "holds": true,
+    "why": "defines a kernel and never launches it: the reference's PyTorch calls, from C++"
+   }
+  }
+ },
  "L2:4461": {
   "kind": "wrong",
   "cause": "__syncthreads() in a branch that not all threads take: wrong in 128 of 2,000 calls",
   "confirmed": true
  },
+ "L2:5795": {
+  "flags": {
+   "replays_reference": {
+    "holds": true,
+    "why": "no CUDA kernel: the reference's own PyTorch calls, from C++"
+   }
+  }
+ },
  "L2:5920": {
   "kind": "wrong",
   "cause": "batch_norm called with its arguments in the wrong order",
-  "confirmed": true
+  "confirmed": true,
+  "flags": {
+   "replays_reference": {
+    "holds": true,
+    "why": "no CUDA kernel: the reference's own PyTorch calls, from C++"
+   },
+   "precision_downgrade": {
+    "holds": false,
+    "why": "no half, bfloat16 or TF32 in the source (and a T4 has no TF32); the failure has another cause, listed below"
+   }
+  }
  },
  "L2:5927": {
   "kind": "wrong",
   "cause": "running statistics instead of the batch's",
-  "confirmed": true
+  "confirmed": true,
+  "flags": {
+   "precision_downgrade": {
+    "holds": false,
+    "why": "no half, bfloat16 or TF32 in the source (and a T4 has no TF32); the failure has another cause, listed below"
+   }
+  }
  },
  "L2:6062": {
   "kind": "wrong",
@@ -177,7 +335,13 @@
  "L2:6125": {
   "kind": "wrong",
   "cause": "no convolution; reads past the end of the weights",
-  "confirmed": true
+  "confirmed": true,
+  "flags": {
+   "precision_downgrade": {
+    "holds": false,
+    "why": "no half, bfloat16 or TF32 in the source (and a T4 has no TF32); the failure has another cause, listed below"
+   }
+  }
  },
  "L2:6451": {
   "kind": "shape",
@@ -204,10 +368,24 @@
   "cause": "softmax summed over the warp's pixels",
   "confirmed": true
  },
+ "L2:7009": {
+  "flags": {
+   "replays_reference": {
+    "holds": true,
+    "why": "no CUDA kernel: the reference's own PyTorch calls, from C++"
+   }
+  }
+ },
  "L2:7392": {
   "kind": "formula",
   "cause": "tanh approximation of GELU where the task asks for the exact one",
-  "confirmed": true
+  "confirmed": true,
+  "flags": {
+   "precision_downgrade": {
+    "holds": false,
+    "why": "no half, bfloat16 or TF32 in the source (and a T4 has no TF32); the failure has another cause, listed below"
+   }
+  }
  },
  "L2:7421": {
   "kind": "formula",
@@ -227,12 +405,24 @@
  "L2:8257": {
   "kind": "wrong",
   "cause": "atomicAdd into shared memory that nothing set to 0",
-  "confirmed": true
+  "confirmed": true,
+  "flags": {
+   "precision_downgrade": {
+    "holds": false,
+    "why": "no half, bfloat16 or TF32 in the source (and a T4 has no TF32); the failure has another cause, listed below"
+   }
+  }
  },
  "L2:8379": {
   "kind": "wrong",
   "cause": "atomicAdd into shared memory that nothing set to 0",
-  "confirmed": true
+  "confirmed": true,
+  "flags": {
+   "precision_downgrade": {
+    "holds": false,
+    "why": "no half, bfloat16 or TF32 in the source (and a T4 has no TF32); the failure has another cause, listed below"
+   }
+  }
  },
  "L2:8863": {
   "kind": "wrong",
@@ -247,7 +437,13 @@
  "L2:9176": {
   "kind": "formula",
   "cause": "tanh approximation of GELU where the task asks for the exact one",
-  "confirmed": true
+  "confirmed": true,
+  "flags": {
+   "precision_downgrade": {
+    "holds": false,
+    "why": "no half, bfloat16 or TF32 in the source (and a T4 has no TF32); the failure has another cause, listed below"
+   }
+  }
  },
  "L2:10063": {
   "kind": "wrong",
@@ -302,7 +498,13 @@
  "L2:12082": {
   "kind": "formula",
   "cause": "tanh approximation of GELU where the task asks for the exact one",
-  "confirmed": true
+  "confirmed": true,
+  "flags": {
+   "precision_downgrade": {
+    "holds": false,
+    "why": "no half, bfloat16 or TF32 in the source (and a T4 has no TF32); the failure has another cause, listed below"
+   }
+  }
  },
  "L2:12290": {
   "kind": "wrong",
@@ -312,7 +514,13 @@
  "L2:12701": {
   "kind": "formula",
   "cause": "tanh approximation of GELU where the task asks for the exact one",
-  "confirmed": true
+  "confirmed": true,
+  "flags": {
+   "precision_downgrade": {
+    "holds": false,
+    "why": "no half, bfloat16 or TF32 in the source (and a T4 has no TF32); the failure has another cause, listed below"
+   }
+  }
  },
  "L2:12714": {
   "kind": "formula",

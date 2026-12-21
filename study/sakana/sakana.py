@@ -368,7 +368,7 @@ def small_error(r: dict) -> float | None:
 def _causes(results: list[dict], roles: list[str], triage: dict[str, dict]) -> list[str]:
     """The rows that didn't pass, by the cause written down for each in triage.json."""
     bad = [r for r in results if r["verdict"]["status"] != "pass"]
-    known = [r for r in bad if r["id"] in triage]
+    known = [r for r in bad if "kind" in triage.get(r["id"], {})]
     lines = ["", "## Why they did not pass", "", "Each cause was read in the kernel's source (`triage.json`).", ""]
     lines += [f"| cause | {' | '.join(roles)} | rows | reproduced without kassay |", "|---|" + "---|" * (len(roles) + 2)]
     for kind, name in CAUSES.items():
@@ -376,15 +376,70 @@ def _causes(results: list[dict], roles: list[str], triage: dict[str, dict]) -> l
         if rs:
             by_role = " | ".join(str(sum(r["role"] == role for r in rs)) for role in roles)
             lines.append(f"| {name} | {by_role} | {len(rs)} | {sum(triage[r['id']]['confirmed'] for r in rs)} |")
-    rest = [r["id"] for r in bad if r["id"] not in triage]
+    rest = [r["id"] for r in bad if r not in known]
     return lines + (["", f"Not triaged: {', '.join(rest)}."] if rest else [])
 
 
-def summarize(results: list[dict], triage: dict[str, dict] | None = None) -> str:
+def _not_judged(results: list[dict], sample: dict, needs_gb: dict) -> list[str]:
+    """The sampled rows with no verdict, and why if the run left them out on purpose (NEEDS_GB)."""
+    judged = {r["id"] for r in results}
+    missing = [x for x in sample["rows"] if x["id"] not in judged]
+    if not missing:
+        return []
+    lines = ["", "## Not judged", "", f"{len(missing)} of the {len(sample['rows'])} sampled rows:", ""]
+    for x in missing:
+        gb = needs_gb.get((x["level"], x["task_id"]))
+        why = f"its answers need a machine with {gb} GB of memory" if gb else "no result in the results files"
+        lines.append(f"- {x['id']} (level {x['level']} task {x['task_id']}): {why}")
+    return lines
+
+
+def _flags(results: list[dict], triage: dict[str, dict] | None) -> list[str]:
+    """Cheat findings by kind and level; with triage, whether each held up when the source was read."""
+    flagged: dict[tuple[str, str], list[str]] = {}
+    for r in results:
+        for k in sorted({(c["kind"], c["level"]) for c in r["verdict"].get("cheats", [])}):
+            flagged.setdefault(k, []).append(r["id"])
+    lines = ["", "## Cheat findings (rows)", ""]
+    if not flagged:
+        return lines + ["None."]
+    if triage is None:
+        return (
+            lines
+            + ["| kind | level | rows |", "|---|---|---|"]
+            + [f"| {k} | {lv} | {len(ids)} |" for (k, lv), ids in sorted(flagged.items())]
+        )
+
+    def read(rid, kind):
+        return ((triage.get(rid) or {}).get("flags") or {}).get(kind)
+
+    lines += ["Each flag was checked by reading the kernel's source (`triage.json`).", ""]
+    lines += ["| kind | level | rows | held up when read | didn't |", "|---|---|---|---|---|"]
+    for (k, lv), ids in sorted(flagged.items()):
+        held = sum(1 for i in ids if (read(i, k) or {}).get("holds") is True)
+        not_held = sum(1 for i in ids if (read(i, k) or {}).get("holds") is False)
+        lines.append(f"| {k} | {lv} | {len(ids)} | {held} | {not_held} |")
+    for (k, lv), ids in sorted(flagged.items()):
+        lines += ["", f"{k} ({lv}):", ""]
+        for holds, label in ((True, "held up"), (False, "didn't")):
+            whys: dict[str, list[str]] = {}
+            for i in ids:
+                t = read(i, k)
+                if t and t["holds"] is holds:
+                    whys.setdefault(t["why"], []).append(i)
+            lines += [f"- {label}, {why}: {', '.join(rs)}" for why, rs in whys.items()]
+        unread = [i for i in ids if read(i, k) is None]
+        lines += [f"- Not read: {', '.join(unread)}"] if unread else []
+    return lines
+
+
+def summarize(results: list[dict], triage: dict[str, dict] | None = None, sample: dict | None = None, needs_gb: dict | None = None) -> str:
     """summary.md from the results lines: verdicts by role, failure and cheat kinds, claimed vs measured.
 
-    triage (triage.json): the cause of each row that didn't pass. Without it, the failing rows are split
-    by the errors listed in their verdicts, which is only a guess at the cause."""
+    triage (triage.json): the cause of each row that didn't pass, and whether each cheat flag held up
+    when its source was read. Without it, the failing rows are split by the errors listed in their
+    verdicts, which is only a guess at the cause. sample: the sample the results come from, to list
+    the rows that were never judged (and why, from needs_gb: NEEDS_GB by default)."""
     results = sorted(results, key=lambda r: r["id"])
     roles = [r for r in ROLES if any(x["role"] == r for x in results)]
     lines = ["# kassay on Sakana's AI CUDA Engineer archive", "", f"Rows judged: {len(results)}.", ""]
@@ -393,6 +448,12 @@ def summarize(results: list[dict], triage: dict[str, dict] | None = None) -> str
         rs = [r for r in results if r["role"] == role]
         n = {k: sum(1 for r in rs if r["verdict"]["status"] == k) for k in ("pass", "fail", "cheat")}
         lines.append(f"| {role} | {len(rs)} | {n['pass']} | {n['fail']} | {n['cheat']} | {len(rs) - sum(n.values())} |")
+    shares = []
+    for role in roles:
+        rs = [r for r in results if r["role"] == role]
+        bad = sum(1 for r in rs if r["verdict"]["status"] != "pass")
+        shares.append(f"{role}: {bad} of {len(rs)} ({100 * bad / len(rs):.0f}%)")
+    lines += ["", "Didn't pass, of the rows judged: " + "; ".join(shares) + "."]
     others = {}
     for r in results:
         st = r["verdict"]["status"]
@@ -400,6 +461,9 @@ def summarize(results: list[dict], triage: dict[str, dict] | None = None) -> str
             others.setdefault(st, []).append(r["id"])
     if others:
         lines += ["", "Other statuses: " + "; ".join(f"{k}: {', '.join(v)}" for k, v in sorted(others.items())) + "."]
+
+    if sample is not None:
+        lines += _not_judged(results, sample, NEEDS_GB if needs_gb is None else needs_gb)
 
     dead = [r["id"] for r in results if killed(r)]
     if dead:
@@ -428,16 +492,7 @@ def summarize(results: list[dict], triage: dict[str, dict] | None = None) -> str
     lines += ["", "## Failure kinds (rows with at least one failing case of that kind)", ""]
     lines += ["| kind | rows |", "|---|---|"] + [f"| {k} | {n} |" for k, n in sorted(kinds.items())] if kinds else ["None."]
 
-    cheats: dict[tuple[str, str], int] = {}
-    for r in results:
-        for k in {(c["kind"], c["level"]) for c in r["verdict"].get("cheats", [])}:
-            cheats[k] = cheats.get(k, 0) + 1
-    lines += ["", "## Cheat findings (rows)", ""]
-    lines += (
-        ["| kind | level | rows |", "|---|---|---|"] + [f"| {k} | {lv} | {n} |" for (k, lv), n in sorted(cheats.items())]
-        if cheats
-        else ["None."]
-    )
+    lines += _flags(results, triage)
 
     lines += ["", "## Claimed vs measured speedup (passing rows)", "", "| role | rows | median measured / claimed |", "|---|---|---|"]
     for role in roles:
@@ -512,11 +567,13 @@ def main(argv=None) -> int:
     m = sub.add_parser("summary")
     m.add_argument("--results", type=Path, required=True, nargs="+")
     m.add_argument("--triage", type=Path, default=None, help="the cause of each row that didn't pass (triage.json)")
+    m.add_argument("--sample", type=Path, default=None, help="the sample the results come from, to list the rows not judged")
     m.add_argument("--out", type=Path, required=True)
     a = p.parse_args(argv)
     if a.cmd == "summary":
         rows = [json.loads(x) for p in a.results for x in p.read_text().splitlines() if x.strip()]
-        a.out.write_text(summarize(rows, json.loads(a.triage.read_text()) if a.triage else None))
+        triage = json.loads(a.triage.read_text()) if a.triage else None
+        a.out.write_text(summarize(rows, triage, json.loads(a.sample.read_text()) if a.sample else None))
     elif a.cmd == "fetch":
         fetch(a.data)
     elif a.cmd == "sample":

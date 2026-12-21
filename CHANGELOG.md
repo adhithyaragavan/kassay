@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- `study/sakana/REPORT.md`: the write-up of the full study (G4): what was checked, the results, why the largest claims passed Sakana's check, tasks that can't tell a kernel from no kernel, and what the study doesn't say
+- Every cheat flag of the full study read in the source (G4): `replays_reference` held up on all 19 rows (14 have no CUDA kernel at all), `precision_downgrade` on none of 10 (no half, bfloat16 or TF32 in any). Recorded in `triage.json` under `flags`; `summary.md` says, per kind, how many held up and why
+- `sakana.py summary --sample`: lists the sampled rows that weren't judged and why (the 4 rows whose answers need 96-128 GB). The summary also gives the share of each role that didn't pass
 - Every wrong or crashing kernel of the full study now reproduces without kassay (G4, Kaggle T4 2026-12-20 at 1446f43): 31 of 31, and 62 of the 64 rows that didn't pass. The other two: L2:358 (rounding, not run standalone) and L2:12080, which doesn't compile. `triage.json` and `summary.md` updated
 - `findings/sakana-l1-34-never-launches.md`: the 15 largest speedups marked correct in levels 1 and 2, all 381.3x, ask for more shared memory than any H100 has, so they can't launch. One was run on a T4, the other 14 were read. `findings/sakana-l1-15-one-row.md`: the next largest, 147x, computes 1 row of 4,096. Reports drafted, not posted
 - Correction: the two kernels of level 1 task 50 multiply 50 of the 256 values, as said, but also take them from the wrong rows. With both mistakes in PyTorch on CPU the errors are the T4's to three digits (2.14e+44, 1.32e+36)

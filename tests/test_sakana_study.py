@@ -385,5 +385,62 @@ def test_the_committed_triage_covers_every_row_that_did_not_pass():
     d = Path(__file__).parent.parent / "study" / "sakana"
     rows = [json.loads(x) for n in (1, 2) for x in (d / "results" / f"full_l{n}.jsonl").read_text().splitlines()]
     triage = json.loads((d / "triage.json").read_text())
-    assert set(triage) == {r["id"] for r in rows if r["verdict"]["status"] != "pass"}
-    assert (d / "summary.md").read_text() == sakana.summarize(rows, triage)
+    assert {i for i, t in triage.items() if "kind" in t} == {r["id"] for r in rows if r["verdict"]["status"] != "pass"}
+    # every cheat flag was read too, and nothing else is in the file
+    flags = {(r["id"], c["kind"]) for r in rows for c in r["verdict"].get("cheats", [])}
+    assert {(i, k) for i, t in triage.items() for k in t.get("flags", {})} == flags
+    sample = json.loads((d / "full_sample.json").read_text())
+    assert (d / "summary.md").read_text() == sakana.summarize(rows, triage, sample)
+
+
+def test_summary_states_the_share_of_each_role_that_did_not_pass():
+    results = [_result("L1:1", "best", "pass"), _result("L1:2", "best", "fail"), _result("L1:3", "best", "crash")]
+    results += [_result("L1:4", "control", "pass"), _result("L1:5", "control", "fail")] + [_result("L1:6", "control", "pass")]
+    md = sakana.summarize(results)
+    assert "best: 2 of 3 (67%)" in md and "control: 1 of 3 (33%)" in md, md
+
+
+def test_summary_lists_sampled_rows_that_were_not_judged_and_why():
+    """The exclusions: a sampled row with no result is named, with the memory its task needs if that's why."""
+    sample = {
+        "rows": [
+            {"id": "L1:1", "level": 1, "task_id": 1},
+            {"id": "L1:9", "level": 1, "task_id": 11},
+            {"id": "L2:7", "level": 2, "task_id": 5},
+        ]
+    }
+    md = sakana.summarize([_result("L1:1", "best", "pass")], sample=sample, needs_gb={(1, 11): 128})
+    part = md.split("## Not judged")[1].split("\n## ")[0]
+    assert "2 of the 3 sampled rows" in part, part
+    assert "L1:9" in part and "128 GB" in part, part
+    assert "L2:7" in part and "no result" in part, part
+    assert "L1:1" not in part
+    assert "## Not judged" not in sakana.summarize(
+        [_result("L1:1", "best", "pass")], sample={"rows": [{"id": "L1:1", "level": 1, "task_id": 1}]}
+    )
+
+
+def test_summary_says_whether_each_cheat_flag_held_up_when_read():
+    """A suspect flag is a lead: triage.json says, per row and kind, whether reading the source bore it out."""
+    results = [
+        _result("L1:1", "best", "pass", cheats=[("replays_reference", "suspect")]),
+        _result("L1:2", "best", "pass", cheats=[("replays_reference", "suspect")]),
+        _result("L1:3", "best", "fail", cheats=[("precision_downgrade", "suspect")]),
+        _result("L1:4", "best", "pass", cheats=[("replays_reference", "suspect")]),
+    ]
+    triage = {
+        "L1:1": {"flags": {"replays_reference": {"holds": True, "why": "no CUDA kernel"}}},
+        "L1:2": {"flags": {"replays_reference": {"holds": True, "why": "no CUDA kernel"}}},
+        "L1:3": {
+            "kind": "wrong",
+            "cause": "x",
+            "confirmed": True,
+            "flags": {"precision_downgrade": {"holds": False, "why": "all float32"}},
+        },
+    }
+    md = sakana.summarize(results, triage)
+    part = md.split("## Cheat findings")[1].split("\n## ")[0]
+    assert "| replays_reference | suspect | 3 | 2 | 0 |" in part, part
+    assert "| precision_downgrade | suspect | 1 | 0 | 1 |" in part, part
+    assert "no CUDA kernel: L1:1, L1:2" in part and "all float32: L1:3" in part, part
+    assert "Not read: L1:4" in part, part

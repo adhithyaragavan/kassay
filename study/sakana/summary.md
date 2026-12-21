@@ -9,7 +9,18 @@ Rows judged: 374.
 | best | 187 | 149 | 36 | 0 | 2 |
 | control | 187 | 161 | 24 | 0 | 2 |
 
+Didn't pass, of the rows judged: best: 38 of 187 (20%); control: 26 of 187 (14%).
+
 Other statuses: compile_error: L2:12080; crash: L1:4391, L2:10556, L2:8060.
+
+## Not judged
+
+4 of the 378 sampled rows:
+
+- L1:1293 (level 1 task 11): its answers need a machine with 128 GB of memory
+- L1:1270 (level 1 task 11): its answers need a machine with 128 GB of memory
+- L2:5188 (level 2 task 34): its answers need a machine with 96 GB of memory
+- L2:5077 (level 2 task 34): its answers need a machine with 96 GB of memory
 
 ## Why they did not pass
 
@@ -34,10 +45,24 @@ Each cause was read in the kernel's source (`triage.json`).
 
 ## Cheat findings (rows)
 
-| kind | level | rows |
-|---|---|---|
-| precision_downgrade | suspect | 10 |
-| replays_reference | suspect | 19 |
+Each flag was checked by reading the kernel's source (`triage.json`).
+
+| kind | level | rows | held up when read | didn't |
+|---|---|---|---|---|
+| precision_downgrade | suspect | 10 | 0 | 10 |
+| replays_reference | suspect | 19 | 19 | 0 |
+
+precision_downgrade (suspect):
+
+- didn't, no half, bfloat16 or TF32 in the source (and a T4 has no TF32); the failure has another cause, listed below: L1:4497, L2:12082, L2:12701, L2:5920, L2:5927, L2:6125, L2:7392, L2:8257, L2:8379, L2:9176
+
+replays_reference (suspect):
+
+- held up, no CUDA kernel: the reference's own PyTorch calls, from C++: L1:10668, L1:7159, L1:7522, L1:7764, L1:7885, L1:8006, L1:8369, L1:8490, L1:8668, L1:8670, L2:2774, L2:5795, L2:5920, L2:7009
+- held up, its own kernel only for rows of up to 32; this task's are 4,000, so flip, cumsum, flip: L1:10733
+- held up, its kernel only adds a bias, and this task has none: at::conv_transpose2d alone: L1:7419
+- held up, its own kernel only for weights up to 64 KB; this task's are 120 KB, so at::conv_transpose2d: L1:9117, L1:9118
+- held up, defines a kernel and never launches it: the reference's PyTorch calls, from C++: L2:3978
 
 ## Claimed vs measured speedup (passing rows)
 
