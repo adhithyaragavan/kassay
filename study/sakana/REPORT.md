@@ -164,8 +164,8 @@ kernels on an H100 is left to do.
 
 ## Prior work
 
-- robust-kbench (Sakana, arXiv 2509.14279) lists KernelBench tasks whose outputs are too small to
-  check, task 84 among them.
+- robust-kbench (Sakana, arXiv 2509.14279) lists KernelBench tasks whose outputs barely vary with
+  the input, task 84 among them.
 - arXiv 2507.02825 reports that the correctness rate of Sakana's kernels is overestimated by 31%, from
   extra LLM-written tests on level 1.
 - KernelBench-Verified (arXiv 2607.16241).

@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.2.1
+
+- Fix: `kassay judge` printed torch's warning "Failed to initialize NumPy" on every run when NumPy wasn't installed, which a fresh `pip install kassay` didn't install. NumPy is now a dependency, and `tests/package_check.py` fails if a judge from a clean install prints a warning
+
 ## 0.2.0 (2026-12-21)
 
 The first version on PyPI. 0.1.0 was never published.

@@ -6,4 +6,4 @@ from .registry import verify
 from .spec import T, TensorSpec, upcast
 
 __all__ = ["check", "assert_correct", "verify", "T", "TensorSpec", "Report", "upcast", "judge", "Verdict", "Policy", "reward"]
-__version__ = "0.2.0"
+__version__ = "0.2.1"

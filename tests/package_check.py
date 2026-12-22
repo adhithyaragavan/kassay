@@ -26,10 +26,13 @@ ROOT = Path(__file__).resolve().parent.parent
 SDIST_TOP = {"src", "README.md", "CHANGELOG.md", "LICENSE", "pyproject.toml", "PKG-INFO", ".gitignore"}
 
 
-def run(*cmd, want: int = 0, **kw) -> str:
+def run(*cmd, want: int = 0, quiet: bool = False, **kw) -> str:
+    """stdout; with quiet, stderr must hold no warning (a first run that prints one looks broken)."""
     p = subprocess.run([str(c) for c in cmd], capture_output=True, text=True, **kw)
     if p.returncode != want:
         sys.exit(f"exit {p.returncode}, expected {want}: {' '.join(map(str, cmd))}\n{p.stdout}\n{p.stderr}")
+    if quiet and "Warning" in p.stderr:
+        sys.exit(f"warning on stderr: {' '.join(map(str, cmd))}\n{p.stderr}")
     return p.stdout
 
 
@@ -86,8 +89,8 @@ def main() -> None:
             sys.exit(f"not the installed package: {where}")
         judge = (bin_ / "kassay", "judge", "problem.py")
         opts = ("--device", "cpu", "--seed", "1")
-        assert "PASS" in run(*judge, "rmsnorm_good.py", *opts, **kw)
-        assert "FAIL" in run(*judge, "rmsnorm_eps_bug.py", *opts, "--no-bench", want=1, **kw)
+        assert "PASS" in run(*judge, "rmsnorm_good.py", *opts, quiet=True, **kw)
+        assert "FAIL" in run(*judge, "rmsnorm_eps_bug.py", *opts, "--no-bench", want=1, quiet=True, **kw)
         assert "kernels passed" in run(bin_ / "kassay", "run", "softmax.py", "--device", "cpu", want=1, **kw)
         print(f"kassay {version} works from a clean install (Python {sys.version.split()[0]}, torch {torch_version})")
 
