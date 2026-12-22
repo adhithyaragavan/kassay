@@ -2,7 +2,7 @@
 
 ## The loop for every change
 
-1. **Pick** the lowest unfinished item in [ROADMAP.md](ROADMAP.md), or an open issue.
+1. **Pick** an open issue, or ask in one before starting something larger.
 2. **Branch:** `git switch -c <short-name>`.
 3. **Test first.** Write the test that fails without your change:
    - new check: a planted-bug kernel it must catch **and** a correct kernel it must pass
@@ -10,7 +10,7 @@
 4. **Implement** the smallest change that makes the test pass.
 5. **`make check`** (lint + tests). It must pass locally before you push.
 6. **GPU-only change?** Run `notebooks/gpu_session.ipynb` on a T4 and paste the relevant output into the PR.
-7. **Update** ROADMAP.md checkboxes and CHANGELOG.md in the same PR.
+7. **Update** CHANGELOG.md in the same PR.
 8. **Open a PR** and wait for green CI. One logical change per PR.
 
 ## Rules that keep the checker trustworthy

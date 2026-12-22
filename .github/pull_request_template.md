@@ -1,6 +1,6 @@
 ## What and why
 
-Roadmap goal:
+Issue or goal:
 
 ## Checklist
 
@@ -8,4 +8,4 @@ Roadmap goal:
 - [ ] New checks: planted-bug kernel caught **and** correct kernel passes
 - [ ] `make check` passes
 - [ ] GPU-only change: T4 notebook output pasted below
-- [ ] ROADMAP.md / CHANGELOG.md updated
+- [ ] CHANGELOG.md updated
