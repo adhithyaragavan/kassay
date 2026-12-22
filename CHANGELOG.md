@@ -1,8 +1,8 @@
 # Changelog
 
-## 0.2.0
+## 0.2.0 (2026-12-21)
 
-The first version meant for PyPI. 0.1.0 was never published.
+The first version on PyPI. 0.1.0 was never published.
 
 - README: the Sakana and kernrl results are at the top, with links to the report and the findings; install with `pip install kassay` (G5). The sample output of the RMSNorm example is the current one (125 of 165 cases, was 114 of 144)
 - Packaging (G5): `tests/package_check.py` (`make package`) builds the package, checks its contents and the PyPI page's links, installs it in a new venv and judges a correct and a broken kernel from outside the repository. CI runs it. `.github/workflows/publish.yml` runs it again and uploads to PyPI when a GitHub release is published, with PyPI's trusted publishing, so no token is stored

@@ -116,8 +116,7 @@ kassay is the **referee for AI-written GPU kernels**: it catches kernels that ar
 
 ## G5. Launch and distribution
 
-- [ ] Published on PyPI (`pip install kassay`)
-  Prepared 2026-12-21: version 0.2.0 builds, installs in a clean venv and judges a correct and a broken kernel there (`tests/package_check.py`; Mac, CPU, Python 3.11, newest torch and 2.5.0). `publish.yml` uploads it when a GitHub release is published. Left, for the owner: the trusted publisher on pypi.org and the release
+- [x] Published on PyPI (`pip install kassay`): 0.2.0, 2026-12-21, by `publish.yml` from the `v0.2.0` release. Installed from PyPI in a clean Python 3.11 venv (Mac) and a Python 3.12 container (Linux), it passes a correct kernel and fails a broken one, on CPU. The published package hasn't been run on a GPU
 - [x] README rewritten around the referee (2026-12-09): the allclose-passes-but-kassay-fails example, `judge()`, "found so far", related work. The Sakana and kernrl results moved to the top 2026-12-21. A feature-by-feature comparison with other checkers waits until cheat detection exists
 - [ ] Launch: Show HN, GPU MODE Discord, r/LocalLLaMA; integration offers to KernelBench and the GPU MODE leaderboard (drafted by Claude, posted by the owner)
 - [ ] Side door: pytest plugin collecting `@verify` kernels, and a GitHub Action
