@@ -66,7 +66,7 @@ Guides: [quickstart](docs/quickstart.md), [writing a reference](docs/writing-a-r
 
 | Check | How |
 |---|---|
-| **Accuracy** | The reference runs in float64 on CPU (the true answer) and in the test dtype (how accurate a trusted implementation is). The candidate passes if its normwise error is within `slack` (default 4x) of the reference's own error, with a small floor per dtype. No hand-tuned `atol`/`rtol`; the model is documented in [docs/tolerance.md](docs/tolerance.md). |
+| **Accuracy** | Only the reference runs in float64: the kernel itself is checked in the dtypes you test (float32, float16, bfloat16). The reference runs in float64 on CPU (the true answer) and in the test dtype (how accurate a trusted implementation is). The candidate passes if its normwise error is within `slack` (default 4x) of the reference's own error, with a small floor per dtype. No hand-tuned `atol`/`rtol`; the model is documented in [docs/tolerance.md](docs/tolerance.md). |
 | **Edge sizes** | Every symbolic dim is tried at 1, primes, powers of two and their neighbours (tile boundaries). `judge()` adds sizes outside that public pool, drawn from the run's seed (model dimensions like 4096 and 11008, and random ones), so a kernel can't pass by being right only on the published sizes. |
 | **Layouts** | Strided (non-contiguous) inputs. |
 | **NaN / inf** | Injected into inputs; the candidate must propagate them like the reference does, and must not produce them where the true answer is finite. |

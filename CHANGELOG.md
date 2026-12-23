@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- README: the checks table says that only the reference runs in float64, and the kernel is checked in the dtypes you test (a reader took it to mean kassay checks only float64 kernels)
+
 ## 0.2.1
 
 - Fix: `kassay judge` printed torch's warning "Failed to initialize NumPy" on every run when NumPy wasn't installed, which a fresh `pip install kassay` didn't install. NumPy is now a dependency, and `tests/package_check.py` fails if a judge from a clean install prints a warning
