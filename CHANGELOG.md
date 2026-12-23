@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Fix, a false alarm: `kassay run --dtypes float16` on a kernel declared for float32 only said `FAIL (0/0 cases passed)`. It is now skipped, with exit code 2 if that leaves nothing to check
+- Fix, the same kind: a kernel whose reference ran on no case at all was reported as `FAIL`. It now says `NOT JUDGED`; it still doesn't pass
+- Fix: `@verify(..., grad=True)`, or `budget`, `seed`, `bench`, `device`, `name` or `repro_dir`, made `kassay run` say "kassay crashed". They work now, and a command-line flag wins over them
 - README: the checks table says that only the reference runs in float64, and the kernel is checked in the dtypes you test (a reader took it to mean kassay checks only float64 kernels)
 
 ## 0.2.1

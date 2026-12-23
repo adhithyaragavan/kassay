@@ -97,6 +97,8 @@ class Report:
     def summary(self, max_failures: int = 10) -> str:
         n, nf = len(self.results), len(self.failures)
         lines = [f"{'PASS' if self.passed else 'FAIL'}  {self.name}  ({n - nf}/{n} cases passed on {self.device}, {self.skipped} skipped)"]
+        if not n:  # says nothing about the kernel; passed is still False, so that a gate doesn't let it through unchecked
+            lines = [f"NOT JUDGED  {self.name}  (the reference ran on none of the {self.skipped} cases on {self.device})"]
         by_kind: dict[str, list[CaseResult]] = {}
         for r in self.failures:
             by_kind.setdefault(r.kind, []).append(r)

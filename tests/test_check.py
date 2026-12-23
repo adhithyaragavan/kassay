@@ -135,6 +135,67 @@ def test_cli_exit_code(capsys):
     assert main(["run", str(EXAMPLES / "softmax.py"), "--device", "cpu", "--only", "naive"]) == 1
 
 
+KERNEL_FILE = """
+import torch
+from kassay import T, verify
+
+def reference(x):
+    return torch.relu(x)
+
+@verify(reference=reference, inputs=[T("N")], dtypes=[torch.float32]{options})
+def fp32_only(x):
+    return torch.relu(x)
+"""
+
+
+def _kernel_file(tmp_path, options=""):
+    p = tmp_path / "kernels.py"
+    p.write_text(KERNEL_FILE.replace("{options}", options))
+    return str(p)
+
+
+def test_cli_run_takes_options_from_the_decorator(tmp_path, capsys):
+    """@verify(grad=True, ...) used to end in "kassay crashed": the option was passed to check() twice."""
+    import json
+
+    from kassay.cli import main
+
+    f = _kernel_file(tmp_path, ", grad=True, budget=6, seed=3, name='mine'")
+    assert main(["run", f, "--device", "cpu", "--json"]) == 0
+    (r,) = json.loads(capsys.readouterr().out)
+    assert r["name"] == "mine"
+    assert any(c["kind"].startswith("grad/") for c in r["results"])
+    own = len(r["results"])
+    assert main(["run", f, "--device", "cpu", "--json", "--budget", "100"]) == 0  # a flag that is given wins
+    assert len(json.loads(capsys.readouterr().out)[0]["results"]) > own
+
+
+def test_cli_dtypes_filter_does_not_fail_a_correct_kernel(tmp_path, capsys):
+    """A float32-only kernel under --dtypes float16 was reported as "FAIL (0/0 cases passed)"."""
+    from kassay.cli import main
+
+    f = _kernel_file(tmp_path)
+    assert main(["run", f, "--device", "cpu", "--dtypes", "float16"]) == 2  # nothing was checked: not a pass either
+    out = capsys.readouterr()
+    assert "FAIL" not in out.out + out.err
+    assert "SKIP" in out.err and "fp32_only" in out.err
+    both = [f, str(EXAMPLES / "softmax.py")]
+    assert main(["run", *both, "--device", "cpu", "--dtypes", "float16", "--only", "stable"]) == 0
+    assert main(["run", *both, "--device", "cpu", "--dtypes", "float16"]) == 1  # softmax_naive is still caught
+    assert "1/2 kernels passed, 1 skipped" in capsys.readouterr().out
+
+
+def test_a_kernel_with_no_case_judged_is_not_called_a_failure():
+    def reference(x):
+        raise RuntimeError("not supported on this device")
+
+    r = check(torch.relu, reference, [T("N")], device="cpu", budget=4)
+    assert not r.passed  # nobody checked it, so a gate must not let it through
+    assert r.summary().startswith("NOT JUDGED") and "FAIL" not in r.summary()
+    with pytest.raises(AssertionError, match="NOT JUDGED"):
+        assert_correct(torch.relu, reference, [T("N")], device="cpu", budget=4)
+
+
 def test_strided_inputs_survive_device_move():
     from kassay.check import _move
 

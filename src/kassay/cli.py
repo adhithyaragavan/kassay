@@ -49,26 +49,21 @@ def cmd_run(args) -> int:
         return 2
 
     override = [getattr(torch, d.strip()) for d in args.dtypes.split(",")] if args.dtypes else None
+    # The flags that were given; they win over the options in @verify(...), which win over check()'s defaults.
+    flags = {k: getattr(args, k) for k in ("device", "budget", "seed", "bench", "grad", "repro_dir")}
+    flags = {k: v for k, v in flags.items() if v is not None and v is not False}
     reports = []
-    internal_errors = 0
+    internal_errors = skipped = 0
     for e in entries:
-        opts = {k: v for k, v in e.options.items() if v is not None}
+        opts = {"name": e.name, **{k: v for k, v in e.options.items() if v is not None}, **flags}
         if override:
             opts["dtypes"] = [d for d in opts.get("dtypes", override) if d in override]
+            if not opts["dtypes"]:
+                print(f"SKIP  {e.name}: it is declared for none of --dtypes {args.dtypes}", file=sys.stderr)
+                skipped += 1
+                continue
         try:
-            r = check(
-                e.fn,
-                e.reference,
-                e.inputs,
-                device=args.device,
-                budget=args.budget,
-                seed=args.seed,
-                bench=args.bench,
-                grad=args.grad,
-                name=e.name,
-                repro_dir=args.repro_dir,
-                **opts,
-            )
+            r = check(e.fn, e.reference, e.inputs, **opts)
         except Exception:
             # A bug in kassay itself (not in the kernel): report it and keep checking the other kernels.
             print(
@@ -88,9 +83,12 @@ def cmd_run(args) -> int:
     failed = [r for r in reports if not r.passed]
     if not args.json:
         print(
-            f"{len(reports) - len(failed)}/{len(entries)} kernels passed"
+            f"{len(reports) - len(failed)}/{len(entries) - skipped} kernels passed"
+            + (f", {skipped} skipped" if skipped else "")
             + (f", {internal_errors} could not be checked (kassay error)" if internal_errors else "")
         )
+    if skipped == len(entries):
+        return 2  # nothing was checked, which is not a pass
     return 1 if failed or internal_errors else 0
 
 
@@ -164,8 +162,8 @@ def main(argv=None) -> int:
     r = sub.add_parser("run", help="check every @verify-decorated kernel in the given files")
     r.add_argument("files", nargs="+")
     r.add_argument("--device", default=None, help="cuda | mps | cpu (default: best available)")
-    r.add_argument("--budget", type=int, default=64, help="approximate number of test cases per kernel")
-    r.add_argument("--seed", type=int, default=0)
+    r.add_argument("--budget", type=int, default=None, help="approximate number of test cases per kernel (default: 64)")
+    r.add_argument("--seed", type=int, default=None, help="default: 0")
     r.add_argument("--bench", action="store_true", help="also time candidate vs reference")
     r.add_argument("--grad", action="store_true", help="also check gradients (backward pass)")
     r.add_argument("--only", default=None, help="only kernels whose name contains this string")
