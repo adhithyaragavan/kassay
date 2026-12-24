@@ -7,12 +7,14 @@
 The kernels are Infatoshi/kernelbench-hard-submissions on Hugging Face (MIT): one per model and problem,
 written by coding agents in June 2026. Each is judged at every shape its task names, twice:
 
-  plain   random inputs at full length, as the deck's own get_inputs() draws them
-  uneven  the kassay problem's inputs: sequences of different lengths, which the task's text allows
-          ("seq_len[b] tokens"), and values that show a token missed or read past the end
+  plain   random inputs like those the deck's own get_inputs() draws: full sequences, an equal share of the
+          rows for each expert, weights from one normal distribution
+  uneven  the kassay problem's inputs, within what the task's text allows ("seq_len[b] tokens",
+          "variable-length grouped GEMM"): sequences and experts of different sizes, zero points from 0
+          to 15, and values that show one token or row missed
 
-so that a kernel that is wrong on the deck's own inputs is told apart from one that only assumes every
-sequence is full. `run` adds one line per judgement and skips those already in the file. The code runs
+so that a kernel that is wrong on inputs like the deck's is told apart from one that only relies on
+something the deck's inputs happen to have in common. `run` adds one line per judgement and skips those already in the file. The code runs
 in kassay's worker process, which is not a sandbox: use a machine with nothing of value on it.
 """
 
@@ -41,6 +43,16 @@ PROBLEMS = {
             (16, 32, 8, 128, 1535, 16),
             (8, 16, 4, 64, 2000, 16),
         ],
+    ),
+    "06_sonic_moe_swiglu": (
+        "problems/moe_swiglu.py",
+        "T, H, I, E, K = 256, 192, 96, 16, 4",
+        [(32768, 4096, 1536, 128, 8), (4096, 2048, 1024, 64, 4), (16384, 2048, 4096, 64, 8)],
+    ),
+    "07_w4a16_gemm": (
+        "problems/int4_matmul.py",
+        "M, N, K = 4, 192, 1024",
+        [(1, 12288, 4096), (32, 12288, 4096), (256, 12288, 4096), (1, 4096, 4096), (16, 14336, 4096)],
     ),
 }
 INPUTS = ("plain", "uneven")
@@ -74,10 +86,15 @@ def candidate_source(solution: str) -> str:
     return solution + "\n\nModelNew = Model\n"
 
 
-def jobs(rows: list[dict], only: str | None = None, shapes: list[int] | None = None) -> list[tuple[dict, dict]]:
+def jobs(rows: list[dict], only: str | None = None, shapes: list[int] | None = None, problem: str | None = None) -> list[tuple[dict, dict]]:
     out = []
     for r in rows:
-        if r["problem"] not in PROBLEMS or not r["correct"] or (only and only not in r["model"]):
+        if (
+            r["problem"] not in PROBLEMS
+            or not r["correct"]
+            or (only and only not in r["model"])
+            or (problem and problem not in r["problem"])
+        ):
             continue
         for i, shape in enumerate(PROBLEMS[r["problem"]][2]):
             for inputs in INPUTS:
@@ -147,6 +164,7 @@ def main(argv=None) -> int:
     r.add_argument("--work", type=Path, default=Path("kassay_out/kernelbench_com"))
     r.add_argument("--device", default=None)
     r.add_argument("--only", default=None, help="only models whose name contains this")
+    r.add_argument("--problem", default=None, help="only problems whose name contains this")
     r.add_argument("--shapes", default=None, help="positions in the deck's list of shapes, e.g. 0,3 (default: all)")
     r.add_argument("--timeout", type=float, default=900)
     r.add_argument("--seed", type=int, default=0)
@@ -157,7 +175,7 @@ def main(argv=None) -> int:
         fetch(a.data)
     elif a.cmd == "run":
         shapes = [int(x) for x in a.shapes.split(",")] if a.shapes else None
-        run(jobs(json.loads((a.data / "rows.json").read_text()), a.only, shapes), a.results, a.work, a.device, a.timeout, a.seed)
+        run(jobs(json.loads((a.data / "rows.json").read_text()), a.only, shapes, a.problem), a.results, a.work, a.device, a.timeout, a.seed)
     else:
         print(summary(read(a.results)), end="")
     return 0

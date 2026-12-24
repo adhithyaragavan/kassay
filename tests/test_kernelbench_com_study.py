@@ -32,17 +32,34 @@ def test_jobs_are_the_correct_kernels_at_every_shape_with_both_inputs():
     assert len(study.jobs(rows, shapes=[0])) == 2
 
 
+def _namespace(name, shape, inputs):
+    ns: dict = {}
+    exec(study.problem_source(name, shape, inputs), ns)
+    assert tuple(ns["get_init_inputs"]()) == shape
+    return ns
+
+
 @pytest.mark.parametrize("inputs", study.INPUTS)
-def test_problem_source_has_the_shape_and_the_inputs(inputs):
+def test_each_problem_takes_the_shape_and_the_inputs(inputs):
     import torch
 
-    ns: dict = {}
-    exec(study.problem_source(NAME, SMALL, inputs), ns)
-    assert tuple(ns["get_init_inputs"]()) == SMALL
+    attention = _namespace(NAME, SMALL, inputs)
+    moe = _namespace("06_sonic_moe_swiglu", (64, 32, 16, 8, 2), inputs)
+    int4 = _namespace("07_w4a16_gemm", (2, 64, 1024), inputs)
     for seed in range(8):
         torch.manual_seed(seed)
-        lengths = ns["get_inputs"]()[3]
+        lengths = attention["get_inputs"]()[3]
         assert (lengths == 100).all() if inputs == "plain" else (lengths < 100).any()
+        rows = moe["get_inputs"]()[1].diff()
+        assert (rows == 16).all() if inputs == "plain" else rows.max() == 64
+        zeros = int4["Model"](2, 64, 1024).zeros
+        assert (zeros.min() > 0 and zeros.max() < 15) if inputs == "plain" else (zeros.min() == 0 and zeros.max() == 15)
+
+
+def test_every_published_shape_is_a_valid_problem():
+    for name, (_, _, shapes) in study.PROBLEMS.items():
+        for shape in shapes:
+            _namespace(name, shape, "uneven")
 
 
 def test_run_tells_a_kernel_that_assumes_full_sequences_from_a_correct_one(tmp_path, monkeypatch):

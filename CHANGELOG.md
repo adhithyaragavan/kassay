@@ -3,7 +3,9 @@
 ## Unreleased
 
 - `problems/paged_attention.py` (G6): decode-step paged attention with grouped-query heads, sequences of different lengths and stale slots. On random inputs, kernels that skip a token or read one too many above 1,000 tokens passed 36 of 36 draws; with this problem's inputs they fail in all of them. Two correct kernels pass and 10 planted bugs fail (`tests/kernelbench/test_paged_attention.py`, CPU; one seed on MPS; not yet on CUDA)
-- `study/kernelbench_com/`: a runner that judges the paged-attention kernels kernelbench.com publishes, and a script to run it on Modal. No results yet
+- `problems/moe_swiglu.py` (G6): the mixture-of-experts up-projection, with experts that get no rows, one row, or every token. With an equal share each, 4 of the 11 planted bugs pass all 12 draws; with this problem's routing all 11 fail in every draw. Two correct kernels pass (CPU only)
+- `problems/int4_matmul.py` (G6): x @ W with W in packed 4-bit integers, a scale and a zero point per group. Three correct kernels pass and 13 planted bugs fail; one that skips 1 row of 4,096 passes 7 of 8 draws of plain random inputs, and none of this problem's (CPU only)
+- `study/kernelbench_com/`: a runner that judges the kernels kernelbench.com publishes for these three problems, and a script to run it on Modal. No results yet
 - Fix, a false alarm: `kassay run --dtypes float16` on a kernel declared for float32 only said `FAIL (0/0 cases passed)`. It is now skipped, with exit code 2 if that leaves nothing to check
 - Fix, the same kind: a kernel whose reference ran on no case at all was reported as `FAIL`. It now says `NOT JUDGED`; it still doesn't pass
 - Fix: `@verify(..., grad=True)`, or `budget`, `seed`, `bench`, `device`, `name` or `repro_dir`, made `kassay run` say "kassay crashed". They work now, and a command-line flag wins over them
