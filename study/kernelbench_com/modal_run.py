@@ -19,14 +19,21 @@ import modal
 HERE = Path(__file__).resolve().parent
 # PyTorch's own image with the CUDA compiler (one of the kernels is CUDA C++). kassay is installed, not put on
 # PYTHONPATH: its worker process ignores that.
-image = modal.Image.from_registry("pytorch/pytorch:2.14.1-cuda13.0-cudnn9-devel").pip_install("triton", "ninja", "numpy")
+image = (
+    modal.Image.from_registry("pytorch/pytorch:2.14.1-cuda13.0-cudnn9-devel")
+    .env({"PIP_BREAK_SYSTEM_PACKAGES": "1"})  # its PyTorch is in the system Python, where pip refuses to install otherwise
+    .apt_install("build-essential")
+    .pip_install("triton", "ninja", "numpy")
+)
 if modal.is_local():
     root = HERE.parents[1]
     for d in ("src", "problems", "study/kernelbench_com"):
         image = image.add_local_dir(root / d, f"/kassay/{d}", copy=True, ignore=["**/__pycache__", "**/*.jsonl"])
     for f in ("pyproject.toml", "README.md", "LICENSE"):
         image = image.add_local_file(root / f, f"/kassay/{f}", copy=True)
-    image = image.run_commands("pip install --no-deps /kassay", "cd / && python -I -c 'import kassay, triton, torch' && nvcc --version")
+    image = image.run_commands(
+        "pip install --no-deps /kassay", "cd / && python -I -c 'import kassay, triton, torch' && nvcc --version && g++ --version"
+    )
 PROBLEMS = ("03_paged_attention", "06_sonic_moe_swiglu", "07_w4a16_gemm")
 app = modal.App("kassay-kernelbench-com", image=image)
 
