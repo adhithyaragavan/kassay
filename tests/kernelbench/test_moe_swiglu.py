@@ -100,7 +100,9 @@ def _judge(tmp_path, src, dtype, seed, shape=SHAPE):
     text = PROBLEM.read_text()
     assert text.count(SHAPE) == 1
     problem.write_text(text.replace(SHAPE, shape))
-    return judge(str(problem), str(p), device=DEVICE, seed=seed, policy=Policy(bench=False, dtypes=(dtype,)))
+    v = judge(str(problem), str(p), device=DEVICE, seed=seed, policy=Policy(bench=False, dtypes=(dtype,)))
+    assert "crashed" not in v.summary, v.summary  # a typo in a planted bug would "fail" too
+    return v
 
 
 @pytest.mark.parametrize("seed", range(3))

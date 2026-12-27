@@ -77,3 +77,23 @@ def test_run_tells_a_kernel_that_assumes_full_sequences_from_a_correct_one(tmp_p
     assert results.read_text() == before
     table = study.summary([json.loads(x) for x in before.splitlines()])
     assert "| 03_paged_attention | full-only | 1/1 | 0/1 |" in table and "- full-only, uneven" in table
+
+
+def test_pending_is_what_has_no_result_yet_one_shape_at_a_time(tmp_path):
+    rows = [_row("b"), _row("a"), _row("wrong", correct=False), _row("other", problem="05_topk_bitonic")]
+    results = tmp_path / "r.jsonl"
+    everything = [("a", i) for i in range(5)] + [("b", i) for i in range(5)]
+    names = lambda problem=None: [(r["model"], i) for r, i in study.pending(rows, results, problem)]  # noqa: E731
+    assert names() == names("03") == everything and names("06") == []
+
+    done = [j for j, _ in study.jobs([rows[1]], shapes=[0, 1, 2])]  # a's first three shapes, plain and uneven
+    status = {(0, "plain"): "pass", (0, "uneven"): "fail", (1, "plain"): "pass", (1, "uneven"): "infra_error", (2, "plain"): "timeout"}
+    shapes = study.PROBLEMS[NAME][2]
+    lines = []
+    for j in done:
+        s = status.get((shapes.index(tuple(j["shape"])), j["inputs"]))
+        if s:
+            lines.append(json.dumps({**j, "verdict": {"status": s}}))
+    results.write_text("\n".join(lines) + "\n")
+    # 0 is judged; 1 has a judgement kassay itself failed to make, 2 is half done
+    assert names() == everything[1:]

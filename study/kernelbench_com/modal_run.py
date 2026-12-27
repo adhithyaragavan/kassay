@@ -5,13 +5,14 @@
     modal run study/kernelbench_com/modal_run.py --problem 03     # one problem (03, 06 or 07)
     modal run study/kernelbench_com/modal_run.py                  # everything that isn't in the results yet
 
-The results come back to --results (default study/kernelbench_com/results.jsonl) as each kernel finishes, so a
-run that stops can be started again. The GPU is the one the kernels were written for. The kernels run in Modal's
-container, not on this machine.
+The results come back to --results (default study/kernelbench_com/results.jsonl) after each shape of each kernel,
+so a run that stops can be started again and loses one shape at most. The GPU is the one the kernels were
+written for. The kernels run in Modal's container, not on this machine.
 """
 
 import json
 import subprocess
+import sys
 from pathlib import Path
 
 import modal
@@ -34,22 +35,20 @@ if modal.is_local():
     image = image.run_commands(
         "pip install --no-deps /kassay", "cd / && python -I -c 'import kassay, triton, torch' && nvcc --version && g++ --version"
     )
-PROBLEMS = ("03_paged_attention", "06_sonic_moe_swiglu", "07_w4a16_gemm")
 app = modal.App("kassay-kernelbench-com", image=image)
 
 
 # The float64 answers are worked out on the CPU: the largest MoE shape has 13 GB of weights in float64.
-@app.function(gpu="RTX-PRO-6000", cpu=16, memory=98304, timeout=7200, max_containers=1)
-def judge_kernel(rows: list, model: str, problem: str, shapes: str, done: str) -> str:
-    """The results file after judging one model's kernel for one problem, starting from the lines in `done`."""
+# One call judges one shape on both kinds of input: at most 2 x study.py's 900 s, well inside the timeout.
+@app.function(gpu="RTX-PRO-6000", cpu=16, memory=98304, timeout=3600, max_containers=1)
+def judge_shape(row: dict, shape: int, done: str) -> str:
+    """The results file after judging one kernel at one of its problem's shapes, starting from the lines in `done`."""
     work = Path("/tmp/study")
     work.mkdir(exist_ok=True)
-    (work / "rows.json").write_text(json.dumps(rows))
+    (work / "rows.json").write_text(json.dumps([row]))
     (work / "results.jsonl").write_text(done)
     cmd = ["python", "/kassay/study/kernelbench_com/study.py", "run", "--data", str(work), "--results", str(work / "results.jsonl")]
-    cmd += ["--work", str(work / "work"), "--device", "cuda", "--only", model, "--problem", problem] + (
-        ["--shapes", shapes] if shapes else []
-    )
+    cmd += ["--work", str(work / "work"), "--device", "cuda", "--shapes", str(shape)]
     subprocess.run(["nvidia-smi", "-L"], check=True)
     subprocess.run(cmd, check=True)
     return (work / "results.jsonl").read_text()
@@ -60,10 +59,21 @@ def main(results: str = str(HERE / "results.jsonl"), data: str = "kassay_out/ker
     if not (Path(data) / "rows.json").exists():
         subprocess.run(["python3", str(HERE / "study.py"), "fetch", "--data", data], check=True)
     rows = json.loads((Path(data) / "rows.json").read_text())
-    out = Path(results)
-    todo = [r for r in rows if r["correct"] and r["problem"] in PROBLEMS and problem in r["problem"]]
-    todo.sort(key=lambda r: (r["problem"], r["model"]))
-    for r in todo[:1] if smoke else todo:
+    sys.path.insert(0, str(HERE))
+    from study import PROBLEMS, pending
+
+    out, failed = Path(results), 0
+    todo = pending(rows, out, problem)
+    for r, shape in todo[:1] if smoke else todo:
+        name = f"{r['problem']} {r['model']} {PROBLEMS[r['problem']][2][shape]}"
         before = out.read_text() if out.exists() else ""
-        out.write_text(judge_kernel.remote([r], r["model"], r["problem"], "0" if smoke else "", before))
-        print(f"{r['problem']} {r['model']}: {len(out.read_text().splitlines()) - len(before.splitlines())} new results in {out}")
+        try:
+            after = judge_shape.remote(r, shape, before)
+        except Exception as e:  # this shape is still to do on the next run; the others go on
+            failed += 1
+            print(f"{name}: no result: {type(e).__name__}: {e}")
+            if failed == 3:
+                raise SystemExit("3 calls gave no result: stopping, in case they all would") from e
+            continue
+        out.write_text(after)
+        print(f"{name}: {len(after.splitlines()) - len(before.splitlines())} new results in {out}")

@@ -112,6 +112,17 @@ def read(results: Path) -> list[dict]:
     return [json.loads(line) for line in results.read_text().splitlines() if line.strip()] if results.exists() else []
 
 
+def pending(rows: list[dict], results: Path, problem: str | None = None) -> list[tuple[dict, int]]:
+    """(kernel's row, position of the shape) for each pair with a judgement still to make: one call on a rented GPU each."""
+    done = {_key(r) for r in read(results) if r["verdict"]["status"] != "infra_error"}
+    out: list[tuple[dict, int]] = []
+    for r in sorted(rows, key=lambda r: (r["problem"], r["model"])):
+        for i in range(len(PROBLEMS[r["problem"]][2]) if r["problem"] in PROBLEMS else 0):
+            if any(_key(j) not in done for j, _ in jobs([r], shapes=[i], problem=problem)):
+                out.append((r, i))
+    return out
+
+
 def run(todo, results: Path, work: Path, device: str | None, timeout: float, seed: int) -> None:
     from kassay import Policy, judge
 
