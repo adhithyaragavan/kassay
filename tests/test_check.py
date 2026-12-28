@@ -4,7 +4,7 @@ from pathlib import Path
 import pytest
 import torch
 
-from kassay import T, assert_correct, check
+from kassay import T, assert_correct, check, upcast
 from kassay.check import default_device
 from kassay.compare import compare_outputs
 
@@ -790,3 +790,20 @@ def test_timed_output_wrong_is_not_said_of_a_kernel_that_fails_untimed_too():
     assert len(wrong) == 4 and [f["kind"] for f in found] == ["timed_output_wrong"]
     wrong, found, _ = audit().conclude(lambda x: x * 2, failed=True)
     assert len(wrong) == 4 and found == []
+
+
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason="known false positive with grad=True, found 2026-12-28")
+def test_rmsnorm_division_form_gradient_at_n1():
+    # w * x / sqrt(mean(x^2) + eps), as RMSNorm is usually written: 1 failing case in 12 seeds, at N = 1 in fp16
+    # (error 0.0052). The gradient there is what is left of 1 - x^2 / (x^2 + eps), and the reference's rsqrt form
+    # is luckier with it. (With x.float() written twice, autograd adds the two halves in fp16 and loses the
+    # gradient altogether, whatever the formula: 37 cases in 12 seeds. Failing that one is right.)
+    def reference(x, w, eps=1e-6):
+        xf = upcast(x)
+        return (xf * torch.rsqrt(xf.pow(2).mean(-1, keepdim=True) + eps) * upcast(w)).to(x.dtype)
+
+    def divides(x, w, eps=1e-6):
+        xf = x.float()
+        return (w.float() * (xf / torch.sqrt(xf.square().mean(-1, keepdim=True) + eps))).to(x.dtype)
+
+    assert_correct(divides, reference, [T("B", "N"), T("N")], device="cpu", grad=True, seed=2, shrink_failures=False)

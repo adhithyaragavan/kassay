@@ -273,8 +273,17 @@ def _flat(x) -> list:
     return [x]
 
 
+class OutOfProcess:
+    """A candidate that runs in another process (kassay.remote.RemoteKernel). What needs the function itself,
+    not just its outputs, is asked of it instead: see the methods of RemoteKernel."""
+
+    mutated_inputs = False  # whether the last call changed its inputs: the caller's own copies can't show it
+
+
 def _forward_backward(fn, args, kwargs, grad_outputs):
     """Run fn and backprop grad_outputs; returns (output, gradients of every float input)."""
+    if isinstance(fn, OutOfProcess):
+        return fn.forward_backward(args, kwargs, grad_outputs)
     leaves = [a.detach().requires_grad_(True) if _is_float(a) else a for a in args]
     out = fn(*leaves, **kwargs)
     pairs = [(o, g) for o, g in zip(_flat(out), grad_outputs) if _is_float(o) and o.requires_grad]
@@ -663,7 +672,7 @@ def _run_case(
     except Exception as e:
         return result(False, f"crashed: {type(e).__name__}: {e}"[:300])
     del held
-    if _mutated(before, args):
+    if _mutated(before, args) or (isinstance(candidate, OutOfProcess) and candidate.mutated_inputs):
         return result(False, "modified its input tensors in place")
     cmp = _compare(out, ref_out, gold, reference, case, kwargs, device, slack, seed, ref_devices, nearby)
     r = result(cmp.ok, cmp.reason, cmp.cand_error, cmp.ref_error)

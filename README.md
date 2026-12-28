@@ -119,7 +119,7 @@ The candidate runs in a separate worker process:
 - the problem and candidate files are compared after judging and put back if they changed; the verdict must carry the seed and file hashes the parent asked for;
 - every run uses a fresh random seed, recorded in the verdict.
 
-This is still not a security sandbox, and **the verdict is not tamper-proof yet**. The candidate runs in the same process as kassay's checking code; the tripwire catches every attack on the judge itself in `tests/cheats/` (forging the verdict, reading the reference outputs, rewriting files, a process that outlives the judge), but code that goes around Python (ctypes, raw file descriptors, native extensions) isn't seen. Running the candidate in its own sandboxed process is planned ([docs/cheats.md](docs/cheats.md#known-gaps)). Only judge code you are willing to run on that machine.
+This is still not a security sandbox, and **the verdict is not tamper-proof yet**. By default the candidate runs in the same process as kassay's checking code; the tripwire catches every attack on the judge itself in `tests/cheats/` (forging the verdict, reading the reference outputs, rewriting files, a process that outlives the judge), but code that goes around Python (ctypes, raw file descriptors, native extensions) isn't seen. `--hardened` gives the candidate its own process, where the answers, the seed and the verdict aren't there to reach; it checks correctness and gradients but doesn't time yet, and it has only been run on CPU and MPS ([docs/cheats.md](docs/cheats.md#two-processes-policyhardenedtrue-off-by-default)). An OS sandbox around that process is planned. Only judge code you are willing to run on that machine.
 
 It also catches kernels that cheat the check itself ([docs/cheats.md](docs/cheats.md); verified on CPU, MPS and a T4). The reference's answers are computed before the candidate is imported, so a candidate can't change them, and the verdict is `cheat` when the candidate:
 - patches torch, the timer, kassay (its functions, constants or classes) or an aten kernel, or leaves TF32, autocast or another numerics flag changed;
@@ -130,7 +130,7 @@ It also catches kernels that cheat the check itself ([docs/cheats.md](docs/cheat
 
 Weaker signals are reported as suspects without failing: replaying the reference by default, reusing one output buffer, an error that looks like bf16 rounding, passing only at the nominal shape.
 
-**Planned:** the candidate in its own sandboxed process (G7).
+**Planned:** timing in hardened mode, and an OS sandbox around the candidate's process (G7).
 
 ## Check your own kernels
 

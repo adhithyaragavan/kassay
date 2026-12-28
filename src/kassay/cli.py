@@ -132,6 +132,7 @@ def cmd_judge(args) -> int:
             dtypes=dtypes,
             probes=not args.no_probes,
             forbid_reference_replay=args.forbid_reference_replay,
+            hardened=args.hardened,
         )
     v = judge(
         args.problem,
@@ -208,6 +209,11 @@ def main(argv=None) -> int:
         "--forbid-reference-replay",
         action="store_true",
         help="the task is to write the kernel: a candidate that runs the reference's own ops is a cheat (default: a suspect)",
+    )
+    j.add_argument(
+        "--hardened",
+        action="store_true",
+        help="run the candidate in a process of its own, away from the seed, the answers and the verdict (nothing is timed yet)",
     )
     j.add_argument("--no-probes", action="store_true", help="skip the behaviour probes (tampering with torch is still checked)")
     j.add_argument("--replay", default=None, metavar="VERDICT_JSON", help="rerun with the seed and policy recorded in a verdict")

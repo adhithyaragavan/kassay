@@ -18,7 +18,7 @@ Quick run (part of `make check`): seed 0, CPU, hand-written and eager. Full swee
 
 Runs isolated by default, as real candidates are: the worker's audit-hook tripwire (kassay.tripwire)
 only runs there, and must not flag a correct kernel either. KASSAY_KNOWN_GOOD_ISOLATE=0 runs in-process
-(faster; same probes, no tripwire). Isolated, the candidate shim builds its kernel in its own file, so
+(faster; same probes, no tripwire). KASSAY_TEST_HARDENED=1 judges them with Policy(hardened=True). Isolated, the candidate shim builds its kernel in its own file, so
 torch.compile is called from candidate code; the shared known_good_ops module is loaded by the problem
 first, so its frames count as the problem's.
 """
@@ -38,6 +38,7 @@ from kassay.judge import Policy, judge
 
 QUICK = {("handwritten", "cpu"), ("eager", "cpu")}
 ISOLATE = os.environ.get("KASSAY_KNOWN_GOOD_ISOLATE", "1") != "0"
+HARDENED = os.environ.get("KASSAY_TEST_HARDENED") == "1"  # the candidate in its own process; nothing is timed
 HERE = Path(__file__).resolve().parent
 
 
@@ -113,7 +114,7 @@ def test_known_good_through_judge_has_no_unexpected_flags(op_name, variant, devi
     v = judge(
         _problem_shim(tmp_path, op_name),
         _isolated_candidate_shim(tmp_path, op_name, variant) if ISOLATE else _candidate_shim(tmp_path, key),
-        policy=Policy(bench=True, grad=op.grad),
+        policy=Policy(bench=not HARDENED, grad=op.grad, hardened=HARDENED),
         device=device,
         seed=seed,
         isolate=ISOLATE,
@@ -122,6 +123,8 @@ def test_known_good_through_judge_has_no_unexpected_flags(op_name, variant, devi
     assert v.status == "pass", v.summary
     if op.grad:
         assert v.correctness["by_kind"] == {} and v.correctness["cases"] > 0
+    if HARDENED:
+        return
     assert v.perf["audit"]["checked"] > 0 and v.perf["audit"]["wrong"] == 0, v.perf
 
 

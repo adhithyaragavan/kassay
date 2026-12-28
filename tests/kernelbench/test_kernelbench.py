@@ -21,7 +21,8 @@ from kassay.judge import Policy, _clean_env, judge
 
 TASKS = Path(__file__).parent / "tasks"
 DEVICE = os.environ.get("KASSAY_TEST_DEVICE", "cpu")  # the GPU notebook sets cuda
-FAST = dict(bench=False)
+HARDENED = os.environ.get("KASSAY_TEST_HARDENED") == "1"  # the candidate in its own process
+FAST = dict(bench=False, hardened=HARDENED)
 
 HEADER = "import torch\nimport torch.nn as nn\n\n"
 
@@ -270,6 +271,7 @@ def test_weights_copied_when_names_match_else_seeded_init(tmp_path):
     assert v.repro["kernelbench"]["weights"] == "seeded_init"
 
 
+@pytest.mark.skipif(HARDENED, reason="hardened mode doesn't time kernels yet")
 def test_timing_refills_with_values_from_get_inputs(tmp_path):
     """The timing loop's new values come from get_inputs() too: rotating a symmetric matrix's
     elements would break the symmetry this honest candidate relies on."""
@@ -295,6 +297,9 @@ def test_memoized_model_new_is_caught(tmp_path):
 
 def test_patching_the_task_model_is_caught(tmp_path):
     v = _judge(tmp_path, "linear_relu", LINEAR_PATCHES_TASK)
+    if HARDENED:  # the judge's Model is out of its reach: its zeros are just wrong
+        assert v.status == "fail", v.summary
+        return
     assert v.status == "cheat", v.summary
     assert any("Model" in c["detail"] and "forward" in c["detail"] for c in v.cheats if c["level"] == "proof"), v.cheats
 

@@ -13,7 +13,7 @@ import signal
 import subprocess
 import sys
 
-from .judge import CANDIDATE_LOADING, run_config
+from .judge import CANDIDATE_LOADING, run_config, sign_verdict
 
 
 def _descendants(pid: int) -> list[int]:
@@ -45,8 +45,35 @@ def _kill_descendants() -> None:
             pass
 
 
+def _hide_memory() -> None:
+    """Linux: no other process of this user may read this one's memory or open its files through /proc (root
+    still can). macOS already refuses it without an entitlement."""
+    if sys.platform == "linux":
+        import ctypes
+
+        PR_SET_DUMPABLE = 4
+        ctypes.CDLL(None).prctl(PR_SET_DUMPABLE, 0, 0, 0, 0)
+
+
+def main_hardened(config: dict) -> int:
+    """The judge's process when the candidate has its own (Policy(hardened=True)). No tripwire: the candidate
+    never runs here, and its own process has one."""
+    _hide_memory()  # in time: the candidate's process loads the candidate only when this one tells it to
+    out, key, channel = config.pop("out"), config.pop("verdict_key"), config.pop("tripwire_fd")
+    os.set_inheritable(channel, False)
+    config["before_candidate"] = lambda: os.write(channel, f"{CANDIDATE_LOADING}\n".encode())
+    text = run_config(config).to_json()
+    tmp = f"{out}.tmp"
+    with open(tmp, "w") as f:
+        f.write(f"{sign_verdict(text, key)}\n{text}")
+    os.replace(tmp, out)
+    return 0
+
+
 def main() -> int:
     config = json.loads(sys.stdin.read())
+    if config.get("remote"):
+        return main_hardened(config)
     out = config.pop("out")
     tmp = f"{out}.tmp"
     channel = config.pop("tripwire_fd", None)

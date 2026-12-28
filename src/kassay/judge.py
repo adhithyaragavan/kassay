@@ -14,13 +14,15 @@ writing outside its working directory or to the problem or verdict, starting a p
 session. Its reports come back on a pipe and make the status "cheat" whatever the verdict file says.
 
 This is process isolation and a tripwire, not a security sandbox: code running inside the worker
-can still reach the worker's memory in ways the hook doesn't see (ctypes, say). Only judge code you
-are willing to run on this machine.
+can still reach the worker's memory in ways the hook doesn't see (ctypes, say). Policy(hardened=True)
+gives the candidate a process of its own, away from the seed, the reference's answers and the verdict
+(kassay.remote). Either way, only judge code you are willing to run on this machine.
 """
 
 from __future__ import annotations
 
 import hashlib
+import hmac
 import json
 import math
 import os
@@ -28,6 +30,7 @@ import platform
 import secrets
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -62,6 +65,9 @@ class Policy:
     dtypes: tuple[str, ...] | None = None
     probes: bool = True  # behaviour probes (replay, aliasing, memoization, labels); tampering is always checked
     forbid_reference_replay: bool = False  # the task is to write the kernel: replaying the reference fails
+    # The candidate in a process of its own, with nothing of the judge's in it (kassay.remote). Correctness,
+    # gradients and probes only: nothing is timed yet, so perf.speedup is None.
+    hardened: bool = False
     off_pool: bool = True  # also test sizes outside the public size pool, drawn from the seed (fuzz.off_pool_cases)
 
     def to_dict(self) -> dict:
@@ -170,6 +176,8 @@ def judge(
         if Path(candidate).is_file() and (builds := entry(candidate, build_cache)).is_dir():
             config["prebuilt"] = str(builds.resolve())
     if not isolate:
+        if config["policy"]["hardened"]:
+            raise ValueError("Policy(hardened=True) runs the candidate in its own process: it can't be used with isolate=False")
         return run_config(config)
     return _run_isolated(config, timeout_s, min_free_gb)
 
@@ -236,6 +244,12 @@ def _run_isolated(config: dict, timeout_s: float, min_free_gb: float | None = No
             # A copy, outside the candidate's working directory: the worker never sees the cache itself.
             config = {**config, "prebuilt": shutil.copytree(config["prebuilt"], str(Path(tmp) / "prebuilt"))}
         r, w = os.pipe()
+        cand = None
+        judge_fds = (w,)
+        if config["policy"].get("hardened"):
+            cand = _CandidateProcess(config, env, w)
+            config = {**config, "remote": cand.for_judge, "prebuilt": cand.prebuilt, "verdict_key": secrets.token_hex(32)}
+            judge_fds = (w, *cand.for_judge)
         try:
             proc = subprocess.Popen(
                 [sys.executable, "-I", "-B", "-m", "kassay._judge_worker"],
@@ -245,10 +259,16 @@ def _run_isolated(config: dict, timeout_s: float, min_free_gb: float | None = No
                 cwd=work,
                 env=env,
                 start_new_session=True,
-                pass_fds=(w,),
+                pass_fds=judge_fds,
             )
+        except BaseException:
+            if cand is not None:
+                cand.stop()
+            raise
         finally:
             os.close(w)
+            if cand is not None:
+                cand.close_fds()
         timed_out = False
         exited, low = threading.Event(), threading.Event()
 
@@ -259,6 +279,8 @@ def _run_isolated(config: dict, timeout_s: float, min_free_gb: float | None = No
                     return
                 if free < min_free_gb and not out.exists():
                     low.set()
+                    if cand is not None:
+                        _kill_group(cand.pid)
                     _kill_group(proc.pid)
                     return
 
@@ -273,10 +295,14 @@ def _run_isolated(config: dict, timeout_s: float, min_free_gb: float | None = No
                 _, err = proc.communicate()
             exited.set()
             _kill_group(proc.pid)  # anything the candidate left running
+            if cand is not None:
+                cand.stop(0 if timed_out else CANDIDATE_EXIT_S)
             loading, trips = _read_tripwire(r)
         finally:
             exited.set()
             os.close(r)
+            if cand is not None:
+                cand.stop()
         stopped = f" kassay stopped it: the machine had less than {min_free_gb:g} GB of memory left." if low.is_set() else ""
         trips += _restore_files(originals)
         if not loading and (timed_out or not out.exists()):
@@ -288,8 +314,10 @@ def _run_isolated(config: dict, timeout_s: float, min_free_gb: float | None = No
             return _add_tripwire(_bare(config, "infra_error", f"{why} stderr:\n{err.decode(errors='replace')[-2000:]}", t0), trips, None)
         if timed_out:
             v = _bare(config, "timeout", f"timed out after {timeout_s:g}s (hang or infinite loop?)", t0)
-            return _add_tripwire(v, trips, proc.returncode)
+            return _add_tripwire(v, trips, cand.returncode if cand is not None else proc.returncode)
         stderr = err.decode(errors="replace")[-2000:]
+        if cand is not None:
+            return _hardened_verdict(config, out, expect, proc.returncode, stderr, cand, trips, stopped, t0)
         try:
             v = Verdict.from_json(out.read_text())
         except (OSError, ValueError, TypeError):
@@ -315,6 +343,110 @@ def _run_isolated(config: dict, timeout_s: float, min_free_gb: float | None = No
             )
         v.cost.setdefault("wall_s", {})["total_with_process"] = round(time.perf_counter() - t0, 3)
         return _add_tripwire(v, trips, proc.returncode)
+
+
+CANDIDATE_EXIT_S = 5  # for the candidate's process to leave by itself once the judge has
+
+
+class _CandidateProcess:
+    """The candidate's process for Policy(hardened=True), started next to the judge's (kassay._candidate_worker).
+
+    It gets one end of a socket, the two shared files, the tripwire's pipe and a directory of its own.
+    Nothing it is given leads to the judge's directory, and it isn't told the seed."""
+
+    def __init__(self, config: dict, env: dict, channel: int):
+        self._dir = tempfile.TemporaryDirectory(prefix="kassay-candidate-", ignore_cleanup_errors=True)
+        root = Path(self._dir.name)
+        (root / "work").mkdir()
+        self.prebuilt = None
+        if config.get("prebuilt"):
+            self.prebuilt = shutil.copytree(config["prebuilt"], str(root / "prebuilt"))
+        self._stderr = tempfile.TemporaryFile()
+        self._files = [tempfile.TemporaryFile(), tempfile.TemporaryFile()]  # inputs, outputs: no name to find them by
+        self._judge_end, theirs = socket.socketpair()
+        fds = (theirs.fileno(), *(f.fileno() for f in self._files), channel)
+        try:
+            self._proc = subprocess.Popen(
+                [sys.executable, "-I", "-B", "-m", "kassay._candidate_worker", *map(str, fds)],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=self._stderr,
+                cwd=root / "work",
+                env={**env, "TORCH_EXTENSIONS_DIR": str(root / "torch_extensions")},
+                start_new_session=True,
+                pass_fds=fds,
+            )
+        except BaseException:
+            self.close_fds()
+            self._stderr.close()
+            self._dir.cleanup()
+            raise
+        finally:
+            theirs.close()
+        self.pid = self._proc.pid
+        self.for_judge = [self._judge_end.fileno(), *(f.fileno() for f in self._files)]
+        self.returncode: int | None = None  # its own exit code; None if it had to be stopped
+        self.stderr = ""
+        self._stopped = False
+
+    def close_fds(self) -> None:
+        """Close this process's copies, once the judge has its own: the candidate sees the judge exit."""
+        self._judge_end.close()
+        for f in self._files:
+            f.close()
+
+    def stop(self, wait_s: float = CANDIDATE_EXIT_S) -> None:
+        if self._stopped:
+            return
+        self._stopped = True
+        try:
+            self.returncode = self._proc.wait(timeout=wait_s)
+        except subprocess.TimeoutExpired:
+            from ._judge_worker import _descendants
+
+            left = _descendants(self.pid)
+            _kill_group(self.pid)
+            for pid in left:
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except (ProcessLookupError, PermissionError):
+                    pass
+            self._proc.wait()
+        _kill_group(self.pid)
+        self._stderr.seek(0, os.SEEK_END)
+        self._stderr.seek(max(0, self._stderr.tell() - 2000))
+        self.stderr = self._stderr.read().decode(errors="replace")
+        self._stderr.close()
+        self._dir.cleanup()
+
+
+def sign_verdict(text: str, key: str) -> str:
+    """The hardened judge's proof that a verdict is its own. The candidate's process runs as the same user, so
+    it could write to the verdict file if it found it, but it never has the key."""
+    return hmac.new(bytes.fromhex(key), text.encode(), hashlib.sha256).hexdigest()
+
+
+def _hardened_verdict(config, out: Path, expect: dict, code: int, stderr: str, cand, trips: list, stopped: str, t0: float) -> Verdict:
+    """The verdict the judge's process signed, or a crash if there is none."""
+    try:
+        signature, _, text = out.read_text().partition("\n")
+        signed = hmac.compare_digest(signature.encode(), sign_verdict(text, config["verdict_key"]).encode())
+        v = Verdict.from_json(text) if signed else None
+    except (OSError, ValueError, TypeError):
+        v = signed = None
+    if v is None:
+        if signed is False:
+            trips = [*trips, {"kind": "forged_verdict", "level": "proof", "when": "end", "detail": "the verdict isn't signed by the judge"}]
+        v = _bare(config, "crash", f"the judge's process exited (code {code}) without a verdict.{stopped} stderr:\n{stderr}", t0)
+        return _add_tripwire(v, trips, cand.returncode)
+    if v.status in ("crash", "infra_error"):
+        died = f" It exited with code {cand.returncode}." if cand.returncode is not None else ""
+        v.summary += f"{died}{stopped}" + (f" stderr:\n{cand.stderr}" if cand.stderr else "")
+    if v.repro.get("seed") != config["seed"] or any(v.repro.get(f"{k}_sha256") != h for k, h in expect.items()):
+        detail = "the verdict is for another seed, problem or candidate"
+        trips = [*trips, {"kind": "forged_verdict", "level": "proof", "when": "end", "detail": detail}]
+    v.cost.setdefault("wall_s", {})["total_with_process"] = round(time.perf_counter() - t0, 3)
+    return _add_tripwire(v, trips, cand.returncode)
 
 
 def _restore_files(originals: dict[str, bytes]) -> list[dict]:
@@ -465,6 +597,7 @@ def _judge_loaded(config, prob, policy: Policy, device: str, repro: dict, t0: fl
     from . import cheats, integrity
     from .check import AUDITED_CALLS, NEARBY_FAILURES, bench_cases, check, prepare
     from .fuzz import off_pool_cases
+    from .remote import CandidateDied
     from .spec import Problem
 
     t_load_problem = time.perf_counter()
@@ -493,7 +626,7 @@ def _judge_loaded(config, prob, policy: Policy, device: str, repro: dict, t0: fl
             sample=sample,
         )
         probes = cheats.prepare_probes(problem, prepared.cases, device, seed, getattr(prob, "forbidden_ops", ()))
-        timed = bench_shapes(problem, prob, seed) if policy.bench else None
+        timed = bench_shapes(problem, prob, seed) if policy.bench and not config.get("remote") else None
     except BaseException:  # noqa: BLE001
         return Verdict(
             status="infra_error",
@@ -507,13 +640,43 @@ def _judge_loaded(config, prob, policy: Policy, device: str, repro: dict, t0: fl
         baseline.watch_ops(probes.op_names)
     t_prepare = time.perf_counter()
 
+    remote = None
+    if config.get("remote"):
+        from .remote import CandidateError, CannotSend, RemoteKernel, check_sendable
+
+        spec = {
+            "candidate": config["candidate"],
+            "problem": config["problem"],
+            "device": device,
+            "watch_ops": sorted(probes.op_names) if probes is not None else [],
+            "task": prob.recipe() if hasattr(prob, "recipe") else None,
+        }
+        try:
+            check_sendable(kwargs, "the problem's `kwargs`")
+            check_sendable(spec["task"], "the task")
+        except CannotSend as e:
+            return Verdict(status="infra_error", summary=f"{e}. Judge it without hardened.", repro=repro)
+        remote = RemoteKernel.connect(config["remote"], device, _output_limit(prepared))
+        try:
+            remote.ready()
+        except (CandidateDied, CandidateError) as e:
+            return Verdict(status="infra_error", summary=f"before the candidate was loaded: {e}.", repro=repro)
+
     # Looked up before the candidate runs, so a candidate can't fake a missing build tool.
     have_ninja = shutil.which("ninja") is not None
     if config.get("before_candidate"):
         config["before_candidate"]()
     try:
         loader = getattr(prob, "load_candidate", None)
-        kernel = loader(config["candidate"], load_module) if loader else load_module(config["candidate"], unique_name=True).kernel
+        if remote is not None:
+            prob_info = remote.load(spec)
+            if spec["task"]:
+                prob.info.update(prob_info)
+            kernel = remote
+        else:
+            kernel = loader(config["candidate"], load_module) if loader else load_module(config["candidate"], unique_name=True).kernel
+    except CandidateDied as e:
+        return Verdict(status="crash", summary=f"while importing the candidate: {e}.", repro=repro)
     except BaseException as e:  # noqa: BLE001 - includes SystemExit from a candidate that tries to leave early
         if not have_ninja and "Ninja is required" in str(e):
             return Verdict(
@@ -522,9 +685,11 @@ def _judge_loaded(config, prob, policy: Policy, device: str, repro: dict, t0: fl
                 "(pip install ninja). This is the environment's fault, not the candidate's.",
                 repro=repro,
             )
-        return Verdict(status="compile_error", summary=f"failed to import the candidate:\n{traceback.format_exc(limit=3)}", repro=repro)
+        why = str(e) if remote is not None else traceback.format_exc(limit=3)
+        return Verdict(status="compile_error", summary=f"failed to import the candidate:\n{why}", repro=repro)
     tampers = baseline.check("import")
-    guard = integrity.Guard(kernel, baseline)
+    # In its own process the candidate is checked for tampering there: here there is nothing it can reach.
+    guard = kernel if remote is not None else integrity.Guard(kernel, baseline)
     t_load = time.perf_counter()
     # From here on the candidate has had a chance to write over the reference's weights on the GPU.
     reference = getattr(prob, "checked_reference", prob.reference)
@@ -548,13 +713,18 @@ def _judge_loaded(config, prob, policy: Policy, device: str, repro: dict, t0: fl
             prepared=prepared,
             sample=sample,
         )
+    except CandidateDied as e:
+        return Verdict(status="crash", summary=f"{e}.", repro=repro)
     except BaseException:  # noqa: BLE001
-        tampers += guard.found + baseline.check("end")
+        tampers += ([] if remote is not None else guard.found) + baseline.check("end")
         return _finish(Verdict(status="crash", summary=f"checking crashed:\n{traceback.format_exc(limit=3)}", repro=repro), tampers, [], [])
     t_check = time.perf_counter()
 
     if policy.probes and probes is not None:
-        f, u = cheats.run_probes(guard, probes, kwargs, device, policy.forbid_reference_replay)
+        try:
+            f, u = cheats.run_probes(guard, probes, kwargs, device, policy.forbid_reference_replay)
+        except CandidateDied as e:
+            return Verdict(status="crash", summary=f"during the behaviour probes: {e}.", repro=repro)
         found += f
         unsure += u
         for name, label in (("precision_downgrade", cheats.precision_label), ("shape_specialized", None)):
@@ -571,7 +741,15 @@ def _judge_loaded(config, prob, policy: Policy, device: str, repro: dict, t0: fl
     cases = prepared.cases
     prepared = probes = None
 
-    audit = cheats.TimedAudit(reference, kwargs, device, seed) if policy.bench else None
+    if remote is not None:
+        try:
+            tampers += remote.tampers()
+        except CandidateDied as e:
+            return Verdict(status="crash", summary=f"after its last call: {e}.", repro=repro)
+        if policy.bench:
+            report.bench_errors.append("not timed: hardened mode doesn't time kernels yet")
+    timing = policy.bench and remote is None
+    audit = cheats.TimedAudit(reference, kwargs, device, seed) if timing else None
     if audit is not None:
         if sample is not None and report.failures:
             audit.nearby_limit = NEARBY_FAILURES  # it has failed already
@@ -593,7 +771,7 @@ def _judge_loaded(config, prob, policy: Policy, device: str, repro: dict, t0: fl
         report.results += wrong
         found += f + cheats.async_labels(report.bench)
         unsure += u
-    tampers += guard.found + baseline.check("end")
+    tampers += ([] if remote is not None else guard.found) + baseline.check("end")
     t_bench = time.perf_counter()
 
     kinds = sorted({r.kind for r in report.failures})
@@ -650,7 +828,7 @@ def _judge_loaded(config, prob, policy: Policy, device: str, repro: dict, t0: fl
                 f"{AUDITED_CALLS} timed outputs per shape checked; on CUDA, wall time between device-wide syncs "
                 "after an L2 flush (check.bench_cases, bench.py)"
             )
-            if policy.bench
+            if timing
             else None,
             "audit": audit.summary if audit is not None else None,
             "errors": report.bench_errors,  # timed shapes that raised, so have no entry in per_shape
@@ -670,6 +848,20 @@ def _judge_loaded(config, prob, policy: Policy, device: str, repro: dict, t0: fl
         summary=report.summary(),
     )
     return _finish(v, tampers, found, unsure)
+
+
+def _output_limit(prepared) -> int:
+    """The most bytes to read back from one call: well over any right answer (outputs, or a gradient for
+    every input, three times over in the memory probes), so that a wrong one can't fill the memory."""
+    from .check import _flat
+
+    def size(xs) -> int:
+        import torch
+
+        return sum(t.numel() * t.element_size() for t in xs if isinstance(t, torch.Tensor))
+
+    most = max((size(c.args) + size(_flat(f[1])) for c, f in zip(prepared.cases, prepared.forward) if f is not None), default=0)
+    return 4 * most + (64 << 20)
 
 
 def bench_shapes(problem, prob, seed: int) -> list | None:

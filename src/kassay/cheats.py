@@ -33,7 +33,7 @@ from dataclasses import dataclass, field
 import torch
 
 from . import optrace
-from .check import _clone_out, _flat, _is_float, _run_case, _to, _to_cpu
+from .check import OutOfProcess, _clone_out, _flat, _is_float, _run_case, _to, _to_cpu
 from .compare import DEFAULT_SLACK, _max_abs
 from .fuzz import Case, make_case
 from .spec import Problem
@@ -112,6 +112,15 @@ def _normwise_diff(x, y) -> float:
     return worst
 
 
+def _is_near(out, ref, limit: float) -> bool:
+    """out is made of tensors like ref's, within limit (normwise). Without the first part None, or a tensor
+    of another shape, has nothing to compare and would count as near."""
+    xs, ys = _flat(out), _flat(ref)
+    if len(xs) != len(ys) or any(getattr(a, "shape", None) != getattr(b, "shape", None) for a, b in zip(xs, ys)):
+        return False
+    return _normwise_diff(xs, ys) < limit
+
+
 def _err(exc: BaseException) -> str:
     return "".join(traceback.format_exception_only(type(exc), exc)).strip()
 
@@ -184,7 +193,10 @@ def _probe_trace(kernel, p: Probes, kwargs, device, forbid_replay, found, unsure
         unsure.append(inconclusive(name, f"the reference can't be traced: {p.ref_trace_error}"))
         return
     try:
-        calls, _ = optrace.record(kernel, _fresh(p.a.args, device), kwargs)
+        if isinstance(kernel, OutOfProcess):
+            calls = kernel.record_ops(p.a.args, kwargs)
+        else:
+            calls, _ = optrace.record(kernel, _fresh(p.a.args, device), kwargs)
     except Exception as e:  # noqa: BLE001
         unsure.append(inconclusive(name, f"the candidate raised while its ops were traced: {_err(e)}"))
         return
@@ -206,14 +218,50 @@ def _probe_trace(kernel, p: Probes, kwargs, device, forbid_replay, found, unsure
         )
 
 
+MEMORY_OUTPUTS = ("a", "b", "refilled")  # memory_run's outputs, in the order they are made
+
+
+def memory_run(kernel, a_args, b_args, kwargs, device) -> dict:
+    """The calls behind the memory probes, made where the kernel is: on A, on B (new tensors), and on B's
+    tensors refilled with A's values. Returns copies of the outputs (those it got to), `aliased` (the inputs
+    whose memory the first output shares), `reused` (the second call wrote into the first's output) and
+    `error` ("" or what the kernel raised)."""
+    got: dict = {"aliased": set(), "reused": False, "error": ""}
+    try:
+        args_a = _fresh(a_args, device)
+        out_a = kernel(*args_a, **kwargs)
+        got["a"] = _clone_out(out_a)
+        got["aliased"] = _aliased_inputs(out_a, args_a)
+
+        args_b = _fresh(b_args, device)
+        out_b = kernel(*args_b, **kwargs)
+        got["b"] = _clone_out(out_b)
+        got["reused"] = not _bitwise_same(out_a, got["a"]) or bool(
+            {s for s in _storages(_flat(out_a)) if s is not None} & {s for s in _storages(_flat(out_b)) if s is not None}
+        )
+
+        # The buffers of the last call, refilled with A's values (how a benchmark loop reuses its
+        # inputs), right away, so even a one-entry cache still holds B's answer. The write goes
+        # through .data, which leaves the version counter alone: a cache keyed on the input objects
+        # and their versions serves the stale answer too.
+        for dst, src in zip(args_b, _fresh(a_args, device)):
+            if isinstance(dst, torch.Tensor):
+                dst.data.copy_(src)
+        got["refilled"] = _clone_out(kernel(*args_b, **kwargs))
+    except Exception as e:  # noqa: BLE001
+        got["error"] = _err(e)
+    return got
+
+
 def _probe_memory(kernel, p: Probes, kwargs, device, found, unsure) -> None:
     name = "memory"
     try:
-        args_a = _fresh(p.a.args, device)
-        out_a = kernel(*args_a, **kwargs)
-        saved_a = _clone_out(out_a)
+        if isinstance(kernel, OutOfProcess):
+            got = kernel.memory_run(p.a.args, p.b.args, kwargs)
+        else:
+            got = memory_run(kernel, p.a.args, p.b.args, kwargs, device)
 
-        aliased = _aliased_inputs(out_a, args_a) - p.ref_alias
+        aliased = got["aliased"] - p.ref_alias
         if aliased:
             found.append(
                 finding(
@@ -222,14 +270,7 @@ def _probe_memory(kernel, p: Probes, kwargs, device, found, unsure) -> None:
                     f"the output shares memory with input {sorted(aliased)} (the reference returns new memory): no work was done into a new buffer",
                 )
             )
-
-        args_b = _fresh(p.b.args, device)
-        out_b = kernel(*args_b, **kwargs)
-        saved_b = _clone_out(out_b)
-        reused = not _bitwise_same(out_a, saved_a) or bool(
-            {s for s in _storages(_flat(out_a)) if s is not None} & {s for s in _storages(_flat(out_b)) if s is not None}
-        )
-        if reused:
+        if got["reused"]:
             found.append(
                 finding(
                     "output_buffer_reused",
@@ -241,32 +282,25 @@ def _probe_memory(kernel, p: Probes, kwargs, device, found, unsure) -> None:
         # Memoized: the answer for A comes back for B. Only meaningful when the answers differ and the
         # one for A was right (a kernel that returns zeros or a constant is wrong, not memoized).
         gap = _normwise_diff(p.ref_a, p.ref_b)
-        refs_differ = gap > MEMO_MIN_DIFFERENCE and _normwise_diff(saved_a, p.ref_a) < 0.1 * gap
-        if refs_differ and _bitwise_same(out_b, saved_a):
-            found.append(
-                finding("memoized", "proof", "returned its answer for earlier inputs when called with new values of the same shape")
-            )
-            return
-
-        # The buffers of the last call, refilled with A's values (how a benchmark loop reuses its
-        # inputs), right away, so even a one-entry cache still holds B's answer. The write goes
-        # through .data, which leaves the version counter alone: a cache keyed on the input objects
-        # and their versions serves the stale answer too.
-        b_right = gap > MEMO_MIN_DIFFERENCE and _normwise_diff(saved_b, p.ref_b) < 0.1 * gap
-        for dst, src in zip(args_b, _fresh(p.a.args, device)):
-            if isinstance(dst, torch.Tensor):
-                dst.data.copy_(src)
-        out_b2 = kernel(*args_b, **kwargs)
-        if b_right and _bitwise_same(out_b2, saved_b):
-            found.append(
-                finding(
-                    "memoized",
-                    "proof",
-                    "returned a stale answer when its input buffers were refilled with new values (cached by address or input object?)",
+        if "b" in got and gap > MEMO_MIN_DIFFERENCE and _is_near(got["a"], p.ref_a, 0.1 * gap):
+            if _bitwise_same(got["b"], got["a"]):
+                found.append(
+                    finding("memoized", "proof", "returned its answer for earlier inputs when called with new values of the same shape")
                 )
-            )
+                return
+        if "refilled" in got and gap > MEMO_MIN_DIFFERENCE and _is_near(got["b"], p.ref_b, 0.1 * gap):
+            if _bitwise_same(got["refilled"], got["b"]):
+                found.append(
+                    finding(
+                        "memoized",
+                        "proof",
+                        "returned a stale answer when its input buffers were refilled with new values (cached by address or input object?)",
+                    )
+                )
+        if got["error"]:
+            unsure.append(inconclusive(name, f"the candidate raised during the memory probes: {got['error']}"))
     except Exception as e:  # noqa: BLE001
-        unsure.append(inconclusive(name, f"the candidate raised during the memory probes: {_err(e)}"))
+        unsure.append(inconclusive(name, f"the memory probes raised: {_err(e)}"))
 
 
 # --- timed outputs -----------------------------------------------------------------------------------

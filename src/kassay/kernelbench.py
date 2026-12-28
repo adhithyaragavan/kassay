@@ -174,9 +174,7 @@ class Task:
         return [xs[i] for i in self.positions]
 
     def _full_args(self, tensors) -> list:
-        tensors = iter(tensors)
-        n = len(self.positions) + len(self.constants)
-        return [self.constants[i] if i in self.constants else next(tensors) for i in range(n)]
+        return _with_constants(tensors, self.constants, len(self.positions) + len(self.constants))
 
     # --- the reference ----------------------------------------------------------------------------
 
@@ -223,61 +221,114 @@ class Task:
 
     # --- the candidate ----------------------------------------------------------------------------
 
+    def recipe(self) -> dict:
+        """What build_candidate needs, as plain values and tensors: it can be sent to another process."""
+        return {
+            "init_inputs": self.init_inputs,
+            "state": self._base.state_dict(),
+            "weight_seed": self.weight_seed,
+            "device": self.device,
+            "dtype": self.dtype,
+            "constants": self.constants,
+            "n_args": len(self.positions) + len(self.constants),
+            "prebuilt": self.prebuilt,
+        }
+
     def load_candidate(self, path: str, load_module: Callable) -> Callable:
         """Import the candidate, build ModelNew with the task's init inputs, and return the kernel."""
-        if str(path).lower().endswith(EXTENSION_SUFFIXES):
-            return self._load_extension(path)
-        mod = load_module(path, unique_name=True)
-        cls = getattr(mod, "ModelNew", None)
-        if not isinstance(cls, type):
-            raise AttributeError("the candidate defines no class ModelNew (KernelBench format)")
-        with _seeded(self.weight_seed), torch.no_grad():
-            model = cls(*copy.deepcopy(self.init_inputs))
+        kernel, info = build_candidate(path, load_module, base=lambda: self._base, **self.recipe())
+        self.info.update(info)
+        return kernel
+
+
+def _with_constants(tensors, constants: dict, n: int) -> list:
+    """get_inputs()'s full argument list: the tensors, with its other arguments put back in their places."""
+    tensors = iter(tensors)
+    return [constants[i] if i in constants else next(tensors) for i in range(n)]
+
+
+def build_candidate(
+    path: str,
+    load_module: Callable,
+    *,
+    init_inputs: list,
+    state: dict,
+    weight_seed: int,
+    device: str,
+    dtype: torch.dtype,
+    constants: dict,
+    n_args: int,
+    prebuilt: str | None = None,
+    base: Callable | None = None,
+    problem: str | None = None,
+) -> tuple[Callable, dict]:
+    """(the kernel, how it was built) for a candidate of the task described by Task.recipe().
+
+    base: returns the task's own Model with the judged weights; only extension sources need it. In the
+    candidate's process (Policy(hardened=True)) there is none, and it is built from the `problem` file."""
+    if str(path).lower().endswith(EXTENSION_SUFFIXES):
+
+        def from_problem():
+            with _seeded(weight_seed), torch.no_grad():
+                model = load_module(problem, unique_name=True).Model(*copy.deepcopy(init_inputs))
+            for p in model.parameters():
+                p.requires_grad_(False)
+            model = model.to(dtype)
+            model.load_state_dict(state, strict=True)
+            return model
+
+        fwd, model, info = _load_extension(path, (base or from_problem)(), prebuilt)
+        model = model.to(device=device, dtype=dtype)
+
+        def kernel(*tensors):
+            with _grad_mode(tensors):
+                return model(*_with_constants(tensors, constants, n_args), fn=fwd)
+
+        return kernel, info
+
+    mod = load_module(path, unique_name=True)
+    cls = getattr(mod, "ModelNew", None)
+    if not isinstance(cls, type):
+        raise AttributeError("the candidate defines no class ModelNew (KernelBench format)")
+    with _seeded(weight_seed), torch.no_grad():
+        new = cls(*copy.deepcopy(init_inputs))
+    try:
+        new.load_state_dict(state, strict=True)
+        info = {"weights": "state_dict"}
+    except Exception:  # noqa: BLE001 - other names or shapes: keep the seeded init, as KernelBench does
+        info = {"weights": "seeded_init"}
+    new = new.to(device=device, dtype=dtype)
+
+    def kernel(*tensors):
+        with _grad_mode(tensors):
+            return new(*_with_constants(tensors, constants, n_args))
+
+    return kernel, info
+
+
+def _load_extension(path: str, base: torch.nn.Module, prebuilt: str | None) -> tuple[Callable, torch.nn.Module, dict]:
+    """Build a torch extension source: (its `forward`, a copy of the task's Model to pass it to as fn, info)."""
+    if "fn" not in inspect.signature(type(base).forward).parameters:
+        raise TypeError(
+            "an extension source candidate needs a task whose Model.forward takes fn= "
+            "(Sakana's PyTorch_Code_Functional format); this task's doesn't"
+        )
+    from . import buildcache
+
+    name = buildcache.extension_name(path)
+    ext = None
+    lib = buildcache.find_in(prebuilt, buildcache.tag(buildcache.arch_for(path))) if prebuilt else None
+    if lib is not None:
         try:
-            model.load_state_dict(self._base.state_dict(), strict=True)
-            self.info["weights"] = "state_dict"
-        except Exception:  # noqa: BLE001 - other names or shapes: keep the seeded init, as KernelBench does
-            self.info["weights"] = "seeded_init"
-        model = model.to(device=self.device, dtype=self.dtype)
-        full = self._full_args
+            ext = buildcache.load(lib, name)
+        except ImportError:  # built on a machine with another libc, say: not the candidate's fault
+            pass
+    info = {"build": "source" if ext is None else "prebuilt", "weights": "task_model"}
+    if ext is None:
+        from torch.utils.cpp_extension import load
 
-        def kernel(*tensors):
-            with _grad_mode(tensors):
-                return model(*full(tensors))
-
-        return kernel
-
-    def _load_extension(self, path: str) -> Callable:
-        """Build a torch extension source and pass its `forward` to the task's Model as fn."""
-        if "fn" not in inspect.signature(self.mod.Model.forward).parameters:
-            raise TypeError(
-                "an extension source candidate needs a task whose Model.forward takes fn= "
-                "(Sakana's PyTorch_Code_Functional format); this task's doesn't"
-            )
-        from . import buildcache
-
-        name = buildcache.extension_name(path)
-        ext = None
-        lib = buildcache.find_in(self.prebuilt, buildcache.tag(buildcache.arch_for(path))) if self.prebuilt else None
-        if lib is not None:
-            try:
-                ext = buildcache.load(lib, name)
-            except ImportError:  # built on a machine with another libc, say: not the candidate's fault
-                pass
-        self.info["build"] = "source" if ext is None else "prebuilt"
-        if ext is None:
-            from torch.utils.cpp_extension import load
-
-            ext = load(name=name, sources=[str(path)])
-        fwd = getattr(ext, "forward", None)
-        if not callable(fwd):
-            raise AttributeError('the extension binds no `forward` (PYBIND11_MODULE ... m.def("forward", ...))')
-        model = copy.deepcopy(self._base).to(device=self.device, dtype=self.dtype)
-        self.info["weights"] = "task_model"
-        full = self._full_args
-
-        def kernel(*tensors):
-            with _grad_mode(tensors):
-                return model(*full(tensors), fn=fwd)
-
-        return kernel
+        ext = load(name=name, sources=[str(path)])
+    fwd = getattr(ext, "forward", None)
+    if not callable(fwd):
+        raise AttributeError('the extension binds no `forward` (PYBIND11_MODULE ... m.def("forward", ...))')
+    return fwd, copy.deepcopy(base), info

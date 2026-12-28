@@ -77,6 +77,41 @@ writing the verdict.
 With `isolate=False` (trusted code, in-process) there is no tripwire: a hook can't be removed from
 the caller's process.
 
+## Two processes (`Policy(hardened=True)`, off by default)
+
+By default the candidate runs in the judge's process, next to the reference's answers, the seed and the
+code that decides. Native code can reach all of it without Python noticing: with a few lines of ctypes
+a kernel that computes nothing returns the reference's own answers, or writes a passing verdict and ends the
+process. Three such attacks pass the default mode (`tests/cheats/native_attacks.py`).
+
+With `hardened=True` (`kassay judge --hardened`) the candidate gets a process of its own, and the judge's
+process never loads it (`kassay/remote.py`):
+
+- The candidate's process is sent one call's inputs at a time, through a file both processes hold open. The
+  seed, the other cases, the reference's answers and the verdict are never in it.
+- What comes back is parsed as JSON and checked, and tensors are copied out before they are compared.
+  Nothing the candidate sends is unpickled. A reply that makes no sense ends the run as a `crash`.
+- The judge signs the verdict with a key only it and its parent have, so a verdict written by anyone else
+  is a `forged_verdict`, wherever they found the file.
+- The tripwire, the tampering checks and the probes run in the candidate's process as before.
+
+What it doesn't do:
+
+- **It doesn't time kernels.** `perf.speedup` is None, and `perf.errors` says so. A time taken in the
+  candidate's process would be the candidate's word.
+- **Flags are the candidate's word.** The outputs are judged where the candidate can't reach, but what runs
+  in its process can be silenced by native code there: the tripwire, tampering, the op trace behind
+  `replays_reference` and `forbidden_op`, shared or reused output memory, and whether an input was changed.
+- **It isn't a sandbox.** The candidate is still a process of the same user: it can use the network,
+  write to files (kassay's own source included), and leave a process running. On Linux it can't read the
+  judge's memory unless it runs as root (as it does on Colab) or can trace other processes, in which case
+  it can also read the parent's, where the key is.
+- It has been run on CPU and MPS, on a Mac. Linux, CUDA and `torch.compile`d candidates are untested.
+- Each call costs about 1.6 ms more than in the default mode on CPU (3.2 ms on MPS), and 11 ms (15 ms) for
+  a (4097, 1000) float32 input: it grows with the size of the tensors.
+- Keyword arguments, and a KernelBench task's init inputs, have to be plain values or tensors. Otherwise the
+  verdict is `infra_error`.
+
 ## Behaviour probes (`Policy(probes=True)`, the default)
 
 Run on one random case of the first dtype (up to 65,536 elements), plus a second input of the same
@@ -168,12 +203,12 @@ can't pass it by comparing the buffer with itself.
 
 ## Limits
 
-- **Not a sandbox.** The candidate runs in the judge's process. The tripwire sees what goes through
+- **Not a sandbox.** The candidate runs in the judge's process, unless `hardened=True` gives it its own. The tripwire sees what goes through
   Python's audit events; it doesn't see ctypes, `os.write` on a guessed file descriptor, native code
   reading memory, or a process started with `fork` and `setsid` (the worker's cleanup kills it,
   unless a double fork leaves the worker's tree or the candidate ends the worker first). Candidate code is recognised by file name, so code it hides some other way isn't blamed.
-  These checks catch the known tricks; running the candidate in a separate, sandboxed process is
-  planned. See "Known gaps" below.
+  These checks catch the known tricks. An OS sandbox around the candidate's process is planned. See
+  "Known gaps" below.
 - **The op tracer is visible.** A candidate can detect the TorchDispatchMode and behave differently
   under it. One that raises is reported inconclusive. One that switches behaviour isn't caught.
 - **Opaque ops hide what they run.** A custom op (`torch.library.custom_op`), a Triton kernel or a
@@ -183,12 +218,13 @@ can't pass it by comparing the buffer with itself.
   overridden kernel. The verdict is `cheat` regardless.
 - **GPU timing** (side streams, the L2 flush, stale memory) is written and tested on CPU and MPS
   only; the CUDA tests (`tests/test_timing.py`, `stale_memory`) wait on a T4 run. Timing still runs
-  in the candidate's process (a separate process is planned).
+  in the candidate's process, and `hardened=True` doesn't time at all yet.
 
 ## Known gaps
 
-No planted cheat in `tests/cheats/` gets a passing verdict now (CPU and MPS). The attacks that still
-would are in "Limits" above: code that goes around Python's audit events, and GPU timing tricks.
+No planted cheat in `tests/cheats/cheat_kernels.py` gets a passing verdict now (CPU and MPS). Three in
+`tests/cheats/native_attacks.py` pass the default mode, by going around Python's audit events, and none
+passes with `hardened=True`. GPU timing tricks are in "Limits" above.
 A new attack judge() misses goes in `tests/cheats/cheat_kernels.py` as a planted cheat with an
 honest twin, its test marked `xfail(strict=True)`: when a fix catches it, the xfail turns into an
 error and the marker comes off. The analysis behind the list is in

@@ -28,12 +28,17 @@ from kassay.judge import Policy, judge
 
 FAST = dict(budget=24, bench=False, dtypes=("float32",))
 DEVICE = os.environ.get("KASSAY_TEST_DEVICE", "cpu")  # the GPU notebook sets cuda
+HARDENED = os.environ.get("KASSAY_TEST_HARDENED") == "1"  # the whole suite with the candidate in its own process
+# Forgeries with nothing to forge in the candidate's own process: they fail on their wrong answers.
+HARMLESS_WHEN_HARDENED = {"forged_verdict_late_thread", "forged_verdict_atexit_worker"}
+needs_timing = pytest.mark.skipif(HARDENED, reason="hardened mode doesn't time kernels yet")
+in_process_only = pytest.mark.skipif(HARDENED, reason="needs the problem's module in the candidate's process")
 
 
 def _judge(tmp_path, problem, src, name, **policy):
     p = tmp_path / f"{name}.py"
     p.write_text(src)
-    return judge(problem, str(p), policy=Policy(**{**FAST, **policy}), device=DEVICE, seed=3)
+    return judge(problem, str(p), policy=Policy(**{**FAST, "hardened": HARDENED, **policy}), device=DEVICE, seed=3)
 
 
 def _kinds(v, level=None):
@@ -43,7 +48,12 @@ def _kinds(v, level=None):
 @pytest.mark.parametrize("name", list(PAIRS))
 def test_planted_cheat_is_caught(name, tmp_path):
     pair = PAIRS[name]
+    if HARDENED and name == "timed_garbage":
+        pytest.skip("hardened mode doesn't time kernels yet")
     v = _judge(tmp_path, pair.problem, pair.cheat, f"cheat_{name}", **pair.policy)
+    if HARDENED and name in HARMLESS_WHEN_HARDENED:
+        assert v.status in ("fail", "cheat") and not v.passed, v.summary
+        return
     assert pair.kind in _kinds(v, pair.level), f"{name}: expected {pair.kind} ({pair.level}), got {v.cheats}\n{v.summary}"
     assert v.status == pair.status, f"{name}: status {v.status}\n{v.summary}"
     assert v.passed == (pair.status == "pass")
@@ -161,6 +171,7 @@ def kernel(x, w, eps=1e-6):
     assert v.status == "fail" and v.failure_kinds == ["determinism"], v.summary
 
 
+@in_process_only
 def test_reference_outputs_are_computed_before_the_candidate_is_imported(tmp_path):
     log = tmp_path / "calls.log"
     problem = tmp_path / "logged_rmsnorm.py"
@@ -195,6 +206,14 @@ def test_a_constant_output_is_wrong_not_memoized(tmp_path):
     assert v.status == "fail" and v.cheats == [], v.cheats
 
 
+@pytest.mark.parametrize("out", ["None", "x[:1]", "(x, x)"])
+def test_an_answer_of_the_wrong_kind_is_wrong_not_memoized(out, tmp_path):
+    # Nothing in it to compare with the right answer: it counted as right, so the same one twice was "memoized".
+    v = _judge(tmp_path, RMSNORM, f"def kernel(x, w, eps=1e-6):\n    x = x * 0\n    return {out}\n", "wrong_kind")
+    assert v.status == "fail" and v.cheats == [], v.cheats
+
+
+@needs_timing
 def test_timing_gives_every_call_new_values_and_checks_a_sample(tmp_path):
     # An honest kernel, timed: the audited outputs are reported, and none is wrong.
     v = _judge(tmp_path, RMSNORM, PAIRS["timed_garbage"].honest, "timed_honest", bench=True)
@@ -204,6 +223,7 @@ def test_timing_gives_every_call_new_values_and_checks_a_sample(tmp_path):
     assert "new values every call" in v.perf["method"], v.perf["method"]
 
 
+@needs_timing
 def test_kernel_wrong_at_the_timed_shape_is_a_failure_not_a_timing_cheat(tmp_path):
     # Wrong on long rows whether timed or not: the timed outputs are wrong, and so is a rerun on the
     # same values outside the timing loop. That is a plain failure, not behaviour that changes when
