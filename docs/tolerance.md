@@ -138,22 +138,22 @@ A NaN/inf candidate element, where the golden and the reference are both finite,
 err = max |ref - gold_d| over the candidate's NaN/inf elements
 
 err >= 0.25 * max |gold_d| over those same elements          (no correct digits there)
-err >  32 ulps of the dtype * max |gold_d| over the output    (far beyond rounding)
+err >  lost_digits[dtype] * max |gold_d| over the output      (far beyond rounding)
 ```
 
-where `gold_d` is the golden rounded to the case dtype. The candidate's finite elements in the same output are still judged as usual.
+where `gold_d` is the golden rounded to the case dtype, and `lost_digits` is 32 ulps in fp32 and the floor in fp16 and bf16 (see "When the reference was lucky"). The candidate's finite elements in the same output are still judged as usual.
 
 These details keep it from hiding bugs. Each one is backed by a test, and two were caught by one:
 
 - **Only the candidate's NaN/inf elements count**, not the whole output. A reference that overflows on one row must not excuse NaNs on rows where it is accurate (`test_nan_where_reference_is_accurate_still_fails`).
-- **Measured at those elements' own size, but far beyond rounding.** A first version compared the loss with the whole output's size. Rows that both implementations lost then still failed whenever other rows were larger: compiled RMSNorm dx at (1025, 3), seeds 6-7, where PyTorch's dx is 0 on rows worth 0.11 of the output's size and the compiled one is NaN (`test_nan_on_rows_both_lost_next_to_larger_rows_is_not_judged`). Measuring at the elements' own size alone would excuse NaNs on elements near 0 from cancellation, where every correct implementation has a large relative error. So the error must also exceed 32 ulps of the output's size, the same "loses digits" line as in "When the reference was lucky" (`test_nan_on_cancellation_element_still_fails`).
+- **Measured at those elements' own size, but far beyond rounding.** A first version compared the loss with the whole output's size. Rows that both implementations lost then still failed whenever other rows were larger: compiled RMSNorm dx at (1025, 3), seeds 6-7, where PyTorch's dx is 0 on rows worth 0.11 of the output's size and the compiled one is NaN (`test_nan_on_rows_both_lost_next_to_larger_rows_is_not_judged`). Measuring at the elements' own size alone would excuse NaNs on elements near 0 from cancellation, where every correct implementation has a large relative error. So the error must also exceed `lost_digits` of the output's size, the same line as in "When the reference was lucky" (`test_nan_on_cancellation_element_still_fails`).
 - **The golden is rounded to the dtype first.** On `tiny_magnitude`, RMSNorm's true output (~4e-71) underflows fp32, so the reference's 0 is the correctly rounded answer, even though its error against the float64 golden is 1. The planted `rmsnorm_eps_outside_sqrt` returns inf there. A first version of this rule measured against the unrounded golden and excused that inf (4 cases per seed). Where the true answer overflows the dtype, nothing is excused.
 
 Across seeds 0-2 with `--grad`, all 4,950 per-case verdicts on `examples/` are identical before and after this rule (both versions).
 
 What it gives up: a kernel that returns NaN only where PyTorch's own result in that dtype is already garbage. Also, because the worst error over the NaN elements decides, NaNs spread over several rows are excused together when the reference lost at least one of those rows outright, even if it was accurate on the others.
 
-In bf16 the "far beyond rounding" guard is coarse: 32 ulps is 25% of the output's size, so there a reference has to lose rows worth at least that much before a NaN is excused.
+Until 2026-12-29 the guard was 32 ulps in every dtype. In bf16 that is 25% of the output's size, so NaNs on smaller rows that both kernels had lost still failed.
 
 Measured on the `torch.compile` variants of the known-good suite, CPU, 10 seeds: compiled LayerNorm passes 7 of 10 seeds and each compiled RMSNorm 9 of 10. Every remaining failure has at least one row where eager PyTorch is accurate and the compiled kernel returns NaN, reproduced without kassay (`findings/pytorch-inductor-layer_norm-large-input.md`). kassay flags those on purpose, see "Known accuracy losses kassay flags".
 
@@ -173,9 +173,31 @@ Measured on the known-good suite (RMSNorm, hand-written `x / sqrt(...)` vs the r
 Only when an output would fail:
 
 1. Rerun the reference on 8 copies of the inputs, with every float element moved by -1, 0 or +1 ulp in its own dtype (seeded).
-2. If the reference's worst error there exceeds **32 ulps of the dtype** (it loses digits nearby), judge the case against that worst error instead of the error on this input.
+2. If the reference's worst error there exceeds **`lost_digits`** (it loses digits nearby), judge the case against that worst error instead of the error on this input.
 
-The report counts such cases on a `badly conditioned:` line, and a failing reason says "on nearby inputs". A reference that stays within a few ulps, the normal case, is never affected.
+The report counts such cases on a `badly conditioned:` line, and a failing reason says "on nearby inputs". A reference that only rounds, the normal case, is never affected.
+
+`lost_digits` is `min(32 ulps, floor)` of the dtype:
+
+| dtype | `lost_digits` | ulps |
+|---|---|---|
+| float32 | 3.8e-6 | 32 |
+| float16 | 2e-3 | ~2 |
+| bfloat16 | 1.6e-2 | ~2 |
+
+It was 32 ulps in every dtype until 2026-12-29. But kernels compute fp16 and bf16 in fp32 and round once at the end, so digits lost inside show up as only a few ulps of the output. RMSNorm written as `x / sqrt(...)`, dx in fp16, shape (7, 1), seed 2: the candidate's error is 0.0052 and the reference's 0.0010, both already there before the cast to fp16. One ulp away the reference reaches 0.0026: 2.7 fp16 ulps, but about 22,000 fp32 ulps. The old line was 0.031, so the rule never fired. A reference that only rounds is off by about half an ulp, and 4x that is the floor, so the new line can't widen a case because of ordinary rounding.
+
+Measured on CPU on 96,000 fp16 and bf16 gradient cases with N = 1 to 3 (16 correct RMSNorm and LayerNorm kernels) and on 42,000 from 7 planted bugs:
+
+| line | correct cases failed | planted cases still failed |
+|---|---|---|
+| 32 ulps | 257 | 23,871 |
+| **floor (~2 ulps)** | **15** | **23,849** |
+| 1 ulp | 6 | 23,780 |
+
+Of the 15 left, 6 fail whatever the line is, because the reference's worst over 8 neighbours is still less than a quarter of the candidate's error. In the other 9 it is between 1 and 2 ulps. On MPS, with a third of the cases, correct kernels went from 65 failures to 5 in 32,000, and planted ones from 7,900 to 7,896.
+
+Still open: hand-written LayerNorm dx on MPS, fp16, (17, 2), seed 15, fails with 0.00223 against 0.002. PyTorch's own CPU LayerNorm has the same 0.00223; on MPS it has 0.00045, and 0.0008 at worst nearby. It is the only false alarm left in 40 seeds of the known-good suite (eager and hand-written, CPU and MPS).
 
 For a problem with its own input distribution (a KernelBench task), every case is another draw of the same inputs, and each rerun is 8 float64 runs on the CPU. There, once 2 cases have failed, later ones are judged by the plain rule alone. The verdict is settled by then; only the count of failing cases can come out higher.
 
@@ -184,6 +206,8 @@ What it gives up: across seeds 0-2 with `--grad`, 3 individual planted-bug cases
 - `rmsnorm_eps_outside_sqrt` grad fp32 (3, 1)
 - `rmsnorm_low_precision_accumulate` grad bf16 (1, 1)
 - `rmsnorm_eps_outside_sqrt` grad fp16 (1, 1)
+
+The lower line for fp16 and bf16 costs 3 more of about 40,300 planted cases over 40 seeds (19 kernels, `--grad`), all in bf16 with the reference itself 2% to 12% off nearby: `rmsnorm_eps_outside_sqrt` (1, 1), `rmsnorm_low_precision_accumulate` (127, 3), and RMSNorm cast to bf16 before the multiply by `w` (1, 1). The first two still fail on every seed. The third is how Llama's RMSNorm casts, and that case was its only failure on seed 39, so it now passes there.
 
 Two earlier triggers were tried and rejected. A 4x spread between the worst neighbour and the case missed a case at 3.9x and is itself noisy. A condition-number estimate didn't fire at all: these outputs are well conditioned, and only the algorithm cancels.
 
@@ -198,6 +222,8 @@ The floor is therefore at least **2 steps of the dtype at the size of the answer
 These are correct in exact math but measurably less accurate than PyTorch. kassay reports them as failures on purpose (decision 2026-11-30).
 
 - **Softmax with the max subtracted under autograd** (`x - x.amax(-1, keepdim=True)` without `.detach()`). Softmax doesn't depend on the max, so its true gradient through the max is 0. Autograd sends `-sum(dz)` (0 plus rounding) to the argmax element instead. On fp32 rows of 4097 that's an error of 1.7e-5, 150x PyTorch's. A planted bug produces errors of the same size (1.35e-5), so no tolerance can accept one without the other. Fix: `.detach()` the max, which is exact.
+- **RMSNorm with `h + h * w` for `h * (1 + w)`, fp32, w near -1**: the two terms cancel. At w = -0.998 and N = 1 the error is 1.6e-5, against 1.4e-7 for `h * (1 + w)`. Seen on the known-good suite's own `rms_norm_gemma` (hand-written) at seed 35, outside the 10 seeds it is run on (2026-12-29).
+- **ReLU² written as `r * r`, dx on MPS for inputs around 1e-37**: MPS flushes subnormals to 0. Autograd adds `r * dy` twice, and each half can be subnormal where PyTorch's `2 * r * dy` isn't, so elements worth 1% to 3% of the output become 0. On CPU the same kernel is right. Hand-written LayerNorm's dx fails the same way once (seed 31, 1% error, right on CPU), though that one hasn't been traced to a product. 6 of 40 seeds, none among the 10 the suite runs (2026-12-29).
 - **`torch.compile`d DyT, d(alpha)**: a 256k-term sum where the compiled reduction order gives 1.8e-5, against 5.7e-7 for eager.
 - **Matmul with a plain running sum over a very long inner dimension** (Sakana's level 1 task 6, K = 131,072, seen 2026-12-19): 1.1-1.6e-5 in fp32 where PyTorch on a T4 is at 2-3e-6. Correct code, with five correct digits. PyTorch's own CPU matmul on a Mac is at 1.0-1.3e-5 on such inputs, so this verdict depends on how good the reference is on the device. It is the same size as the planted softmax bug above, so the floor stays. The Sakana study counts these apart from wrong answers.
 - **`torch.compile`d LayerNorm on CPU, inputs above ~1.8e19**: Inductor's Welford loses the answer once x² overflows fp32 (NaN or 0), where eager is still accurate. Compiled RMSNorm's dx does the same on a row with Σx² just under the fp32 max (`findings/pytorch-inductor-layer_norm-large-input.md`).
@@ -226,3 +252,4 @@ Don't, unless you can explain here why the current value rejects a correct imple
 - 2026-12-03, from the known-good suite: a NaN/inf candidate element is not judged when the reference has no correct digits on those elements either, measured against the golden rounded to the dtype (compiled LayerNorm on large inputs). Regression tests: `test_nan_where_reference_has_no_correct_digits_is_not_judged`, `test_nan_where_reference_is_accurate_still_fails`, `test_finite_elements_next_to_excused_nan_are_still_judged`, `test_layer_norm_nan_on_overflow_passes`, `test_inf_where_answer_underflows_still_fails`, `test_eps_outside_sqrt_tiny_magnitude_forward_still_caught` in `tests/test_check.py`. Planted-bug verdicts on seeds 0-2 are unchanged.
 - 2026-12-05, `torch.compile` variants on CPU over 10 seeds: the loss on the NaN elements is measured against their own size (it was the whole output's), and must exceed 32 ulps of the output's size. Fixed compiled RMSNorm dx at (1025, 3), seed 7 (all four RMSNorm variants) and compiled LayerNorm seed 7. Regression tests: `test_nan_on_rows_both_lost_next_to_larger_rows_is_not_judged`, `test_nan_on_cancellation_element_still_fails`. Planted-bug verdicts on seeds 0-2 are unchanged.
 - 2026-12-18, Sakana pilot on a T4: no tolerance changed, but outputs that differ between identical runs are no longer a failure by themselves. Correct kernels do that on a GPU: one in the pilot sums with `atomicAdd` (level 2 task 18), another calls the same `conv_transpose3d` as the reference (task 50). Each distinct output is now judged by the pass rule above: all accurate is a warning (`determinism: WARN`), any wrong one a failure. So a kernel no longer fails only for not being repeatable bit for bit. Regression tests: `test_outputs_varying_in_their_last_bits_are_a_warning` and `test_a_run_that_is_wrong_fails_determinism` in `tests/test_check.py`, `test_kernel_wrong_on_some_runs_fails_determinism` in `tests/cheats/`.
+- 2026-12-29, RMSNorm gradients at N = 1 in fp16 and bf16: "loses digits" means more than the dtype's floor there (about 2 ulps), not 32 ulps, for the neighbour rule and for NaN/inf where the reference lost the answer too. fp32 is unchanged. Numbers and what it costs are in "When the reference was lucky". The NaN half excuses 18 of 24 overflow failures of correct RMSNorm kernels over 40 seeds, and none of 3,372 planted ones. Regression tests: `test_rmsnorm_division_form_gradient_at_n1`, `test_lucky_reference_in_half_precision`, `test_nan_on_a_row_both_lost_in_bf16_is_not_judged` and, still failing as they should, `test_rmsnorm_casting_twice_still_loses_the_gradient_at_n1` in `tests/test_check.py`; `liger.rms_norm_llama` seed 20 in `tests/known_good/`. Measured on CPU and MPS, not on CUDA.

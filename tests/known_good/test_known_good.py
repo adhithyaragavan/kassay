@@ -87,10 +87,11 @@ KNOWN_FALSE_POSITIVES = {
     ("liger.dyt", "compile", "cuda"): _TRITON_TANH_SUBNORMAL,
 }
 
-# Former false positives, fixed 2026-11-30. These run in quick mode too, as regression tests.
+# Former false positives, fixed 2026-11-30 (the last one 2026-12-29). These run in quick mode too, as regression tests.
 #  - RMSNorm/LayerNorm dx at N=1, 2: the reference's error was a lucky sample (neighbour rule).
 #  - fp16 RMSNorm dx at N=1 is subnormal in fp16, one step ~2% (subnormal-aware floor).
 #  - softmax max subtracted under autograd: examples now detach the max (flagged otherwise).
+#  - bf16 RMSNorm dx at N=1: digits lost in fp32 are few ulps of the output (lost-digits line in fp16/bf16).
 # Not re-verified after the fix: ("examples.softmax", "compile", "cpu"), since compile takes ~12 min here.
 FORMER_FALSE_POSITIVES = [
     ("examples.rmsnorm", "handwritten", "cpu", 8),
@@ -104,6 +105,7 @@ FORMER_FALSE_POSITIVES = [
     ("examples.softmax", "eager", "mps", 9),
     ("examples.softmax", "handwritten", "cpu", 9),
     ("liger.softmax", "handwritten", "cpu", 9),
+    ("liger.rms_norm_llama", "handwritten", "cpu", 20),
 ]
 
 

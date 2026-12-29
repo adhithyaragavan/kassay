@@ -35,9 +35,16 @@ GOLDEN_UNSTABLE = 1e-4
 # RMSNorm dx at N=1), that error is rounding luck and varies several-fold between inputs one ulp
 # apart, so a lucky sample would fail correct kernels. When a candidate fails, kassay reruns the
 # reference on 1-ulp neighbours of the inputs. If the reference loses digits there (worst error
-# above LOST_DIGITS_ULPS ulps of the dtype), the case is judged against that worst error.
-# A reference that stays within a few ulps, the normal case, is never affected. See docs/tolerance.md.
+# above _lost_digits(dtype)), the case is judged against that worst error.
+# A reference that only rounds, the normal case, is never affected. See docs/tolerance.md.
 LOST_DIGITS_ULPS = 32.0
+
+
+def _lost_digits(dtype: torch.dtype) -> float:
+    """The normwise error above which an implementation has lost digits, not just rounded: 32 ulps, or
+    the dtype's floor where that is less (fp16 and bf16, about 2 ulps). Kernels compute those in fp32
+    and round once at the end, so even a loss of thousands of fp32 ulps is only a few of theirs."""
+    return min(LOST_DIGITS_ULPS * torch.finfo(dtype).eps, ERROR_FLOOR.get(dtype, 1e-5))
 
 
 @dataclass
@@ -103,7 +110,7 @@ def _reference_lost_these(r64: torch.Tensor, g64: torch.Tensor, dtype: torch.dty
     - Measured on the candidate's NaN/inf elements only, at their own size: a reference that overflows
       on one row must not excuse NaNs on rows where it is accurate, and rows both lost must not be
       judged just because other rows of the output are larger.
-    - The error must also be far beyond rounding at the output's size (LOST_DIGITS_ULPS): elements
+    - The error must also be far beyond rounding at the output's size (_lost_digits): elements
       near 0 from cancellation have a large relative error in every correct implementation.
     - Measured against the golden rounded to the dtype, the best answer the dtype can hold. Where the
       true answer underflows (~4e-71 in fp32), the reference's 0 is correctly rounded, not lost; and
@@ -116,7 +123,7 @@ def _reference_lost_these(r64: torch.Tensor, g64: torch.Tensor, dtype: torch.dty
     if bad_scale == 0:
         return False
     err = (r64[bad] - gd[bad]).abs().max().item()
-    return err >= NOT_JUDGED_REF_ERROR * bad_scale and err > LOST_DIGITS_ULPS * torch.finfo(dtype).eps * out_scale
+    return err >= NOT_JUDGED_REF_ERROR * bad_scale and err > _lost_digits(dtype) * out_scale
 
 
 def _floor(dtype: torch.dtype, scale: float) -> float:
@@ -242,7 +249,7 @@ def compare_outputs(cand, ref, gold, slack: float = DEFAULT_SLACK, perturbed_gol
                 del c, r, g, c64, r64, g64, gf, rf, cf, bad, special, mask
                 nbs = _worst_neighbour_errors(neighbours)
             nb_err = nbs.get(i, 0.0)
-            if nb_err > max(re, LOST_DIGITS_ULPS * torch.finfo(dtype).eps):
+            if nb_err > max(re, _lost_digits(dtype)):
                 re = nb_err
                 thr = max(slack * re, floor)
                 widened.append(i)

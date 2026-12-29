@@ -521,6 +521,20 @@ def test_nan_on_cancellation_element_still_fails():
     assert not cmp.ok and "NaN/inf" in cmp.reason
 
 
+# RMSNorm dx on large inputs, bf16 (16, 2), seed 38: both kernels overflowed on a row worth 0.19 of the output.
+def test_nan_on_a_row_both_lost_in_bf16_is_not_judged():
+    gold = torch.tensor([[0.1359, -0.2105], [-0.0191, 0.0396]], dtype=torch.float64)
+    ref = torch.tensor([[0.1359, -0.2105], [0.0, 0.0]], dtype=torch.bfloat16)
+    cand = torch.tensor([[0.1359, -0.2105], [float("nan")] * 2], dtype=torch.bfloat16)
+    cmp = compare_outputs(cand, ref, gold)
+    assert cmp.ok and cmp.not_judged == [0], cmp.reason
+    # Off by one bf16 step of the output's size on a small element: rounding, not a lost answer.
+    gold = torch.tensor([1.0, 0.0078125], dtype=torch.float64)
+    ref = torch.tensor([1.0, 0.015625], dtype=torch.bfloat16)
+    cand = torch.tensor([1.0, float("nan")], dtype=torch.bfloat16)
+    assert not compare_outputs(cand, ref, gold).ok
+
+
 def test_bench_gives_every_call_new_values_and_the_reference_the_same_sequence():
     # A cache keyed on the input objects, or on a fingerprint of the values, must miss every timed call.
     from kassay.check import BENCH_PILOT_CALLS, BENCH_WARMUP, bench_cases
@@ -792,18 +806,41 @@ def test_timed_output_wrong_is_not_said_of_a_kernel_that_fails_untimed_too():
     assert len(wrong) == 4 and found == []
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason="known false positive with grad=True, found 2026-12-28")
-def test_rmsnorm_division_form_gradient_at_n1():
-    # w * x / sqrt(mean(x^2) + eps), as RMSNorm is usually written: 1 failing case in 12 seeds, at N = 1 in fp16
-    # (error 0.0052). The gradient there is what is left of 1 - x^2 / (x^2 + eps), and the reference's rsqrt form
-    # is luckier with it. (With x.float() written twice, autograd adds the two halves in fp16 and loses the
-    # gradient altogether, whatever the formula: 37 cases in 12 seeds. Failing that one is right.)
-    def reference(x, w, eps=1e-6):
-        xf = upcast(x)
-        return (xf * torch.rsqrt(xf.pow(2).mean(-1, keepdim=True) + eps) * upcast(w)).to(x.dtype)
+# RMSNorm dx at N=1 is what is left of 1 - x^2 / (x^2 + eps): the digits are lost in fp32, inside the
+# kernel, so in fp16/bf16 the loss is a few ulps of the output, far below 32 (docs/tolerance.md, 2026-12-29).
+def _rmsnorm_reference(x, w, eps=1e-6):
+    xf = upcast(x)
+    return (xf * torch.rsqrt(xf.pow(2).mean(-1, keepdim=True) + eps) * upcast(w)).to(x.dtype)
 
+
+def test_rmsnorm_division_form_gradient_at_n1():
     def divides(x, w, eps=1e-6):
         xf = x.float()
         return (w.float() * (xf / torch.sqrt(xf.square().mean(-1, keepdim=True) + eps))).to(x.dtype)
 
-    assert_correct(divides, reference, [T("B", "N"), T("N")], device="cpu", grad=True, seed=2, shrink_failures=False)
+    r = check(divides, _rmsnorm_reference, [T("B", "N"), T("N")], device="cpu", grad=True, seed=2)
+    assert r.passed, r.summary()
+    assert any(c.widened for c in r.results)
+
+
+def test_rmsnorm_casting_twice_still_loses_the_gradient_at_n1():
+    # Autograd adds the two halves of dx in the input's dtype, where they cancel: a real loss.
+    def casts_twice(x, w, eps=1e-6):
+        return (x.float() * torch.rsqrt(x.float().pow(2).mean(-1, keepdim=True) + eps) * w.float()).to(x.dtype)
+
+    r = check(casts_twice, _rmsnorm_reference, [T("B", "N"), T("N")], device="cpu", grad=True, seed=2, shrink_failures=False)
+    assert any(f.kind.startswith("grad/") and f.dims["N"] == 1 for f in r.failures), r.summary()
+
+
+@pytest.mark.parametrize("dtype,lost,kept", [(torch.float16, 0.00263, 0.0015), (torch.bfloat16, 0.03, 0.012)])
+def test_lucky_reference_in_half_precision(dtype, lost, kept):
+    gold = torch.ones(8, dtype=torch.float64)
+    ref = torch.ones(8, dtype=dtype)
+    cand = torch.full((8,), 1 + 2 * lost, dtype=dtype)
+    nb = lambda err: lambda: [(torch.ones(8, dtype=dtype), torch.full((8,), 1 / (1 + err), dtype=torch.float64))]  # noqa: E731
+    assert not compare_outputs(cand, ref, gold).ok
+    cmp = compare_outputs(cand, ref, gold, neighbours=nb(lost))
+    assert cmp.ok and cmp.widened == [0], cmp.reason
+    # Nearby errors below the dtype's floor are ordinary rounding: the case is judged as it stands.
+    cmp = compare_outputs(cand, ref, gold, neighbours=nb(kept))
+    assert not cmp.ok and not cmp.widened
