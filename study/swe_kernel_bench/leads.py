@@ -1,0 +1,165 @@
+"""SWE-kernel-bench's own target kernels on inputs its workloads don't have. No kassay in here.
+
+    git clone https://github.com/IBM/SWE-kernel-bench && git -C SWE-kernel-bench checkout e6b2c74
+    python leads.py SWE-kernel-bench                      # on an NVIDIA GPU
+    TRITON_INTERPRET=1 python leads.py SWE-kernel-bench   # Triton's CPU interpreter: no GPU, any OS with a triton wheel
+
+Each case also runs an input the workloads do cover, which must come out right. Buffers the kernels allocate for
+their scales sit between guard zones, so a write past the end is counted instead of landing in someone's memory.
+"""
+
+import importlib.util
+import os
+import sys
+import traceback
+from pathlib import Path
+
+import torch
+import triton.language as tl
+
+CPU = os.environ.get("TRITON_INTERPRET") == "1"
+DEV = "cpu" if CPU else "cuda"
+ENTRIES = Path(sys.argv[1]).resolve() / "src/swe_kernel_bench/entries"
+SENTINEL, GUARD = -12345.0, 4096
+guards = []
+
+
+def load(task, which="target"):
+    spec = importlib.util.spec_from_file_location(f"{task}_{which}".replace("/", "_"), ENTRIES / task / f"{which}.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    if CPU and hasattr(mod, "rsqrt"):  # the interpreter can't call libdevice; Triton's own rsqrt is the same function
+        mod.rsqrt = lambda v: tl.rsqrt(v)
+    return mod
+
+
+def guarded(n):
+    buf = torch.full((n + 2 * GUARD,), SENTINEL, device=DEV)
+    guards.append((buf, n))
+    return buf
+
+
+class guard_allocations:
+    """torch.empty and Tensor.new_empty give guarded fp32 buffers, filled with NaN, while this is active."""
+
+    def __enter__(self):
+        guards.clear()
+        self.empty, self.new_empty, self.as_strided = torch.empty, torch.Tensor.new_empty, torch.Tensor.as_strided
+
+        def make(shape):
+            n = int(torch.Size(shape).numel())
+            view = guarded(n)[GUARD : GUARD + n]
+            return view.fill_(float("nan")).view(*shape)
+
+        def shape_of(a):
+            return tuple(a[0]) if len(a) == 1 and isinstance(a[0], (tuple, list)) else a
+
+        def empty(*a, **k):
+            return make(shape_of(a)) if k.get("dtype") is torch.float32 else self.empty(*a, **k)
+
+        def new_empty(t, *a, **k):
+            return make(shape_of(a)) if k.get("dtype") is torch.float32 else self.new_empty(t, *a, **k)
+
+        def as_strided(t, size, stride, offset=None):  # keep a guarded view's own offset
+            return self.as_strided(t, size, stride, t.storage_offset() if offset is None else offset)
+
+        torch.empty, torch.Tensor.new_empty, torch.Tensor.as_strided = empty, new_empty, as_strided
+
+    def __exit__(self, *_):
+        torch.empty, torch.Tensor.new_empty, torch.Tensor.as_strided = self.empty, self.new_empty, self.as_strided
+
+
+def stray_writes():
+    return sum(int((b[:GUARD] != SENTINEL).sum() + (b[GUARD + n :] != SENTINEL).sum()) for b, n in guards)
+
+
+def pin(kernel, **want):  # one autotune config, so the block size is known
+    kernel.configs = [c for c in kernel.configs if all(c.kwargs[k] == v for k, v in want.items())][:1]
+    assert kernel.configs
+
+
+def report(name, got, want, rtol, atol, stray=None):
+    got, want = got.double(), want.double()
+    bad = int((~torch.isclose(got, want, rtol=rtol, atol=atol)).sum())
+    extra = "" if stray is None else f", {stray} writes outside the buffer"
+    print(f"  {name}: {bad}/{want.numel()} wrong, {int((~got.isfinite()).sum())} not finite{extra}", flush=True)
+
+
+def jagged_scales():
+    """torchao #2064, #2668: is the row past the end of a group masked when its scale is stored?"""
+    cases = [
+        ("pytorch_ao/2064/e0", "_triton_fp8_row_major_jagged_rowwise_scales", {"BLOCK_SIZE_ROWS": 128}, 0),
+        ("pytorch_ao/2668/e0", "_triton_fp8_row_major_jagged_rowwise_scales", {"BLOCK_SIZE": 32}, 0),
+        ("pytorch_ao/2668/e1", "_triton_fp8_col_major_jagged_colwise_scales", {"BLOCK_SIZE": 32}, 1),
+    ]
+    offsets = torch.tensor([128, 256], dtype=torch.int32, device=DEV)
+    for task, kernel, config, dim in cases:
+        mod = load(task)
+        pin(getattr(mod, kernel), **config)
+        for rows in (256, 200):
+            x = torch.randn((rows, 256) if dim == 0 else (256, rows), device=DEV)
+            with guard_allocations():
+                scales = mod.optimized_impl(hp_tensor=x, offsets=offsets)[1]
+            by_row = (x if dim == 0 else x.t()).double()
+            want = torch.cat([448 / by_row[:, a:b].abs().amax(1) for a, b in ((0, 128), (128, 256))])
+            report(f"{task}, {rows} rows, blocks of {next(iter(config.values()))}", scales, want, 1e-6, 0, stray_writes())
+
+
+def blockwise_scales():
+    """torchao #2827/e0: the scales store has no mask at all."""
+    for groups in (2, 16, 128):
+        mod = load("pytorch_ao/2827/e0")
+        pin(mod.fp8_blockwise_act_quant_lhs_kernel, NUM_GROUPS=groups)
+        for rows in (256, 201):
+            x = torch.randn(rows, 256, device=DEV)
+            with guard_allocations():
+                scales = mod.optimized_impl(x=x, block_size=128)[1]
+            want = x.double().view(rows, 2, 128).abs().amax(-1) / 448
+            report(f"pytorch_ao/2827/e0, {rows} rows, NUM_GROUPS={groups}", scales, want, 1e-6, 0, stray_writes())
+
+
+def group_norm():
+    """Liger #1112: the variance is E[x^2] - E[x]^2 in fp32."""
+    mod = load("linkedin_Liger-Kernel/1112/e0")
+    for mean in (0, 10, 100, 1000):
+        x = torch.randn(2, 8, 512, device=DEV) + mean
+        w, b = torch.randn(8, device=DEV), torch.randn(8, device=DEV)
+        want = torch.nn.functional.group_norm(x.double(), 2, w.double(), b.double(), 1e-6)
+        got = mod.optimized_impl(X=x, W=w, B=b, num_channels=8, num_groups=2, eps=1e-6)[0]
+        report(f"Liger-Kernel/1112/e0, input mean {mean}", got, want, 1e-4, 1e-4)
+        report("  torch's group_norm in fp32, same input", torch.nn.functional.group_norm(x, 2, w, b, 1e-6), want, 1e-4, 1e-4)
+
+
+def hash_topk():
+    """sglang #24728: softplus as max(x, 0) + log(1 + exp(-|x|)), which is 0 in fp32 below about -17."""
+    target, source = load("sgl-project_sglang/24728/e0"), load("sgl-project_sglang/24728/e0", "source")
+    table = torch.stack([torch.randperm(256)[:8] for _ in range(1000)]).int().to(DEV)
+    ids = torch.randint(0, 1000, (64,), device=DEV)
+    for centre in (0, -5, -10, -12, -15, -18):
+        logits = torch.randn(64, 256, device=DEV) + centre
+        args = dict(
+            router_logits=logits,
+            input_ids=ids,
+            tid2eid=table,
+            num_routed_experts=256,
+            num_fused_shared_experts=1,
+            routed_scaling_factor=1.5,
+        )
+        weight = torch.nn.functional.softplus(logits.double()).sqrt().gather(1, table[ids].long())
+        want = weight / weight.sum(-1, keepdim=True)
+        report(f"sglang/24728/e0, logits around {centre}", target.optimized_impl(**args)[0][:, :8], want, 1e-4, 1e-4)
+        report("  the task's PyTorch source, same input", source.source_impl(**args)[0][:, :8], want, 1e-4, 1e-4)
+
+
+if __name__ == "__main__":
+    print("Triton's CPU interpreter" if CPU else torch.cuda.get_device_name())
+    torch.manual_seed(0)
+    failed = 0
+    for case in (jagged_scales, blockwise_scales, group_norm, hash_topk):
+        print(f"{case.__name__}: {case.__doc__}", flush=True)
+        try:
+            case()
+        except Exception:
+            failed = 1
+            traceback.print_exc(limit=-2)
+    sys.exit(failed)
