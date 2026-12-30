@@ -12,7 +12,8 @@ names, on 2 kinds of input:
 | 07_w4a16_gemm | `problems/int4_matmul.py` | 9 | 5 | 90 |
 
 **No results yet.** The runner has been tested on CPU with stand-in kernels only: the published ones need an
-NVIDIA GPU. `modal_run.py` runs it on an RTX PRO 6000, the GPU they were written for, and hasn't been run either.
+NVIDIA GPU. `modal_run.py` runs it on a rented L4, the cheapest GPU with native bf16, under a spending cap, and hasn't been
+run either. The kernels were written for an RTX PRO 6000: one that fails is judged on that too before it counts.
 
 A failure is a lead: it is reproduced without kassay and read in the source before it is called a bug
 ([findings/README.md](../../findings/README.md)). A kernel that fails only on `uneven` inputs relies on something the task doesn't promise (that every
