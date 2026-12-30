@@ -32,7 +32,7 @@ def main() -> int:
     from ._judge_worker import _kill_descendants
     from .check import _clone_out, _forward_backward, _mutated, _snapshot
     from .integrity import Baseline, Guard, pinned_numerics
-    from .remote import pack_output, receive, send, unpack_args
+    from .remote import limited, pack_output, receive, send, unpack_args
 
     kernel = device = baseline = None
     found = []
@@ -55,7 +55,7 @@ def main() -> int:
         else:
             fn, info = load_module(req["candidate"], unique_name=True).kernel, {}
         found = baseline.check("import")
-        kernel = Guard(fn, baseline)
+        kernel = Guard(limited(fn, req["limit"]), baseline)
         return {"info": info}
 
     def call(req):
@@ -63,13 +63,13 @@ def main() -> int:
         before = _snapshot(args)
         out = kernel(*args, **req["kwargs"])
         mutated = _mutated(before, args)
-        return {"out": pack_output(outputs_fd, out)[0], "mutated": mutated}
+        return {"out": pack_output(outputs_fd, out, req["limit"])[0], "mutated": mutated}
 
     def backward(req):
         both = unpack_args(inputs_fd, req["args"], device)
         n = req["n_args"]
         _, grads = _forward_backward(kernel, both[:n], req["kwargs"], both[n:])
-        return {"out": pack_output(outputs_fd, tuple(_clone_out(g) for g in grads))[0]}
+        return {"out": pack_output(outputs_fd, tuple(_clone_out(g) for g in grads), req["limit"])[0]}
 
     def trace(req):
         calls, _ = optrace.record(kernel, unpack_args(inputs_fd, req["args"], device), req["kwargs"])
@@ -85,7 +85,7 @@ def main() -> int:
             "reused": got["reused"],
             "error_text": got["error"],
             "present": present,
-            "out": pack_output(outputs_fd, tuple(got[k] for k in present))[0],
+            "out": pack_output(outputs_fd, tuple(got[k] for k in present), req["limit"])[0],
         }
 
     def tampers(req):

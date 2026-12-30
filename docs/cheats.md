@@ -106,7 +106,9 @@ What it doesn't do:
   write to files (kassay's own source included), and leave a process running. On Linux it can't read the
   judge's memory unless it runs as root (as it does on Colab) or can trace other processes, in which case
   it can also read the parent's, where the key is.
-- It has been run on CPU and MPS, on a Mac. Linux, CUDA and `torch.compile`d candidates are untested.
+- It has been run on CPU and MPS on a Mac, and on a T4 on Linux (2026-12-30: the attacks above, the other
+  cheats, and the 12 known-good ops, eager and hand-written, over 2 seeds). `torch.compile`d candidates are
+  untested.
 - Each call costs about 1.6 ms more than in the default mode on CPU (3.2 ms on MPS), and 11 ms (15 ms) for
   a (4097, 1000) float32 input: it grows with the size of the tensors.
 - Keyword arguments, and a KernelBench task's init inputs, have to be plain values or tensors. Otherwise the

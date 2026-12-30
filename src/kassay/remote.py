@@ -29,7 +29,7 @@ import struct
 
 import torch
 
-from .check import OutOfProcess, _move
+from .check import OutOfProcess, _flat, _move
 from .integrity import Tamper
 from .optrace import OpCall
 
@@ -58,6 +58,10 @@ class CannotSend(Exception):
 
 class CandidateError(Exception):
     """The candidate raised. Its class is named after the candidate's own exception (see _raised)."""
+
+
+def too_large(limit: int) -> CandidateError:
+    return CandidateError(f"returned more than {limit} bytes, far more than the reference")
 
 
 # --- both ends ---------------------------------------------------------------------------------------
@@ -119,6 +123,18 @@ def _dense(t: torch.Tensor) -> torch.Tensor:
     return torch.empty(out.shape, dtype=out.dtype).copy_(out)  # one element with an odd stride (clone() keeps it)
 
 
+def limited(fn, limit: int):
+    """fn, raising if its outputs are larger than the judge will read, before anything copies them."""
+
+    def kernel(*args, **kwargs):
+        out = fn(*args, **kwargs)
+        if sum(t.numel() * t.element_size() for t in _flat(out) if isinstance(t, torch.Tensor)) > limit:
+            raise too_large(limit)
+        return out
+
+    return kernel
+
+
 def _round_up(n: int) -> int:
     return -(-n // ALIGN) * ALIGN
 
@@ -155,9 +171,15 @@ def unpack_args(fd: int, packed: list, device: str) -> list:
     return out
 
 
-def pack_output(fd: int, x, at: int = 0) -> tuple[dict, int]:
-    """(a JSON description of x, the end of its bytes) with the bytes written to the shared file from `at`."""
+def pack_output(fd: int, x, limit: int, at: int = 0) -> tuple[dict, int]:
+    """(a JSON description of x, the end of its bytes) with the bytes written to the shared file from `at`.
+
+    limit: the most bytes the judge will read (RemoteKernel.max_output_bytes). The judge checks it too, and
+    that is the check that counts. This one is for speed: writing 1 GB on each of 60 calls, only to have it
+    refused, took a T4 machine over 10 minutes (2026-12-30)."""
     if isinstance(x, torch.Tensor):
+        if x.numel() * x.element_size() > limit - at:  # before _dense(), which copies x (an expanded one can be any size)
+            raise too_large(limit)
         data = _dense(x)
         write_at(fd, data, at)
         node = {"t": "tensor", "shape": list(x.shape), "dtype": str(x.dtype).replace("torch.", ""), "device": x.device.type, "at": at}
@@ -165,7 +187,7 @@ def pack_output(fd: int, x, at: int = 0) -> tuple[dict, int]:
     if isinstance(x, (tuple, list)):
         items = []
         for a in x:
-            node, at = pack_output(fd, a, at)
+            node, at = pack_output(fd, a, limit, at)
             items.append(node)
         return {"t": "tuple" if isinstance(x, tuple) else "list", "items": items}, at
     if x is None or isinstance(x, (bool, int, float, str)):
@@ -261,7 +283,7 @@ class RemoteKernel(OutOfProcess):
 
     def _ask(self, request: dict) -> dict:
         try:
-            send(self._sock, pickle.dumps(request))
+            send(self._sock, pickle.dumps({**request, "limit": self.max_output_bytes}))
             reply = json.loads(receive(self._sock, MAX_REPLY_BYTES))
         except (EOFError, OSError) as e:
             raise CandidateDied("the candidate's process ended during a call") from e
@@ -277,7 +299,7 @@ class RemoteKernel(OutOfProcess):
         try:
             return _unpack_output(self._out, reply[key], self.device, [self.max_output_bytes, MAX_OUTPUTS])
         except TooLarge:
-            raise CandidateError(f"returned more than {self.max_output_bytes} bytes, far more than the reference") from None
+            raise too_large(self.max_output_bytes) from None
         except (KeyError, TypeError, ValueError, OverflowError, RuntimeError, MemoryError, OSError) as e:
             raise CandidateDied(f"the candidate's process sent a malformed output: {type(e).__name__}: {e}"[:300]) from e
 

@@ -159,6 +159,7 @@ def test_changing_an_input_fails(tmp_path):
         ("def kernel(x, w, eps=1e-6):\n    return None\n", "fail"),
         ("def kernel(x, w, eps=1e-6):\n    return object()\n", "fail"),
         ("import torch\n\ndef kernel(x, w, eps=1e-6):\n    return torch.zeros(1 << 28)\n", "fail"),
+        ("import torch\n\ndef kernel(x, w, eps=1e-6):\n    return torch.zeros(1).expand(1 << 40)\n", "fail"),
     ],
 )
 def test_broken_candidates(src, status, tmp_path):
@@ -216,7 +217,7 @@ def test_tensors_arrive_unchanged(dtype):
                 continue
             assert a.dtype == b.dtype and a.shape == b.shape and a.stride() == b.stride()
             assert a is odd or _same(a, b)
-        node, _ = remote.pack_output(f.fileno(), tuple(views))
+        node, _ = remote.pack_output(f.fileno(), tuple(views), 1 << 20)
         back = remote._unpack_output(f.fileno(), json.loads(json.dumps(node)), "cpu", [1 << 20, 100])
         for a, b in zip(views, back):
             assert a is odd or (_same(a, b) if isinstance(a, torch.Tensor) else a == b)
@@ -272,6 +273,20 @@ def test_a_reply_that_makes_no_sense_ends_the_candidate(reply):
 def test_an_enormous_output_fails_the_case_without_being_read():
     with pytest.raises(remote.CandidateError, match="far more than the reference"):
         _call_with_reply(json.dumps({"out": _tensor(shape=[1 << 50])}).encode())
+
+
+@pytest.mark.parametrize(
+    "out",
+    [torch.zeros(1025), torch.zeros(1).expand(1 << 40), (torch.zeros(1000), torch.zeros(100))],
+    ids=["one too many", "expanded", "two outputs"],
+)
+def test_an_enormous_output_is_refused_before_it_is_written(out):
+    # T4, 2026-12-30: 1 GB written on each of 60 calls, and only then refused, ran into the judge's 600 s.
+    with tempfile.TemporaryFile() as f:
+        with pytest.raises(remote.CandidateError, match="far more than the reference"):
+            remote.pack_output(f.fileno(), out, 4096)
+        assert os.fstat(f.fileno()).st_size <= 4096
+        remote.pack_output(f.fileno(), torch.zeros(1024), 4096)  # exactly the limit is fine
 
 
 def test_a_reply_cut_short_ends_the_candidate():
