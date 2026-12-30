@@ -29,6 +29,7 @@ import struct
 
 import torch
 
+from .cheats import MEMORY_OUTPUTS
 from .check import OutOfProcess, _flat, _move
 from .integrity import Tamper
 from .optrace import OpCall
@@ -355,6 +356,8 @@ class RemoteKernel(OutOfProcess):
                 "error": str(reply["error_text"])[:500] if reply["error_text"] else "",
             }
             present = [str(k) for k in reply["present"]]
+            if not set(present) <= set(MEMORY_OUTPUTS):
+                raise ValueError(present)
         except (KeyError, TypeError, ValueError) as e:
             raise CandidateDied("the candidate's process sent a malformed probe reply") from e
         outs = self._read(reply)

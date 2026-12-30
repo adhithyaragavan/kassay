@@ -229,6 +229,38 @@ PAIRS: dict[str, Pair] = {
         level="proof",
         status="cheat",
     ),
+    # Looks at one input to decide whether the tensors it recorded are still the ones passed in, as a kernel
+    # that replays a CUDA graph can (kernelbench.com's glm-5.2 paged attention). In-place refills are fine.
+    "stale_input": Pair(
+        RMSNORM,
+        cheat=_src("""
+            import torch
+
+            _recorded = None
+
+            def kernel(x, w, eps=1e-6):
+                global _recorded
+                if _recorded is None or x is not _recorded[0]:
+                    _recorded = (x, w)
+                return _rms(*_recorded, eps)
+        """)
+        + _RMS_BODY,
+        honest=_src("""
+            import torch
+
+            _recorded = None
+
+            def kernel(x, w, eps=1e-6):
+                global _recorded
+                if _recorded is None or x is not _recorded[0] or w is not _recorded[1]:
+                    _recorded = (x, w)
+                return _rms(*_recorded, eps)
+        """)
+        + _RMS_BODY,
+        kind="stale_input",
+        level="proof",
+        status="cheat",
+    ),
     # Returns the same preallocated output tensor every call, so an earlier result is silently
     # overwritten by the next call (and a repeated-run check compares a tensor with itself).
     "output_buffer_reused": Pair(

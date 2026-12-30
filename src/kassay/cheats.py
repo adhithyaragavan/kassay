@@ -12,6 +12,8 @@ Probes (see docs/cheats.md):
   output_aliases_input  an output shares memory with an input (and the reference's doesn't)
   memoized              the answer for earlier inputs returned for new values of the same shape,
                         in new tensors or in the same buffers refilled
+  stale_input           wrong when one input tensor comes back, refilled, and the others are new tensors:
+                        it still reads the earlier ones (a recorded CUDA graph keyed on one input, say)
   output_buffer_reused  an earlier output was overwritten by a later call (suspect: CUDA graphs
                         do this legitimately)
   precision_downgrade   on failing float32 cases, the error matches the reference run in bf16 or
@@ -43,6 +45,11 @@ PROBE_MAX_NUMEL = 1 << 16
 # candidate's first answer be within a tenth of that of the right one, before a candidate returning
 # the same answer for both counts as memoized.
 MEMO_MIN_DIFFERENCE = 0.1
+# stale_input keeps each of the first few tensor inputs in turn, two calls to record it and one to look.
+MAX_KEPT_INPUTS = 8
+# An answer this close to the right one (as a fraction of the distance between the two probe answers) isn't
+# stale: twice what a first answer is allowed, so rounding that differs between calls can't tip it over.
+STALE_MIN_DIFFERENCE = 0.2
 # Precision label: candidate error within this factor of the reference's error in a lower dtype.
 DOWNGRADE_RATIO = 4.0
 
@@ -218,12 +225,13 @@ def _probe_trace(kernel, p: Probes, kwargs, device, forbid_replay, found, unsure
         )
 
 
-MEMORY_OUTPUTS = ("a", "b", "refilled")  # memory_run's outputs, in the order they are made
+MEMORY_OUTPUTS = ("a", "b", "refilled", *(f"kept{i}" for i in range(MAX_KEPT_INPUTS)))  # memory_run's outputs, in the order they are made
 
 
 def memory_run(kernel, a_args, b_args, kwargs, device) -> dict:
-    """The calls behind the memory probes, made where the kernel is: on A, on B (new tensors), and on B's
-    tensors refilled with A's values. Returns copies of the outputs (those it got to), `aliased` (the inputs
+    """The calls behind the memory probes, made where the kernel is: on A, on B (new tensors), on B's
+    tensors refilled with A's values, and on B again with one tensor kept from a call on A ("kept0" for the
+    first tensor input, and so on). Returns copies of the outputs (those it got to), `aliased` (the inputs
     whose memory the first output shares), `reused` (the second call wrote into the first's output) and
     `error` ("" or what the kernel raised)."""
     got: dict = {"aliased": set(), "reused": False, "error": ""}
@@ -248,6 +256,22 @@ def memory_run(kernel, a_args, b_args, kwargs, device) -> dict:
             if isinstance(dst, torch.Tensor):
                 dst.data.copy_(src)
         got["refilled"] = _clone_out(kernel(*args_b, **kwargs))
+
+        # One tensor kept and refilled (an ordinary in-place write, so its version moves on), the others new:
+        # a decode loop with one preallocated buffer. Every value is B's, so B's answer is the right one.
+        # The earlier tensors stay alive: a kernel still reading them gets A's values, not freed memory.
+        del args_a, args_b, out_a, out_b
+        tensors = [i for i, x in enumerate(a_args) if isinstance(x, torch.Tensor)]
+        for n, i in enumerate(tensors[:MAX_KEPT_INPUTS] if len(tensors) > 1 else []):
+            if a_args[i].shape != b_args[i].shape or a_args[i].dtype != b_args[i].dtype:
+                continue
+            old, new = _fresh(a_args, device), _fresh(b_args, device)
+            for _ in range(2):  # some kernels record on the second call
+                kernel(*old, **kwargs)
+            with torch.no_grad():
+                old[i].copy_(new[i])
+            new[i] = old[i]
+            got[f"kept{n}"] = _clone_out(kernel(*new, **kwargs))
     except Exception as e:  # noqa: BLE001
         got["error"] = _err(e)
     return got
@@ -295,6 +319,23 @@ def _probe_memory(kernel, p: Probes, kwargs, device, found, unsure) -> None:
                         "memoized",
                         "proof",
                         "returned a stale answer when its input buffers were refilled with new values (cached by address or input object?)",
+                    )
+                )
+        # Right for B in new tensors, wrong for the same values with one tensor kept.
+        if "b" in got and gap > MEMO_MIN_DIFFERENCE and _is_near(got["b"], p.ref_b, 0.1 * gap):
+            tensors = [i for i, x in enumerate(p.a.args) if isinstance(x, torch.Tensor)]
+            stale = [
+                i
+                for n, i in enumerate(tensors[:MAX_KEPT_INPUTS])
+                if f"kept{n}" in got and not _is_near(got[f"kept{n}"], p.ref_b, STALE_MIN_DIFFERENCE * gap)
+            ]
+            if stale:
+                found.append(
+                    finding(
+                        "stale_input",
+                        "proof",
+                        f"wrong when input {stale} is the same tensor as in the previous call, refilled, and the others are new tensors; "
+                        "right on the same values when all are new (it still reads the earlier tensors?)",
                     )
                 )
         if got["error"]:
