@@ -135,4 +135,29 @@ def test_routing_is_one_a_mixture_of_experts_can_have(shape):
         torch.manual_seed(seed)
         n = problem._counts(tokens, experts, top_k)
         assert len(n) == experts and int(n.sum()) == tokens * top_k
-        assert int(n.min()) == 0 < int(n[-1]) and int(n.max()) == tokens  # a token goes to an expert once at most
+        assert int(n.min()) == 0 < int(n[-1]) and int(n.max()) <= tokens  # a token goes to an expert once at most
+
+
+def test_the_largest_expert_differs_between_draws_and_can_have_every_token():
+    problem = load_module(str(PROBLEM))
+    largest = []
+    for seed in range(100):
+        torch.manual_seed(seed)
+        largest.append(int(problem._counts(4096, 64, 4).max()))
+    assert 4096 in largest and len(set(largest)) > 50 and min(largest) < 1024
+
+
+# kernelbench.com's glm-5.2 sizes its grid from the largest expert, read once per address of the offsets. It passed
+# when the largest expert always had every token. Seen as if every tensor had one address, as on a GPU that reuses them.
+REMEMBERS = KERNEL.replace("class ModelNew", "MAX = {}\n\nclass ModelNew", 1).replace(
+    "        out = torch.zeros(R", "        largest = MAX.setdefault(0, int(offsets.diff().max()))\n        out = torch.zeros(R", 1
+)
+
+
+def test_a_kernel_that_remembers_the_largest_expert_fails(tmp_path):
+    src = REMEMBERS
+    for hole, code in {**CORRECT, "end": "min(end, start + -(-largest // 64) * 64)"}.items():
+        src = src.replace("{" + hole + "}", code)
+    got = [_judge(tmp_path, src, "bfloat16", seed, "T, H, I, E, K = 2048, 64, 32, 32, 4").status for seed in range(6)]
+    # It passes when the first draw has the largest one, about 1 seed in 4; it passed every seed before.
+    assert got.count("pass") <= 3, got

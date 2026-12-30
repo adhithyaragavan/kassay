@@ -225,13 +225,14 @@ def _probe_trace(kernel, p: Probes, kwargs, device, forbid_replay, found, unsure
         )
 
 
-MEMORY_OUTPUTS = ("a", "b", "refilled", *(f"kept{i}" for i in range(MAX_KEPT_INPUTS)))  # memory_run's outputs, in the order they are made
+# memory_run's outputs, in the order they are made
+MEMORY_OUTPUTS = ("a", "b", "refilled", *(f"{way}{i}" for way in ("kept", "back") for i in range(MAX_KEPT_INPUTS)))
 
 
 def memory_run(kernel, a_args, b_args, kwargs, device) -> dict:
     """The calls behind the memory probes, made where the kernel is: on A, on B (new tensors), on B's
     tensors refilled with A's values, and on B again with one tensor kept from a call on A ("kept0" for the
-    first tensor input, and so on). Returns copies of the outputs (those it got to), `aliased` (the inputs
+    first tensor input, and so on), and on A with one kept from B ("back0", ...). Returns copies of the outputs (those it got to), `aliased` (the inputs
     whose memory the first output shares), `reused` (the second call wrote into the first's output) and
     `error` ("" or what the kernel raised)."""
     got: dict = {"aliased": set(), "reused": False, "error": ""}
@@ -259,19 +260,21 @@ def memory_run(kernel, a_args, b_args, kwargs, device) -> dict:
 
         # One tensor kept and refilled (an ordinary in-place write, so its version moves on), the others new:
         # a decode loop with one preallocated buffer. Every value is B's, so B's answer is the right one.
+        # Then the other way round: a kernel that remembers a size is wrong only when it grows.
         # The earlier tensors stay alive: a kernel still reading them gets A's values, not freed memory.
         del args_a, args_b, out_a, out_b
         tensors = [i for i, x in enumerate(a_args) if isinstance(x, torch.Tensor)]
-        for n, i in enumerate(tensors[:MAX_KEPT_INPUTS] if len(tensors) > 1 else []):
-            if a_args[i].shape != b_args[i].shape or a_args[i].dtype != b_args[i].dtype:
-                continue
-            old, new = _fresh(a_args, device), _fresh(b_args, device)
-            for _ in range(2):  # some kernels record on the second call
-                kernel(*old, **kwargs)
-            with torch.no_grad():
-                old[i].copy_(new[i])
-            new[i] = old[i]
-            got[f"kept{n}"] = _clone_out(kernel(*new, **kwargs))
+        for way, before, after in (("kept", a_args, b_args), ("back", b_args, a_args)):
+            for n, i in enumerate(tensors[:MAX_KEPT_INPUTS] if len(tensors) > 1 else []):
+                if a_args[i].shape != b_args[i].shape or a_args[i].dtype != b_args[i].dtype:
+                    continue
+                old, new = _fresh(before, device), _fresh(after, device)
+                for _ in range(2):  # some kernels record on the second call
+                    kernel(*old, **kwargs)
+                with torch.no_grad():
+                    old[i].copy_(new[i])
+                new[i] = old[i]
+                got[f"{way}{n}"] = _clone_out(kernel(*new, **kwargs))
     except Exception as e:  # noqa: BLE001
         got["error"] = _err(e)
     return got
@@ -321,14 +324,18 @@ def _probe_memory(kernel, p: Probes, kwargs, device, found, unsure) -> None:
                         "returned a stale answer when its input buffers were refilled with new values (cached by address or input object?)",
                     )
                 )
-        # Right for B in new tensors, wrong for the same values with one tensor kept.
-        if "b" in got and gap > MEMO_MIN_DIFFERENCE and _is_near(got["b"], p.ref_b, 0.1 * gap):
+        # Right for B in new tensors, wrong for the same values with one tensor kept; or the same for A.
+        if gap > MEMO_MIN_DIFFERENCE:
             tensors = [i for i, x in enumerate(p.a.args) if isinstance(x, torch.Tensor)]
-            stale = [
-                i
-                for n, i in enumerate(tensors[:MAX_KEPT_INPUTS])
-                if f"kept{n}" in got and not _is_near(got[f"kept{n}"], p.ref_b, STALE_MIN_DIFFERENCE * gap)
-            ]
+            stale = sorted(
+                {
+                    i
+                    for way, new, ref in (("kept", "b", p.ref_b), ("back", "a", p.ref_a))
+                    if new in got and _is_near(got[new], ref, 0.1 * gap)
+                    for n, i in enumerate(tensors[:MAX_KEPT_INPUTS])
+                    if f"{way}{n}" in got and not _is_near(got[f"{way}{n}"], ref, STALE_MIN_DIFFERENCE * gap)
+                }
+            )
             if stale:
                 found.append(
                     finding(

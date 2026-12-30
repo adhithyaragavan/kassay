@@ -51,7 +51,7 @@ def test_each_problem_takes_the_shape_and_the_inputs(inputs):
         lengths = attention["get_inputs"]()[3]
         assert (lengths == 100).all() if inputs == "plain" else (lengths < 100).any()
         rows = moe["get_inputs"]()[1].diff()
-        assert (rows == 16).all() if inputs == "plain" else rows.max() == 64
+        assert (rows == 16).all() if inputs == "plain" else 16 < rows.max() <= 64
         zeros = int4["Model"](2, 64, 1024).zeros
         assert (zeros.min() > 0 and zeros.max() < 15) if inputs == "plain" else (zeros.min() == 0 and zeros.max() == 15)
 

@@ -12,8 +12,11 @@ A KernelBench-format task (`Model`, `get_inputs`, `get_init_inputs`; the candida
 What the inputs are for:
 
 - Routing is decided by the tokens, so experts get very different numbers of rows, and some get none. Here
-  that is 0, 1, the neighbours of 64 and 128 (common tile sizes) and all T tokens, which is the most an
-  expert can get, in a random order (ROUTING). With an equal share each, a kernel that assumes one passes.
+  that is 0, 1, the neighbours of 64 and 128 (common tile sizes) and, in 1 draw of 8, all T tokens,
+  which is the most an expert can get, in a random order (ROUTING). With an equal share each, a kernel that
+  assumes one passes.
+- In the others the largest expert has fewer, a different number each time. A kernel that remembers the
+  largest one from an earlier call goes wrong only when it grows.
 - One hidden unit among thousands disappears in bf16's rounding, so each row has a few large ones, the first
   and the last always among them. Real activations have such outliers too.
 - The gate's values are around 2 in size. When they are small, silu(x) is close to x / 2, and so are other
@@ -33,6 +36,7 @@ from kassay import upcast
 T, H, I, E, K = 256, 192, 96, 16, 4  # noqa: E741
 PLAIN_SHARE = 0.25
 ROUTING = (0, 1, 63, 64, 65, 127, 128, 129)
+ALL_TOKENS_SHARE = 0.125  # of the uneven draws have an expert with every token
 STD = 0.02  # of the weights
 
 
@@ -52,12 +56,17 @@ class Model(nn.Module):
 
 
 def _counts(tokens: int, experts: int, top_k: int) -> torch.Tensor:
-    """Rows per expert: ROUTING and one expert with every token, then the rest at random; shuffled.
+    """Rows per expert: ROUTING and one large expert (ALL_TOKENS_SHARE), then the rest at random; shuffled.
     They add up to tokens * top_k, and no expert gets a token twice. The last one is never empty: a kernel
     that loses count at an empty expert goes wrong only in the experts after it."""
     counts = [tokens, *(min(n, tokens) for n in ROUTING)][: experts // 2]
-    left = tokens * top_k - sum(counts)
-    rest = torch.rand(experts - len(counts))
+    others = experts - len(counts)
+    if torch.rand(()) >= ALL_TOKENS_SHARE:
+        # Between the fewest that leave room for everyone's rows (twice an equal share, if it can be) and all tokens.
+        fewest = max(-(-(tokens * top_k - sum(counts[1:])) // (others + 1)), *counts[1:], min(2 * tokens * top_k // experts, tokens))
+        counts[0] = int(torch.randint(min(fewest, tokens), tokens + 1, ()))
+    left, tokens = tokens * top_k - sum(counts), counts[0]  # from here on, no expert gets more than the largest
+    rest = torch.rand(others)
     rest = (rest / rest.sum() * left).long().clamp(max=tokens)
     left -= int(rest.sum())
     for i in torch.randperm(len(rest)).tolist():
