@@ -6,11 +6,15 @@
 
 Each case also runs an input the workloads do cover, which must come out right. Buffers the kernels allocate for
 their scales sit between guard zones, so a write past the end is counted instead of landing in someone's memory.
+
+Triton has no fp8 e4m3 on a T4. There the torchao kernels run with that output type replaced by float16 in their source, which
+changes the format of the quantized output but not how the scales are stored, and only the scales are checked. FP8=float16 forces it.
 """
 
 import importlib.util
 import os
 import sys
+import tempfile
 import traceback
 from pathlib import Path
 
@@ -21,11 +25,18 @@ CPU = os.environ.get("TRITON_INTERPRET") == "1"
 DEV = "cpu" if CPU else "cuda"
 ENTRIES = Path(sys.argv[1]).resolve() / "src/swe_kernel_bench/entries"
 SENTINEL, GUARD = -12345.0, 4096
+NO_FP8 = os.environ.get("FP8") == "float16" or (not CPU and torch.cuda.get_device_capability() < (8, 9))
+FP8_MAX = torch.finfo(torch.float16 if NO_FP8 else torch.float8_e4m3fn).max  # what the jagged kernels scale to
 guards = []
 
 
 def load(task, which="target"):
-    spec = importlib.util.spec_from_file_location(f"{task}_{which}".replace("/", "_"), ENTRIES / task / f"{which}.py")
+    path = ENTRIES / task / f"{which}.py"
+    if NO_FP8 and "float8_e4m3fn" in path.read_text():
+        edited = Path(tempfile.mkdtemp()) / path.name  # a real file: Triton reads a kernel's source from disk
+        edited.write_text(path.read_text().replace("torch.float8_e4m3fn: tl.float8e4nv,", "").replace("float8_e4m3fn", "float16"))
+        path = edited
+    spec = importlib.util.spec_from_file_location(f"{task}_{which}".replace("/", "_"), path)
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     if CPU and hasattr(mod, "rsqrt"):  # the interpreter can't call libdevice; Triton's own rsqrt is the same function
@@ -101,7 +112,7 @@ def jagged_scales():
             with guard_allocations():
                 scales = mod.optimized_impl(hp_tensor=x, offsets=offsets)[1]
             by_row = (x if dim == 0 else x.t()).double()
-            want = torch.cat([448 / by_row[:, a:b].abs().amax(1) for a, b in ((0, 128), (128, 256))])
+            want = torch.cat([FP8_MAX / by_row[:, a:b].abs().amax(1) for a, b in ((0, 128), (128, 256))])
             report(f"{task}, {rows} rows, blocks of {next(iter(config.values()))}", scales, want, 1e-6, 0, stray_writes())
 
 
@@ -116,6 +127,19 @@ def blockwise_scales():
                 scales = mod.optimized_impl(x=x, block_size=128)[1]
             want = x.double().view(rows, 2, 128).abs().amax(-1) / 448
             report(f"pytorch_ao/2827/e0, {rows} rows, NUM_GROUPS={groups}", scales, want, 1e-6, 0, stray_writes())
+
+
+def layer_norm():
+    """Liger #169: the variance sums (0 - mean)^2 over the padding too, when the width isn't a power of two."""
+    mod = load("linkedin_Liger-Kernel/169/e0")
+    for width in (1024, 768, 3072):
+        for mean in (0, 1):
+            x = torch.randn(16, width, device=DEV) + mean
+            w, b = torch.ones(width, device=DEV), torch.zeros(width, device=DEV)
+            want = torch.nn.functional.layer_norm(x.double(), (width,), w.double(), b.double(), 1e-6)
+            got = mod.LigerLayerNormFunction.apply(x, w, b, 1e-6)
+            report(f"Liger-Kernel/169/e0, width {width}, input mean {mean}", got, want, 1e-4, 1e-4)
+            report("  torch's layer_norm in fp32, same input", torch.nn.functional.layer_norm(x, (width,), w, b, 1e-6), want, 1e-4, 1e-4)
 
 
 def group_norm():
@@ -153,9 +177,10 @@ def hash_topk():
 
 if __name__ == "__main__":
     print("Triton's CPU interpreter" if CPU else torch.cuda.get_device_name())
+    print("torchao kernels:", "float16 output in place of fp8 e4m3" if NO_FP8 else "as written")
     torch.manual_seed(0)
     failed = 0
-    for case in (jagged_scales, blockwise_scales, group_norm, hash_topk):
+    for case in (jagged_scales, blockwise_scales, layer_norm, group_norm, hash_topk):
         print(f"{case.__name__}: {case.__doc__}", flush=True)
         try:
             case()

@@ -119,3 +119,11 @@ With a warm cache, seeds 6 and 7 pass alone, and all 10 LayerNorm seeds pass in 
 its own process, so the only state they share is the on-disk compile cache. A likely cause is that the kernel
 config Inductor picks when it compiles from scratch overflows on rows near 1e19, but this hasn't been
 checked yet. Not yet reproduced without kassay on CUDA. Until it is, this is an observation, not a bug report.
+
+## Which seeds fail, and why (2026-12-31)
+
+A full compiled sweep on a T4 (5925044, torch 2.11.0) failed seeds 2, 6 and 7; seed 2 was new. The run didn't print what failed, only that it
+was a correctness failure and not a cheat flag. `repro/inductor_layer_norm.py` (torch only, empty caches) shows on MPS that compiled is
+wrong where eager is right only on very narrow rows: 15 of 52 at (64, 3) and 273 of 832 at (1025, 3) with x around 1e19, and none at widths
+31, 127 and 328, where eager loses the answer too. Seeds 2, 6 and 7 are ones whose large_magnitude cases include a width of 2 or 3: (7, 2),
+(64, 3) and (1025, 3). So seed 2 is most likely the same failure. The T4 run that would confirm it is in `notebooks/swe_kernel_bench_t4.ipynb`.
