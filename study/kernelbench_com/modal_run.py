@@ -87,15 +87,14 @@ def main(
         subprocess.run(["python3", str(HERE / "study.py"), "fetch", "--data", data], check=True)
     rows = json.loads((Path(data) / "rows.json").read_text())
     sys.path.insert(0, str(HERE))
-    from study import FIRST_SHAPE, PROBLEMS, built_for, failed, odd, plan, read
+    from study import FIRST_SHAPE, PROBLEMS, cannot_run, failed, odd, plan, read
 
     out, no_result = Path(results), 0
     todo = [(r, i) for r, i in plan(rows, out, problem) if only in r["model"] and (not one_shape or i == FIRST_SHAPE[r["problem"]])]
-    for r in {r["run_id"]: r for r, _ in todo if built_for(r["solution"]) not in (None, ARCH[GPU])}.values():
-        print(
-            f"{r['problem']} {r['model']}: skipped, it compiles for CUDA architecture {built_for(r['solution'])} only and this is {ARCH[GPU]}"
-        )
-    todo = [(r, i) for r, i in todo if built_for(r["solution"]) in (None, ARCH[GPU])]
+    for r in {r["run_id"]: r for r, _ in todo}.values():
+        if why := cannot_run(r["solution"], ARCH[GPU]):
+            print(f"{r['problem']} {r['model']}: skipped, {why} (this is {ARCH[GPU]})")
+    todo = [(r, i) for r, i in todo if not cannot_run(r["solution"], ARCH[GPU])]
     start, worst = time.monotonic(), TIMEOUT_S / 3600 * USD_PER_HOUR
     print(f"{GPU}: ${USD_PER_HOUR:.2f} an hour, at most ${worst:.2f} a call; {len(todo)} calls to make, stopping at ${max_usd:.2f}")
     for r, shape in todo[:1] if smoke else todo:

@@ -135,3 +135,24 @@ def test_odd_stops_at_what_may_be_our_own_mistake():
 def test_built_for_reads_the_architecture_a_kernel_compiles_for():
     assert study.built_for('    os.environ["TORCH_CUDA_ARCH_LIST"] = "12.0a"\n') == "12.0"
     assert study.built_for("import triton\n# TORCH_CUDA_ARCH_LIST is left alone") is None
+    flags = 'extra_cuda_cflags=["-O3",\n    "-gencode", "arch=compute_120,code=sm_120"],'
+    assert study.built_for(flags) == "12.0" and study.built_for(flags.replace("120", "90")) == "9.0"
+
+
+def test_cannot_run_says_which_gpu_would_tell_us_nothing():
+    only_12, tma = '["TORCH_CUDA_ARCH_LIST"] = "12.0"', "TensorDescriptor(self.W, shape, strides, block)"
+    assert study.cannot_run(only_12, "8.9") and study.cannot_run(tma, "8.9")
+    assert not any(study.cannot_run(s, "12.0") for s in (only_12, tma, "import triton"))
+    assert study.cannot_run("import triton", "8.9") is None
+
+
+def test_a_kernel_that_returns_fp32_is_judged_on_its_values():
+    import torch
+
+    model = "class Model:\n    def __init__(self): pass\n    def forward(self, x): return x.float() * 2\n"
+    x = torch.ones(3, dtype=torch.bfloat16)
+    for flag, dtype in ((False, torch.float32), (True, torch.bfloat16)):
+        ns: dict = {}
+        exec(study.candidate_source(model, flag), ns)
+        out = ns["ModelNew"]().forward(x)
+        assert out.dtype == dtype and (out == 2).all()

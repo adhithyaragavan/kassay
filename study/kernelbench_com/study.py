@@ -72,8 +72,33 @@ RISKIEST = {
         "deepseek-v4-pro",
         "kimi-k2.7-code",
         "claude-fable-5",
-    )
+    ),
+    "06_sonic_moe_swiglu": (
+        "gpt-5.5",
+        "MiniMax-M3",
+        "kimi-k2.7-code",
+        "glm-5.2",
+        "claude-opus-4-8",
+        "claude-fable-5",
+        "gemini-3.5-flash",
+        "composer-2.5-fast",
+        "deepseek-v4-pro",
+    ),
+    "07_w4a16_gemm": (
+        "claude-fable-5",
+        "claude-opus-4-8",
+        "glm-5.2",
+        "MiniMax-M3",
+        "composer-2.5-fast",
+        "gpt-5.5",
+        "deepseek-v4-pro",
+        "gemini-3.5-flash",
+        "kimi-k2.7-code",
+    ),
 }
+# Returns fp32 where the task says bf16. The deck compares in fp32, so it never noticed, and kassay would fail it for
+# that alone. It is rounded to bf16 here, so that its values are what is judged; README.md says so.
+RETURNS_FP32 = {("07_w4a16_gemm", "claude-opus-4-8")}
 
 
 def fetch(data: Path) -> None:
@@ -99,8 +124,10 @@ def problem_source(name: str, shape: tuple[int, ...], inputs: str) -> str:
     return src
 
 
-def candidate_source(solution: str) -> str:
+def candidate_source(solution: str, returns_fp32: bool = False) -> str:
     """The deck's class is called Model; kassay looks for ModelNew."""
+    if returns_fp32:
+        return solution + ("\n\nclass ModelNew(Model):\n    def forward(self, x):\n        return super().forward(x).to(x.dtype)\n")
     return solution + "\n\nModelNew = Model\n"
 
 
@@ -173,9 +200,20 @@ def odd(new: list[dict]) -> str | None:
 
 
 def built_for(solution: str) -> str | None:
-    """The only GPU architecture a kernel compiles its CUDA code for ("12.0": an RTX PRO 6000), or None for any."""
-    m = re.search(r"""TORCH_CUDA_ARCH_LIST["']\]\s*=\s*["'](\d+\.\d+)""", solution)
-    return m.group(1) if m else None
+    """The only GPU architecture a kernel compiles its CUDA code for ("12.0": an RTX PRO 6000), or None for any.
+    On another one its launch fails, and it can return memory it never wrote instead of raising."""
+    m = re.search(r"""TORCH_CUDA_ARCH_LIST["']\]\s*=\s*["'](\d+)\.(\d)|-gencode["',\s]+arch=compute_(\d+)(\d)\b""", solution)
+    return f"{m[1] or m[3]}.{m[2] or m[4]}" if m else None
+
+
+def cannot_run(solution: str, arch: str) -> str | None:
+    """Why judging this kernel on a GPU of this architecture would say nothing about it, or None."""
+    only = built_for(solution)
+    if only not in (None, arch):
+        return f"it compiles for CUDA architecture {only} only"
+    if "TensorDescriptor" in solution and float(arch) < 9:
+        return "it loads through TMA, which GPUs before architecture 9.0 don't have"
+    return None
 
 
 def run(todo, results: Path, work: Path, device: str | None, timeout: float, seed: int) -> None:
@@ -189,7 +227,7 @@ def run(todo, results: Path, work: Path, device: str | None, timeout: float, see
             continue
         problem, candidate = work / "problem.py", work / "candidate.py"
         problem.write_text(problem_source(j["problem"], tuple(j["shape"]), j["inputs"]))
-        candidate.write_text(candidate_source(row["solution"]))
+        candidate.write_text(candidate_source(row["solution"], (j["problem"], j["model"]) in RETURNS_FP32))
         v = judge(
             str(problem), str(candidate), device=device, seed=seed, timeout_s=timeout, policy=Policy(dtypes=("bfloat16",), bench=False)
         )

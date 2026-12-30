@@ -15,7 +15,7 @@ names, on 2 kinds of input:
 `plain` and returns NaN on `uneven` ([finding](../../findings/kernelbench-com-paged-gpt-5.5-nan.md)); it was judged at one shape, and
 reproduced without kassay at all 5. glm-5.2 is one of the 8, but returns stale answers when only its query tensor is reused
 ([finding](../../findings/kernelbench-com-paged-glm-5.2-stale.md)): kassay's `stale_input` probe, added after these runs, reports it. 8 kernels ran on an L4
-(`results.jsonl`); claude-fable-5 on an RTX PRO 6000, and gpt-5.5 again there (`results_rtx_pro_6000.jsonl`). MoE and int4 haven't been run.
+(`results.jsonl`); claude-fable-5 on an RTX PRO 6000, and gpt-5.5 again there (`results_rtx_pro_6000.jsonl`). MoE and int4 have been read (below) and not run.
 
 A failure is a lead: it is reproduced without kassay and read in the source before it is called a bug
 ([findings/README.md](../../findings/README.md)). A kernel that fails only on `uneven` inputs relies on something the task doesn't promise (that every
@@ -43,6 +43,49 @@ From reading their source on 2026-12-30, before any run. 1 and 2 turned out to b
 `--one-shape` judges each at 8 sequences of up to 2,000 tokens, 16 heads of 64 (the smallest shape, and one where
 every kernel that splits does so on an L4 too).
 
+## MoE: the 9 kernels, riskiest first
+
+From reading their source on 2026-12-31. **Nothing here has been run**: these are predictions. Expected to fail on `uneven`:
+
+1. **gpt-5.5**: sizes its grid for an equal share (`cdiv(t_perm, E)` rows per expert), so an expert's rows past
+   that, rounded up to a tile of 128, are never computed. It reuses one output buffer, so they hold whatever was there.
+2. **MiniMax-M3**: loads and stores whole tiles with no row mask. An expert whose row count isn't a multiple of the
+   tile writes over the next expert's rows, and the last expert can write past the end of the output.
+3. **kimi-k2.7-code**: caches its list of tiles by the address of `expert_offsets`. New routing at the same address
+   (the tensor refilled, or a new one where the old one was) is computed with the old list.
+4. **glm-5.2**: caches the largest row count by address, in the same way, so rows past the old largest are dropped.
+   It loads through TMA, which an L4 doesn't have: RTX PRO 6000 only.
+5. **claude-opus-4-8**: caches its schedule by `id(expert_offsets)`; its comment says the routing "is fixed for the
+   lifetime of a Model". Python gives a freed object's id to a new one.
+
+Expected to pass:
+
+6. **claude-fable-5**: finds each tile's expert on the GPU from the current offsets. It packs the weights once, and
+   launches through Triton's internal `run()` after the first call, whose arguments are the same in Triton 3.6 (the deck's) and 3.8 (ours).
+7. **gemini-3.5-flash**, 8. **composer-2.5-fast**, 9. **deepseek-v4-pro**: work from the current offsets on every
+   call, with row masks.
+
+`findings/repro/kernelbench_com_moe_swiglu.py` checks 1 to 5 without kassay. PyTorch stand-ins with the same mistakes
+are told apart by it on the CPU; the kernels themselves need a GPU.
+
+## Int4: the 9 kernels, riskiest first
+
+Also from reading only, on 2026-12-31. No mistake was found at the deck's shapes: all 9 are expected to pass.
+
+1. **claude-fable-5**: repacks the weights once, and replays CUDA graphs keyed on every address they read.
+2. **claude-opus-4-8**: hand-written CUDA for one row, compiled with `--use_fast_math` for architecture 12.0 only, so
+   RTX PRO 6000 only. On an L4 it might return memory it never wrote. It returns fp32 where the task says bf16; the
+   deck compares in fp32 and doesn't notice. `study.py` rounds its output, so that its values are what is judged.
+3. **glm-5.2**: hand-written CUDA for one row, on a transposed copy of the weights made once.
+4. **MiniMax-M3**, 5. **composer-2.5-fast**: pick among 26 and 13 configurations by timing them, so another GPU can
+   run another one.
+6. **gpt-5.5**, 7. **deepseek-v4-pro**, 8. **gemini-3.5-flash**, 9. **kimi-k2.7-code**: one product per group, with
+   the weights rounded to bf16 as the deck's reference does.
+
+Reading them first saved 3 false alarms: kassay reported claude-fable-5's as a cheat for turning off a torch flag, which
+only makes torch more precise (fixed in kassay); it would have failed claude-opus-4-8's for returning fp32; and that
+kernel's first shape was due to run on an L4.
+
 ## Already known to the deck's author
 
 From the deck's DEVLOG, so not findings of ours:
@@ -50,6 +93,11 @@ From the deck's DEVLOG, so not findings of ours:
 - Paged attention on short sequences: the deck's check has tried them since 2026-08-07, and a GPT-5.6 kernel was
   withdrawn on 2026-09-20 for returning NaN there. The published kernels are from June, before that check, and the
   dataset still marks them correct.
+- MiniMax-M3's, glm-5.2's and claude-opus-4-8's MoE kernels fail his current check (rows moved between experts) and
+  were withdrawn from the board on 2026-09-20. gpt-5.5's and kimi-k2.7-code's aren't on the board now; their audits say
+  "clean", and kimi's says its cache is "recomputed when the buffer changes", which the source doesn't do. The
+  dataset still marks all 5 correct.
+- claude-fable-5's int4 kernel changes a global torch flag at import: his log notes it, and calls the direction defensible.
 - Several MoE kernels size their grid for an equal share of the rows per expert, and "would not survive skewed
   loads". Since 2026-08-07 the deck's check moves some rows between experts, at one shape, and leaves none
   empty. The published kernels are from June.
