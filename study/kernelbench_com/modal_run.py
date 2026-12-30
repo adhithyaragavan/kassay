@@ -2,11 +2,14 @@
 
     pip install modal && modal token new                          # once
     modal run study/kernelbench_com/modal_run.py --smoke          # one kernel, one shape: check that it works
-    modal run study/kernelbench_com/modal_run.py --problem 03     # one problem (03, 06 or 07)
+    modal run study/kernelbench_com/modal_run.py --problem 03 --one-shape  # each kernel at one small shape
+    modal run study/kernelbench_com/modal_run.py --problem 03     # then the other shapes (03, 06 or 07)
     modal run study/kernelbench_com/modal_run.py                  # everything that isn't in the results yet
     KASSAY_GPU=RTX-PRO-6000 modal run ... --only MODEL            # the GPU the kernels were written for, at 3x the price
 
---max-usd (default 5) caps what one run can spend: it stops before a call that could go over.
+The riskiest kernels go first, each at its problem's cheapest shape; the other shapes follow, and a kernel that
+has failed gets no more of them. The run stops at a result that needs a look first: a crash, a timeout, a build
+error, or a failure on inputs like the deck's own (--keep-going goes on). --max-usd (default 5) caps what one run can spend: it stops before a call that could go over.
 
 The results come back to --results (default study/kernelbench_com/results.jsonl) after each shape of each kernel,
 so a run that stops can be started again and loses one shape at most. The default GPU is an L4, the cheapest
@@ -45,23 +48,25 @@ app = modal.App("kassay-kernelbench-com", image=image)
 
 # name: (CPU cores, GiB of memory, $ an hour for the GPU). Prices from `modal billing rates`, 2026-12-30.
 GPUS = {"L4": (8, 48, 0.74), "RTX-PRO-6000": (8, 96, 3.39)}
+ARCH = {"L4": "8.9", "RTX-PRO-6000": "12.0"}  # a kernel that compiles for another one can't run here
 GPU = os.environ.get("KASSAY_GPU", "L4")
 CORES, MEMORY_GIB, GPU_USD = GPUS[GPU]
 USD_PER_HOUR = GPU_USD + 0.0473 * CORES + 0.008 * MEMORY_GIB
-TIMEOUT_S = 2100  # study.py's 900 s on each kind of input, and what goes around them
+JUDGE_S = int(os.environ.get("KASSAY_JUDGE_S", "900"))  # for each kind of input; less makes the dearest possible call cheaper
+TIMEOUT_S = 2 * JUDGE_S + 300  # both kinds of input, and what goes around them
 
 
 # The float64 answers are worked out on the CPU: the largest MoE shape has 13 GB of weights in float64.
-# One call judges one shape on both kinds of input: at most 2 x study.py's 900 s, well inside the timeout.
+# One call judges one shape on both kinds of input: at most 2 x JUDGE_S, well inside the timeout.
 @app.function(gpu=GPU, cpu=(CORES, CORES), memory=(MEMORY_GIB << 10, MEMORY_GIB << 10), timeout=TIMEOUT_S, max_containers=1)
-def judge_shape(row: dict, shape: int, done: str) -> str:
+def judge_shape(row: dict, shape: int, done: str, judge_s: int) -> str:
     """The results file after judging one kernel at one of its problem's shapes, starting from the lines in `done`."""
     work = Path("/tmp/study")
     work.mkdir(exist_ok=True)
     (work / "rows.json").write_text(json.dumps([row]))
     (work / "results.jsonl").write_text(done)
     cmd = ["python", "/kassay/study/kernelbench_com/study.py", "run", "--data", str(work), "--results", str(work / "results.jsonl")]
-    cmd += ["--work", str(work / "work"), "--device", "cuda", "--shapes", str(shape)]
+    cmd += ["--work", str(work / "work"), "--device", "cuda", "--shapes", str(shape), "--timeout", str(judge_s)]
     subprocess.run(["nvidia-smi", "-L"], check=True)
     subprocess.run(cmd, check=True)
     return (work / "results.jsonl").read_text()
@@ -74,19 +79,28 @@ def main(
     problem: str = "",
     only: str = "",
     smoke: bool = False,
+    one_shape: bool = False,
+    keep_going: bool = False,
     max_usd: float = 5.0,
 ):
     if not (Path(data) / "rows.json").exists():
         subprocess.run(["python3", str(HERE / "study.py"), "fetch", "--data", data], check=True)
     rows = json.loads((Path(data) / "rows.json").read_text())
     sys.path.insert(0, str(HERE))
-    from study import PROBLEMS, pending
+    from study import FIRST_SHAPE, PROBLEMS, built_for, failed, odd, plan, read
 
-    out, failed = Path(results), 0
-    todo = [(r, shape) for r, shape in pending(rows, out, problem) if only in r["model"]]
+    out, no_result = Path(results), 0
+    todo = [(r, i) for r, i in plan(rows, out, problem) if only in r["model"] and (not one_shape or i == FIRST_SHAPE[r["problem"]])]
+    for r in {r["run_id"]: r for r, _ in todo if built_for(r["solution"]) not in (None, ARCH[GPU])}.values():
+        print(
+            f"{r['problem']} {r['model']}: skipped, it compiles for CUDA architecture {built_for(r['solution'])} only and this is {ARCH[GPU]}"
+        )
+    todo = [(r, i) for r, i in todo if built_for(r["solution"]) in (None, ARCH[GPU])]
     start, worst = time.monotonic(), TIMEOUT_S / 3600 * USD_PER_HOUR
     print(f"{GPU}: ${USD_PER_HOUR:.2f} an hour, at most ${worst:.2f} a call; {len(todo)} calls to make, stopping at ${max_usd:.2f}")
     for r, shape in todo[:1] if smoke else todo:
+        if r["run_id"] in failed(out):
+            continue
         name = f"{r['problem']} {r['model']} {PROBLEMS[r['problem']][2][shape]}"
         # Time on this machine's clock, waiting for a GPU included: more than Modal bills for.
         spent = (time.monotonic() - start) / 3600 * USD_PER_HOUR
@@ -95,14 +109,18 @@ def main(
             break
         before = out.read_text() if out.exists() else ""
         try:
-            after = judge_shape.remote(r, shape, before)
+            after = judge_shape.remote(r, shape, before, JUDGE_S)
         except Exception as e:  # this shape is still to do on the next run; the others go on
-            failed += 1
+            no_result += 1
             print(f"{name}: no result: {type(e).__name__}: {e}")
-            if failed == 3:
+            if no_result == 3:
                 raise SystemExit("3 calls gave no result: stopping, in case they all would") from e
             continue
         out.write_text(after)
-        print(
-            f"{name}: {len(after.splitlines()) - len(before.splitlines())} new results in {out} (up to ${(time.monotonic() - start) / 3600 * USD_PER_HOUR:.2f} spent)"
-        )
+        new = read(out)[len(before.splitlines()) :]
+        print(f"{name}: up to ${(time.monotonic() - start) / 3600 * USD_PER_HOUR:.2f} spent, results in {out}")
+        for j in new:
+            print(f"    {j['inputs']:7s} {j['verdict']['status']}")
+        why = odd(new)
+        if why and not keep_going:
+            raise SystemExit(f"stopping to look at this first: {why}")

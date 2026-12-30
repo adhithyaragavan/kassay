@@ -97,3 +97,41 @@ def test_pending_is_what_has_no_result_yet_one_shape_at_a_time(tmp_path):
     results.write_text("\n".join(lines) + "\n")
     # 0 is judged; 1 has a judgement kassay itself failed to make, 2 is half done
     assert names() == everything[1:]
+
+
+def _judged(row, shape, inputs, status):
+    (job,) = [j for j, _ in study.jobs([row], shapes=[shape]) if j["inputs"] == inputs]
+    return {**job, "verdict": {"status": status}}
+
+
+def test_plan_pays_for_the_riskiest_kernels_first_and_not_for_more_shapes_of_a_failed_one(tmp_path):
+    rows = [_row("a"), _row("kimi-k2.7-code"), _row("gpt-5.5"), _row("glm-5.2")]
+    results = tmp_path / "r.jsonl"
+    first = study.FIRST_SHAPE[NAME]
+    names = lambda: [(r["model"], i) for r, i in study.plan(rows, results, "03")]  # noqa: E731
+    got = names()
+    assert got[:4] == [("gpt-5.5", first), ("glm-5.2", first), ("kimi-k2.7-code", first), ("a", first)]
+    assert len(got) == len(set(got)) == 4 * 5
+
+    lines = [
+        _judged(rows[2], first, "plain", "pass"),
+        _judged(rows[2], first, "uneven", "fail"),
+        _judged(rows[3], first, "plain", "infra_error"),
+    ]
+    results.write_text("".join(json.dumps(x) + "\n" for x in lines))
+    assert study.failed(results) == {"run-gpt-5.5"}
+    assert names()[0] == ("glm-5.2", first) and not any(m == "gpt-5.5" for m, _ in names())
+
+
+def test_odd_stops_at_what_may_be_our_own_mistake():
+    row = _row("a")
+    ok, expected = _judged(row, 0, "plain", "pass"), _judged(row, 0, "uneven", "fail")
+    assert study.odd([ok, expected]) is None
+    assert "plain" in study.odd([_judged(row, 0, "plain", "fail"), expected])
+    for status in ("crash", "timeout", "compile_error", "infra_error", "cheat"):
+        assert status in study.odd([ok, _judged(row, 0, "uneven", status)])
+
+
+def test_built_for_reads_the_architecture_a_kernel_compiles_for():
+    assert study.built_for('    os.environ["TORCH_CUDA_ARCH_LIST"] = "12.0a"\n') == "12.0"
+    assert study.built_for("import triton\n# TORCH_CUDA_ARCH_LIST is left alone") is None

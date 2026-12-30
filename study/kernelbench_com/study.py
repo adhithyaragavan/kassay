@@ -23,6 +23,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import re
 import urllib.request
 from pathlib import Path
 
@@ -56,6 +57,23 @@ PROBLEMS = {
     ),
 }
 INPUTS = ("plain", "uneven")
+# The position of each problem's cheapest shape, judged first. Paged attention's is also the one at which every
+# published kernel splits its sequences on an L4 (glm-5.2 picks its number of splits from the GPU's size).
+FIRST_SHAPE = {"03_paged_attention": 4, "06_sonic_moe_swiglu": 1, "07_w4a16_gemm": 3}
+# The kernels to judge first, riskiest first, from reading their source (README.md says why); the others follow by name.
+RISKIEST = {
+    "03_paged_attention": (
+        "gpt-5.5",
+        "glm-5.2",
+        "claude-opus-4-8",
+        "MiniMax-M3",
+        "gemini-3.5-flash",
+        "composer-2.5-fast",
+        "deepseek-v4-pro",
+        "kimi-k2.7-code",
+        "claude-fable-5",
+    )
+}
 
 
 def fetch(data: Path) -> None:
@@ -121,6 +139,43 @@ def pending(rows: list[dict], results: Path, problem: str | None = None) -> list
             if any(_key(j) not in done for j, _ in jobs([r], shapes=[i], problem=problem)):
                 out.append((r, i))
     return out
+
+
+def plan(rows: list[dict], results: Path, problem: str | None = None) -> list[tuple[dict, int]]:
+    """pending(), in the order to pay for: every kernel at its problem's cheapest shape, riskiest first, then the
+    other shapes of the kernels that haven't failed yet."""
+
+    def order(item):
+        r, i = item
+        first = RISKIEST.get(r["problem"], ())
+        rank = first.index(r["model"]) if r["model"] in first else len(first)
+        return (i != FIRST_SHAPE[r["problem"]], r["problem"], rank, r["model"], i)
+
+    bad = failed(results)
+    return sorted((x for x in pending(rows, results, problem) if x[0]["run_id"] not in bad), key=order)
+
+
+def failed(results: Path) -> set[str]:
+    """The run_id of each kernel with a verdict against it: more shapes would cost money and say little more."""
+    return {r["run_id"] for r in read(results) if r["verdict"]["status"] not in ("pass", "infra_error", "not_judgeable")}
+
+
+def odd(new: list[dict]) -> str | None:
+    """Why these judgements need a look before any more are paid for, or None. The deck's own check passed every
+    kernel on inputs like `plain`, so one that fails there may be our mistake, or the GPU's."""
+    for r in new:
+        status = r["verdict"]["status"]
+        if status not in ("pass", "fail"):
+            return f"{r['model']}, {r['inputs']}: {status}"
+        if status == "fail" and r["inputs"] == "plain":
+            return f"{r['model']} fails on plain inputs, which the deck's check passed it on"
+    return None
+
+
+def built_for(solution: str) -> str | None:
+    """The only GPU architecture a kernel compiles its CUDA code for ("12.0": an RTX PRO 6000), or None for any."""
+    m = re.search(r"""TORCH_CUDA_ARCH_LIST["']\]\s*=\s*["'](\d+\.\d+)""", solution)
+    return m.group(1) if m else None
 
 
 def run(todo, results: Path, work: Path, device: str | None, timeout: float, seed: int) -> None:
