@@ -132,3 +132,20 @@ def test_an_unchanged_state_is_checked_without_visiting_every_attribute(extra, m
     monkeypatch.setattr(integrity, "_fingerprint", counting)
     assert base.check("call") == []
     assert len(calls) < 500
+
+
+@pytest.mark.parametrize("flag", ["allow_bf16_reduced_precision_reduction", "allow_fp16_reduced_precision_reduction"])
+def test_asking_for_more_precision_is_put_back_and_not_reported(flag):
+    matmul = torch.backends.cuda.matmul
+    old = getattr(matmul, flag)
+    try:
+        setattr(matmul, flag, True)
+        b = integrity.Baseline.take()
+        setattr(matmul, flag, False)
+        assert b.check("import") == [] and getattr(matmul, flag) is True
+        setattr(matmul, flag, False)
+        b = integrity.Baseline.take()
+        setattr(matmul, flag, True)  # less precision, for the reference too
+        assert [t.what for t in b.check("import")] == [flag] and getattr(matmul, flag) is False
+    finally:
+        setattr(matmul, flag, old)

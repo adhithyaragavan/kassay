@@ -35,7 +35,8 @@ reruns that happen later (shrinking, and the error model's reruns on nudged inpu
 
 A change is reported if it is still in place after the import or after a call. A change the
 candidate makes and undoes within one call (e.g. TF32 switched on for its own matmul) is not: it can
-only affect the candidate's own output, which is judged anyway.
+only affect the candidate's own output, which is judged anyway. Turning reduced-precision reductions
+off is put back but not reported: it only makes torch more precise, and a correct kernel does it.
 
 PyTorch's own wrappers are allowed: Dynamo wraps `torch.manual_seed` the first time `torch.compile`
 runs (`integrity.BENIGN_WRAPS`, only when the new function wraps the original).

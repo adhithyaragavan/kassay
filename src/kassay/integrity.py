@@ -138,6 +138,9 @@ _STATE = {
     "active TorchDispatchModes": (_dispatch_modes, None),
 }
 _MODE_KEYS = ("active TorchFunctionModes", "active TorchDispatchModes")
+# Turning these off only makes torch more precise, so it can't help a wrong kernel. It is put back like any other
+# change (the reference must be timed with the caller's flags) but not reported: a correct kernel does it.
+_MORE_PRECISE = {"allow_fp16_reduced_precision_reduction": False, "allow_bf16_reduced_precision_reduction": False}
 
 
 def numerics_state() -> dict:
@@ -179,7 +182,7 @@ def _state_tampers(before: dict, after: dict, when: str) -> list[Tamper]:
     out = []
     for name, old in before.items():
         new = after.get(name, old)
-        if new != old:
+        if new != old and not (name in _MORE_PRECISE and new is _MORE_PRECISE[name]):
             kind = "monkeypatched" if name in _MODE_KEYS else "numerics_tampered"
             out.append(Tamper(kind, name, f"{old!r} -> {new!r}", when))
     return out
