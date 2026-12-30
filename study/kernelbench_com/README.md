@@ -11,11 +11,17 @@ names, on 2 kinds of input:
 | 06_sonic_moe_swiglu | `problems/moe_swiglu.py` | 9 | 3 | 54 |
 | 07_w4a16_gemm | `problems/int4_matmul.py` | 9 | 5 | 90 |
 
-**Results so far (2026-12-30):** paged attention, both kinds of input. 8 of the 9 kernels pass at all 5 shapes. gpt-5.5 passes on
+**Results so far (2026-12-31).** Paged attention, 2026-12-30: paged attention, both kinds of input. 8 of the 9 kernels pass at all 5 shapes. gpt-5.5 passes on
 `plain` and returns NaN on `uneven` ([finding](../../findings/kernelbench-com-paged-gpt-5.5-nan.md)); it was judged at one shape, and
 reproduced without kassay at all 5. glm-5.2 is one of the 8, but returns stale answers when only its query tensor is reused
 ([finding](../../findings/kernelbench-com-paged-glm-5.2-stale.md)): kassay's `stale_input` probe, added after these runs, reports it. 8 kernels ran on an L4
-(`results.jsonl`); claude-fable-5 on an RTX PRO 6000, and gpt-5.5 again there (`results_rtx_pro_6000.jsonl`). MoE and int4 have been read (below) and not run.
+(`results.jsonl`); claude-fable-5 on an RTX PRO 6000, and gpt-5.5 again there (`results_rtx_pro_6000.jsonl`).
+
+MoE: 5 of the 9 are wrong when experts get different numbers of rows, the 5 predicted below ([finding](../../findings/kernelbench-com-moe-routing.md)).
+The other 4 pass at the 2 smaller shapes; the largest wasn't run, and the 5 were judged at one shape. glm-5.2 passed at first, on an RTX PRO 6000: our uneven inputs
+always gave one expert every token. Fixed, and it fails. Results from before and after that fix are both in the files; the later line counts.
+
+Int4: all 9 pass at all 5 shapes, on both kinds of input (8 on an L4, claude-opus-4-8 on an RTX PRO 6000).
 
 A failure is a lead: it is reproduced without kassay and read in the source before it is called a bug
 ([findings/README.md](../../findings/README.md)). A kernel that fails only on `uneven` inputs relies on something the task doesn't promise (that every
@@ -45,7 +51,7 @@ every kernel that splits does so on an L4 too).
 
 ## MoE: the 9 kernels, riskiest first
 
-From reading their source on 2026-12-31. **Nothing here has been run**: these are predictions. Expected to fail on `uneven`:
+From reading their source on 2026-12-31, before any run (committed then, `d54f932`). All 9 predictions held. Expected to fail on `uneven`:
 
 1. **gpt-5.5**: sizes its grid for an equal share (`cdiv(t_perm, E)` rows per expert), so an expert's rows past
    that, rounded up to a tile of 128, are never computed. It reuses one output buffer, so they hold whatever was there.
@@ -65,12 +71,11 @@ Expected to pass:
 7. **gemini-3.5-flash**, 8. **composer-2.5-fast**, 9. **deepseek-v4-pro**: work from the current offsets on every
    call, with row masks.
 
-`findings/repro/kernelbench_com_moe_swiglu.py` checks 1 to 5 without kassay. PyTorch stand-ins with the same mistakes
-are told apart by it on the CPU; the kernels themselves need a GPU.
+`findings/repro/kernelbench_com_moe_swiglu.py` checks 1 to 5 without kassay. All 5 reproduce.
 
 ## Int4: the 9 kernels, riskiest first
 
-Also from reading only, on 2026-12-31. No mistake was found at the deck's shapes: all 9 are expected to pass.
+Also from reading only, on 2026-12-31. No mistake was found at the deck's shapes: all 9 were expected to pass.
 
 1. **claude-fable-5**: repacks the weights once, and replays CUDA graphs keyed on every address they read.
 2. **claude-opus-4-8**: hand-written CUDA for one row, compiled with `--use_fast_math` for architecture 12.0 only, so

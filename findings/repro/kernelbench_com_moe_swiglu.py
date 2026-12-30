@@ -5,7 +5,8 @@
 
 Needs torch, triton and an NVIDIA GPU. The inputs are those of the deck's own get_inputs(), at its smallest shape, with 2
 changes: hidden_states is 20 times larger (see check()), and expert_offsets holds splits other than an equal share, which
-the task allows ("a variable-length grouped GEMM over expert_offsets"). The expected answer is the deck's reference: silu(x @ W_gate[e]) * (x @ W_up[e]) for each expert's rows, in fp32.
+the task allows ("expert e owns rows [offsets[e]:offsets[e+1]]", "variable-length grouped GEMM"). The expected answer is
+the deck's reference: silu(x @ W_gate[e]) * (x @ W_up[e]) for each expert's rows, in fp32.
 """
 
 import importlib.util
@@ -45,7 +46,7 @@ def expected(model, x, offs):
 
 def compare(got, want, offs):
     err = (got.float() - want.float()).abs()
-    # An answer more than a tenth of the largest one away: the deck allows 0.1 of each value, plus 0.1.
+    # Off by more than a tenth of the largest answer. The deck allows 0.02 of each value, plus 0.02.
     wrong = (~(err <= 0.1 * want.float().abs().max())).any(1)
     if not wrong.any():
         return f"right (largest error {err.max().item():.2g}, largest answer {want.float().abs().max().item():.2g})"
@@ -68,7 +69,7 @@ def check(Model, shape=SHAPE, device="cuda"):
     T, H, I, E, K = shape
     torch.manual_seed(42)
     x = (torch.randn(T * K, H, dtype=torch.bfloat16) * 0.1).to(device)
-    # The deck's own weights and inputs give answers near 0, where any row passes its absolute tolerance of 0.1.
+    # As drawn, the answers are so close to 0 that the deck's absolute tolerance of 0.02 would hide most mistakes.
     x *= 20
     ways = splits(T * K, E)
 

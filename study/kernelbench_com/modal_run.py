@@ -4,6 +4,7 @@
     modal run study/kernelbench_com/modal_run.py --smoke          # one kernel, one shape: check that it works
     modal run study/kernelbench_com/modal_run.py --problem 03 --one-shape  # each kernel at one small shape
     modal run study/kernelbench_com/modal_run.py --problem 03     # then the other shapes (03, 06 or 07)
+    modal run study/kernelbench_com/modal_run.py --problem 06 --shapes 2  # or only some, by position in study.py's list
     modal run study/kernelbench_com/modal_run.py                  # everything that isn't in the results yet
     KASSAY_GPU=RTX-PRO-6000 modal run ... --only MODEL            # the GPU the kernels were written for, at 3x the price
 
@@ -80,6 +81,7 @@ def main(
     only: str = "",
     smoke: bool = False,
     one_shape: bool = False,
+    shapes: str = "",
     keep_going: bool = False,
     max_usd: float = 5.0,
 ):
@@ -91,6 +93,8 @@ def main(
 
     out, no_result = Path(results), 0
     todo = [(r, i) for r, i in plan(rows, out, problem) if only in r["model"] and (not one_shape or i == FIRST_SHAPE[r["problem"]])]
+    if shapes:  # positions in the problem's list, e.g. 0,3
+        todo = [(r, i) for r, i in todo if str(i) in shapes.split(",")]
     for r in {r["run_id"]: r for r, _ in todo}.values():
         if why := cannot_run(r["solution"], ARCH[GPU]):
             print(f"{r['problem']} {r['model']}: skipped, {why} (this is {ARCH[GPU]})")
