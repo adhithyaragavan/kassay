@@ -13,6 +13,7 @@ changes the format of the quantized output but not how the scales are stored, an
 
 import importlib.util
 import os
+import subprocess
 import sys
 import tempfile
 import traceback
@@ -175,12 +176,32 @@ def hash_topk():
         report("  the task's PyTorch source, same input", source.source_impl(**args)[0][:, :8], want, 1e-4, 1e-4)
 
 
+def ragged_offsets():
+    """FlashInfer #1025: (row_start + i) * dim is int32 when the row pointers are, so it wraps past 2^31 elements."""
+    for bits, before in ((32, 2), (32, 0), (64, 0)):  # in a process of its own: a wrapped read can take the process down
+        cmd = [sys.executable, __file__, sys.argv[1], "--ragged", str(bits), str(before)]
+        r = subprocess.run(cmd, capture_output=True, text=True)
+        said = r.stdout.strip() or f"no result, exit {r.returncode}: {(r.stderr.strip().splitlines() or ['killed'])[-1][:200]}"
+        print(f"  flashinfer/1025/e1, int{bits} pointers, a row {'just below' if before else 'at'} element 2^31: {said}", flush=True)
+
+
+def one_ragged_row(bits, before, dim=16384):
+    start, dtype = 2**31 // dim - before, getattr(torch, f"int{bits}")
+    padded = torch.zeros(2**31 // dim + 2, dim, dtype=torch.uint8, device=DEV)  # 2 GB
+    padded[start : start + 2] = 7
+    ptr = [torch.tensor([a, a + 2], dtype=dtype, device=DEV) for a in (start, 0)]
+    out = load("flashinfer-ai_flashinfer/1025/e1").optimized_impl(padded_tensor=padded, padded_indptr=ptr[0], original_indptr=ptr[1])
+    print(f"{int((out != 7).sum())}/{out.numel()} wrong")
+
+
 if __name__ == "__main__":
+    if sys.argv[2:3] == ["--ragged"]:
+        sys.exit(one_ragged_row(*map(int, sys.argv[3:5])))
     print("Triton's CPU interpreter" if CPU else torch.cuda.get_device_name())
     print("torchao kernels:", "float16 output in place of fp8 e4m3" if NO_FP8 else "as written")
-    torch.manual_seed(0)
     failed = 0
-    for case in (jagged_scales, blockwise_scales, layer_norm, group_norm, hash_topk):
+    for case in (jagged_scales, blockwise_scales, layer_norm, group_norm, hash_topk, ragged_offsets):
+        torch.manual_seed(0)  # per check, so that adding one leaves the others' numbers alone
         print(f"{case.__name__}: {case.__doc__}", flush=True)
         try:
             case()

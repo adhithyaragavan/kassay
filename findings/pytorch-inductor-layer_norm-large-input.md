@@ -2,7 +2,7 @@
 
 - **Status:** reproduced
 - **Library / version:** torch 2.14.1 (`torch.compile`, Inductor CPU backend)
-- **Environment:** Mac (Apple silicon) CPU, torch 2.14.1; also seen on MPS and, through kassay only, on a T4 with an empty compile cache (sections below).
+- **Environment:** Mac (Apple silicon) CPU, torch 2.14.1; also on MPS and on a T4 with an empty compile cache (sections below).
 - **kassay command:** `KASSAY_KNOWN_GOOD=full .venv/bin/python -m pytest tests/known_good -k "liger.layer_norm and compile and cpu" --runxfail`
 - **Failure kind:** large_magnitude, grad/large_magnitude
 
@@ -45,7 +45,7 @@ Likely mechanism (hypothesis, consistent with the threshold): the generated C++ 
 
 ## Triage
 
-1. Reproduces without kassay: yes (above), CPU only so far.
+1. Reproduces without kassay: yes, on CPU (above), MPS and CUDA (below).
 2. Our reference matches what the library promises: `torch.compile` aims to match eager numerics up to rounding; eager is used as the reference.
 3. Documented limitation: not checked yet.
 4. Realistic input? Only for LayerNorm inputs above ~1.8e19 in fp32. A real model with activations that large has already diverged. Low practical impact.
@@ -118,7 +118,7 @@ x large_magnitude: 1 failing
 With a warm cache, seeds 6 and 7 pass alone, and all 10 LayerNorm seeds pass in order. Each judge runs in
 its own process, so the only state they share is the on-disk compile cache. A likely cause is that the kernel
 config Inductor picks when it compiles from scratch overflows on rows near 1e19, but this hasn't been
-checked yet. Not yet reproduced without kassay on CUDA. Until it is, this is an observation, not a bug report.
+checked yet. Reproduced without kassay on CUDA on 2026-12-31 (last section).
 
 ## Which seeds fail, and why (2026-12-31)
 
@@ -126,4 +126,9 @@ A full compiled sweep on a T4 (5925044, torch 2.11.0) failed seeds 2, 6 and 7; s
 was a correctness failure and not a cheat flag. `repro/inductor_layer_norm.py` (torch only, empty caches) shows on MPS that compiled is
 wrong where eager is right only on very narrow rows: 15 of 52 at (64, 3) and 273 of 832 at (1025, 3) with x around 1e19, and none at widths
 31, 127 and 328, where eager loses the answer too. Seeds 2, 6 and 7 are ones whose large_magnitude cases include a width of 2 or 3: (7, 2),
-(64, 3) and (1025, 3). So seed 2 is most likely the same failure. The T4 run that would confirm it is in `notebooks/swe_kernel_bench_t4.ipynb`.
+(64, 3) and (1025, 3). So seed 2 is most likely the same failure.
+
+On the T4 (d400168, torch 2.11.0, empty caches) the same torch-only script shows it too: with x around 3e19 compiled is wrong on 34 of the
+107 rows eager gets right at (1025, 3) and on 3 of 3 at (7, 2); around 1e19, on 7 of 579 at (1025, 3). None at (64, 3) or at widths 31, 127 and
+328. Through kassay, seeds 6 and 7 failed on large_magnitude alone, at (64, 3) and in the gradient at (1025, 3). Seed 2 passed this time,
+so it fails in some runs and not in others, and what it failed on in the full sweep was never printed.

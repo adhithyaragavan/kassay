@@ -1,8 +1,13 @@
-"""Nine SWE-kernel-bench tasks as kassay problems: the task's own PyTorch source is the reference, gold is the candidate.
+"""25 SWE-kernel-bench tasks as kassay problems: the task's own PyTorch source is the reference, gold is the candidate.
+
+The first nine are here, the rest in more_tasks.py. Where the source can't be a reference (it needs a CUDA op, rounds to fp32,
+or ignores an input) the reference is written out next to the problem.
 
     python tasks.py SWE-kernel-bench                      # every problem, on an NVIDIA GPU (the T4 will do)
     TRITON_INTERPRET=1 python tasks.py SWE-kernel-bench   # Triton's CPU interpreter
-    python tasks.py SWE-kernel-bench hash_topk layer_norm # some of them
+    python tasks.py SWE-kernel-bench hash_topk layer_norm # some of them ("more": the last 16 tasks)
+
+The CUDA C++ ones need nvcc: `source cuda_home.sh` first.
 
 A problem named `x` keeps to the kind of input the task's own workloads have, at sizes they don't. `x+` adds inputs the
 workloads don't have, and says which. A failure on `x+` alone is about the input: check that the project allows it before
@@ -22,6 +27,9 @@ import torch
 from kassay import T
 
 HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+from more_tasks import CUDA, MORE  # noqa: E402
+
 I32, U8 = torch.int32, torch.uint8
 SMALL = (1, 2, 3, 7, 17, 64, 129)
 
@@ -129,13 +137,18 @@ PROBLEMS = {
 }
 
 
+PROBLEMS = {k: (*v, None, None) for k, v in PROBLEMS.items()} | MORE | CUDA
+
+
 def _call(name, fn):
-    names = PROBLEMS[name][1].split()
+    names, adapt = PROBLEMS[name][1].split(), PROBLEMS[name][5]
 
     def call(*tensors, **kwargs):
         args = dict(zip(names, tensors))
         if "pool_out" in args:  # written in place by contract; kassay's inputs must stay as they are
             args["pool_out"] = args["pool_out"].clone()
+        if adapt:
+            args = adapt(args)
         return fn(**args, **kwargs)
 
     return call
@@ -153,8 +166,11 @@ def _impl(name, which, entries):
 
 def problem(name, entries, interpret):
     """What kassay looks for in a problem module."""
-    _, _, inputs, kwargs, dtypes = PROBLEMS[name]
-    reference = int8int2_reference if name == "int8int2" else _call(name, _impl(name, "source", entries).source_impl)
+    _, _, inputs, kwargs, dtypes, _, own = PROBLEMS[name]
+    if name == "int8int2":
+        reference = int8int2_reference
+    else:
+        reference = _call(name, own or _impl(name, "source", entries).source_impl)
     out = {"reference": reference, "kwargs": kwargs, "dtypes": dtypes, "inputs": inputs}
     if callable(inputs):
         out.update(inputs=_specs(inputs), sample=inputs, budget=16)
@@ -194,10 +210,20 @@ def main():
 
     interpret = os.environ.get("TRITON_INTERPRET") == "1"
     entries = str(Path(sys.argv[1]).resolve() / "src/swe_kernel_bench/entries")
-    names = sys.argv[2:] or [n for n in PROBLEMS if not (interpret and n == "dyt+")]  # its tanh is libdevice's: GPU only
+    skip = {}
+    if interpret:
+        skip = {"dyt+": "its tanh is libdevice's: GPU only", **dict.fromkeys(CUDA, "CUDA C++: GPU only")}
+    elif torch.cuda.get_device_capability() < (8, 0):
+        skip = {"int8int2": "Triton can't compile an int8 dot for this GPU (sm80 and later only)"}
+    names = sys.argv[2:] or list(PROBLEMS)
+    if names == ["more"]:
+        names = [*MORE, *CUDA]
     print("Triton's CPU interpreter" if interpret else torch.cuda.get_device_name(), flush=True)
     failed = 0
     for name in names:
+        if name in skip:
+            print(f"== {name} ({PROBLEMS[name][0]}): not run, {skip[name]}", flush=True)
+            continue
         tmp = Path(tempfile.mkdtemp())
         head = f"import sys\nsys.path.insert(0, {str(HERE)!r})\nimport tasks\n"
         if interpret:  # the judge's worker starts with a clean environment, and Triton reads this when it is imported
