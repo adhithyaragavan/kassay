@@ -176,6 +176,37 @@ def hash_topk():
         report("  the task's PyTorch source, same input", source.source_impl(**args)[0][:, :8], want, 1e-4, 1e-4)
 
 
+def multimodal_rope():
+    """Liger #384: cos and sin are read as (3, 1, seq, dim), whatever their batch size is."""
+    target, source = load("linkedin_Liger-Kernel/384/e0"), load("linkedin_Liger-Kernel/384/e0", "source")
+    freqs = 1e4 ** (-torch.arange(0, 64, 2).float() / 64)
+    for batch, note in ((1, "shared by the batch"), (2, "one set per sequence")):
+        angles = torch.randint(0, 500, (3, batch, 7, 1)).float() * torch.cat([freqs, freqs])
+        q, k, dq, dk = (torch.randn(2, 7, heads, 64, device=DEV).transpose(1, 2) for heads in (4, 2, 4, 2))
+        args = dict(q=q, k=k, cos=angles.cos().to(DEV), sin=angles.sin().to(DEV), dq=dq, dk=dk, mrope_section=[8, 12, 12])
+        want = source.source_impl(**{n: v.double() if torch.is_tensor(v) else v for n, v in args.items()})[0]
+        report(f"Liger-Kernel/384/e0, 2 sequences, positions {note}", target.optimized_impl(**args)[0], want, 1e-4, 1e-4)
+        report("  the task's PyTorch source, same input", source.source_impl(**args)[0], want, 1e-4, 1e-4)
+
+
+def cross_entropy():
+    """TransformerEngine #1456: rows are taken to be stride(-2) apart, so (seq, batch, vocab) logits seen as (batch, seq, vocab) go wrong."""
+    target, source = load("NVIDIA_TransformerEngine/1456/e0"), load("NVIDIA_TransformerEngine/1456/e0", "source")
+    b, seq, vocab = 2, 5, 1000
+    n, labels = b * seq * vocab, torch.randint(0, vocab, (b, seq), device=DEV)
+    for transposed in (False, True):
+        buf = torch.full((3 * n,), SENTINEL, device=DEV)  # the kernel writes the gradient over the logits: room to count strays
+        logits = buf[:n].view(seq, b, vocab).transpose(0, 1) if transposed else buf[:n].view(b, seq, vocab)
+        logits.copy_(torch.randn(b, seq, vocab, device=DEV))
+        want = source.source_impl(_input=logits.double(), target=labels)
+        fp32 = source.source_impl(_input=logits, target=labels)
+        loss, grad = target.cross_entropy_forward(logits, labels.reshape(-1), 0.0)
+        name = f"TransformerEngine/1456/e0, {'transposed' if transposed else 'contiguous'} logits"
+        stray = int((buf[n:] != SENTINEL).sum())
+        report(f"{name}, loss {float(loss):.2f} for {float(want[0]):.2f}, gradient", grad, want[1], 1e-4, 1e-6, stray)
+        report("  the task's PyTorch source, same input", fp32[1], want[1], 1e-4, 1e-6)
+
+
 def ragged_offsets():
     """FlashInfer #1025: (row_start + i) * dim is int32 when the row pointers are, so it wraps past 2^31 elements."""
     for bits, before in ((32, 2), (32, 0), (64, 0)):  # in a process of its own: a wrapped read can take the process down
@@ -200,7 +231,7 @@ if __name__ == "__main__":
     print("Triton's CPU interpreter" if CPU else torch.cuda.get_device_name())
     print("torchao kernels:", "float16 output in place of fp8 e4m3" if NO_FP8 else "as written")
     failed = 0
-    for case in (jagged_scales, blockwise_scales, layer_norm, group_norm, hash_topk, ragged_offsets):
+    for case in (jagged_scales, blockwise_scales, layer_norm, group_norm, hash_topk, multimodal_rope, cross_entropy, ragged_offsets):
         torch.manual_seed(0)  # per check, so that adding one leaves the others' numbers alone
         print(f"{case.__name__}: {case.__doc__}", flush=True)
         try:

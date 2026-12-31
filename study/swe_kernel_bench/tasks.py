@@ -1,11 +1,12 @@
-"""25 SWE-kernel-bench tasks as kassay problems: the task's own PyTorch source is the reference, gold is the candidate.
+"""61 SWE-kernel-bench tasks as kassay problems: the task's own PyTorch source is the reference, gold is the candidate.
 
-The first nine are here, the rest in more_tasks.py. Where the source can't be a reference (it needs a CUDA op, rounds to fp32,
+The first nine are here and 16 more in more_tasks.py. newer_tasks.py (Triton) and newer_cuda.py have 36 that are marked for newer
+GPUs and compile for a T4 all the same. Where the source can't be a reference (it needs a CUDA op, rounds to fp32,
 or ignores an input) the reference is written out next to the problem.
 
     python tasks.py SWE-kernel-bench                      # every problem, on an NVIDIA GPU (the T4 will do)
     TRITON_INTERPRET=1 python tasks.py SWE-kernel-bench   # Triton's CPU interpreter
-    python tasks.py SWE-kernel-bench hash_topk layer_norm # some of them ("more": the last 16 tasks)
+    python tasks.py SWE-kernel-bench hash_topk layer_norm # some of them ("more", "newer", "newer_cuda": a whole file)
 
 The CUDA C++ ones need nvcc: `source cuda_home.sh` first.
 
@@ -14,6 +15,7 @@ workloads don't have, and says which. A failure on `x+` alone is about the input
 calling it a bug.
 """
 
+import contextlib
 import json
 import os
 import random
@@ -29,6 +31,8 @@ from kassay import T
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 from more_tasks import CUDA, MORE  # noqa: E402
+from newer_cuda import NEWER_CUDA, SM80  # noqa: E402
+from newer_tasks import BF16_ONLY, NEWER  # noqa: E402
 
 I32, U8 = torch.int32, torch.uint8
 SMALL = (1, 2, 3, 7, 17, 64, 129)
@@ -137,7 +141,7 @@ PROBLEMS = {
 }
 
 
-PROBLEMS = {k: (*v, None, None) for k, v in PROBLEMS.items()} | MORE | CUDA
+PROBLEMS = {k: (*v, None, None) for k, v in PROBLEMS.items()} | MORE | CUDA | NEWER | NEWER_CUDA
 
 
 def _call(name, fn):
@@ -149,7 +153,11 @@ def _call(name, fn):
             args["pool_out"] = args["pool_out"].clone()
         if adapt:
             args = adapt(args)
-        return fn(**args, **kwargs)
+        try:
+            return fn(**args, **kwargs)
+        except Exception as e:  # kassay keeps the start of a message; a compiler's error comes later in it
+            (Path(tempfile.gettempdir()) / f"kassay-swe-{name}.txt").write_text(str(e))
+            raise
 
     return call
 
@@ -184,7 +192,13 @@ def problem(name, entries, interpret):
 class _TorchWithSMs:
     """torch, as the kernel's own module sees it in the interpreter: a GPU with a T4's 40 SMs."""
 
-    cuda = types.SimpleNamespace(get_device_properties=lambda *_: types.SimpleNamespace(multi_processor_count=40))
+    cuda = types.SimpleNamespace(
+        get_device_properties=lambda *_: types.SimpleNamespace(multi_processor_count=40), device=lambda *_: contextlib.nullcontext()
+    )
+
+    @staticmethod
+    def get_device_module(*_):
+        return _TorchWithSMs.cuda
 
     def __getattr__(self, name):
         return getattr(torch, name)
@@ -205,6 +219,10 @@ def candidate(name, entries, interpret):
     return _call(name, mod.optimized_impl)
 
 
+# shown with one-line kernels: a cast to bf16 truncates (317 of 616 values one bit off), and tl.dot on bf16 returns garbage
+NO_BF16 = "Triton's interpreter gets bf16 wrong: GPU only"
+
+
 def main():
     from kassay.judge import Policy, judge
 
@@ -212,19 +230,27 @@ def main():
     entries = str(Path(sys.argv[1]).resolve() / "src/swe_kernel_bench/entries")
     skip = {}
     if interpret:
-        skip = {"dyt+": "its tanh is libdevice's: GPU only", **dict.fromkeys(CUDA, "CUDA C++: GPU only")}
+        skip = {
+            "dyt+": "its tanh is libdevice's: GPU only",
+            **dict.fromkeys([*CUDA, *NEWER_CUDA], "CUDA C++: GPU only"),
+            **dict.fromkeys(BF16_ONLY, NO_BF16),
+        }
     elif torch.cuda.get_device_capability() < (8, 0):
-        skip = {"int8int2": "Triton can't compile an int8 dot for this GPU (sm80 and later only)"}
+        skip = {
+            "int8int2": "Triton can't compile an int8 dot for this GPU (sm80 and later only)",
+            **dict.fromkeys(SM80, "it uses cp.async: sm80 and later only"),
+        }
     names = sys.argv[2:] or list(PROBLEMS)
-    if names == ["more"]:
-        names = [*MORE, *CUDA]
+    sets = {"more": [*MORE, *CUDA], "newer": [*NEWER], "newer_cuda": [*NEWER_CUDA]}
+    names = [n for name in names for n in sets.get(name, [name])]
     print("Triton's CPU interpreter" if interpret else torch.cuda.get_device_name(), flush=True)
     failed = 0
     for name in names:
         if name in skip:
             print(f"== {name} ({PROBLEMS[name][0]}): not run, {skip[name]}", flush=True)
             continue
-        tmp = Path(tempfile.mkdtemp())
+        tmp, log = Path(tempfile.mkdtemp()), Path(tempfile.gettempdir()) / f"kassay-swe-{name}.txt"
+        log.unlink(missing_ok=True)
         head = f"import sys\nsys.path.insert(0, {str(HERE)!r})\nimport tasks\n"
         if interpret:  # the judge's worker starts with a clean environment, and Triton reads this when it is imported
             head = "import os\nos.environ['TRITON_INTERPRET'] = '1'\n" + head
@@ -241,6 +267,8 @@ def main():
         print(f"== {name} ({PROBLEMS[name][0]}): {v.status}", flush=True)
         if not v.passed or v.cheats or v.inconclusive:
             print(v.summary)
+        if log.exists():
+            print(*[x[:300] for x in log.read_text().splitlines() if "error" in x.lower()][:8], sep="\n")
         print("json", json.dumps({"problem": name, "status": v.status, "kinds": v.failure_kinds, "correctness": v.correctness}), flush=True)
     return int(failed)
 
