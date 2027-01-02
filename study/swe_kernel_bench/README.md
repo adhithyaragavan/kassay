@@ -17,7 +17,7 @@ kernels store float16 instead, which doesn't change how the scales are stored.
 
 | Source | Tasks | Kernels read | Judging them |
 |---|---|---|---|
-| PyTorch | 71 | 62 | the source is most of a reference already. 25 are marked sm70+/sm75+, and 36 of the 46 marked sm80+/sm90+ compile for a free T4 too |
+| PyTorch | 71 | 71 | the source is most of a reference already. 25 are marked sm70+/sm75+, and 36 of the 46 marked sm80+/sm90+ compile for a free T4 too |
 | Triton or CUDA | 82 | 40 | needs a PyTorch reference written. Norms, RoPE, activations, paged attention and fp8 scales are short ones |
 | SciPy, CuPy, cuSOLVER, C++ | 7 | 0 | not looked at; three are quantized-weight unpacking and scaling, which would be easy to judge |
 
@@ -73,7 +73,7 @@ From the source only, except where it says otherwise.
 
 **Higher**
 
-- `vllm-project_vllm/40033/e1` NVFP4 dequantize (sm90+): the output offset looks like int32, so it would wrap past 2^31 elements. The largest workload has about 0.4 billion.
+- `vllm-project_vllm/40033/e1` NVFP4 dequantize (sm90+): the output offset looks like int32, so it would wrap past 2^31 elements. The largest workload has about 0.4 billion. `leads.py` checks it on a GPU with fp8 (`nvfp4_offsets`); not run yet.
 - `NVIDIA_TransformerEngine/1456/e0` cross entropy (sm80+), besides lead 8: in bf16 the gradient is rounded before `1/n` is subtracted, so confident predictions lose precision. Workloads use `torch.rand` logits, which are never confident. Fixed upstream in TE#3193.
 - `linkedin_Liger-Kernel/384/e0` multimodal RoPE (sm80+), besides lead 7: writes into its inputs when they are already contiguous. The task clones them first, which hides it.
 - `pytorch_ao/1455/e1` fp8 scale (sm90+): makes room for `numel // 512` block maxima and launches one more when it doesn't divide. One write past the end in the interpreter; the answer was still right.
@@ -125,11 +125,27 @@ the size), `NVIDIA_TensorRT-LLM/7126/e0` (seems to miss the maximum over the blo
   own source in the kernel's place, and passes, so a failure on the T4 is about the kernel. `expand` is the exception: its source rounds
   to fp16 before it adds up, which the kernel doesn't do.
 
-**10 tasks a T4 can't run**: `NVIDIA_TensorRT-LLM/14775/e1`, `sgl-project_sglang/25418/e0` and `25460/e0`, `vllm-project_vllm/11523/e0`, `40033/e0` and `e1`,
-`9857/e0`, `6612/e1` (written already: `awq_marlin4` and `awq_marlin8`) and `43827/e2`, and `pytorch_ao/2064/e0`, which ran there with
-another output type (lead 1).
+**10 tasks a T4 can't run, plus `int8int2`. Not on a GPU yet.** `paid_tasks.py` has 31 problems for nine of them (`awq_marlin4` and `awq_marlin8`
+in `newer_cuda.py` are the tenth, `vllm-project_vllm/6612/e1`):
+
+| Problems | Task | On a CPU so far |
+|---|---|---|
+| `nvfp4_linear`, `nvfp4_linear16` | TensorRT-LLM 14775/e1 | pass in the interpreter |
+| `nvfp4`, `nvfp4_experts`, `nvfp4_2048`, `nvfp4_4096` | vLLM 40033/e1 | pass; the last two on 2 draws without kassay, as they are slow there |
+| `round_trip`, `round_trip_small`, `round_trip+` | vLLM 40033/e0 | pass with a corrected cast (below) |
+| `k_cache`, `k_cache2`, `k_cache+` | sglang 25418/e0 | pass |
+| `fp8_quantize`, `fp8_quantize+` (every finite bf16 value) | sglang 25460/e0 | right on 2 draws with a corrected cast. Past 448 the kernel saturates, as it says; the task's source gives NaN, so the reference clamps |
+| `block_fp8`, `block_fp8_64`, `block_fp8+` | vLLM 11523/e0 | pass |
+| `scaled_mm`, `scaled_mm_fp8`, `scaled_mm_fp8_scalar`, `scaled_mm+`, `scaled_mm_bf16` | vLLM 9857/e0 | pass, except `scaled_mm_bf16`, which needs a GPU |
+| `jagged`, `jagged_pow2`, `jagged+` (200 rows) | torchao 2064/e0 | pass with a corrected cast, except `jagged+`: lead 1, which is a race on a GPU |
+| `kv_c4`, `kv_c4_fp8`, `kv_c4+`, `kv_c128`, `kv_c128_fp8`, `kv_c128+` | vLLM 43827/e2 | the kernel is CuTe and needs a GPU |
+
+Triton's interpreter truncates when it casts to fp8 and gets bf16 addition wrong, which one-line kernels show too, so `tasks.py` skips those
+problems there; "a corrected cast" is the interpreter with torch's cast put in. The Triton kernels compile for sm_89. With IBM's PyTorch source in the kernel's
+place every problem passes, except `kv_c4+` and `kv_c128+`: the source ignores the request index and stores rows the kernel is told to skip.
+An L4 is sm89, so the path `25460/e0` has for sm90 (programmatic dependent launch) isn't covered.
 
 ## Order to run them in
 
 1. `notebooks/swe_kernel_bench_t4.ipynb` on a free T4: `leads.py` for leads 7 and 8, `gather`, then the 36.
-2. The 10 above, on a paid GPU.
+2. `modal_run.py` on a rented L4: `leads.py` again (with fp8, and the 2^31-element check for vLLM 40033/e1), then the 10 above.

@@ -225,13 +225,48 @@ def one_ragged_row(bits, before, dim=16384):
     print(f"{int((out != 7).sum())}/{out.numel()} wrong")
 
 
+def nvfp4_offsets():
+    """vLLM #40033/e1: row * blocks * 16 is int32, so it would wrap past 2^31 elements. Needs fp8 and about 7 GB."""
+    if CPU or NO_FP8 or torch.cuda.mem_get_info()[0] < 9e9:
+        return print("  not run: it needs a GPU with fp8 (sm89 or later) and 9 GB free")
+    for rows in (2**16, 2**16 + 64):  # of 2^15 elements each: up to 2^31, and 64 rows past it
+        cmd = [sys.executable, __file__, sys.argv[1], "--nvfp4", str(rows)]
+        r = subprocess.run(cmd, capture_output=True, text=True)
+        said = r.stdout.strip() or f"no result, exit {r.returncode}: {(r.stderr.strip().splitlines() or ['killed'])[-1][:200]}"
+        print(f"  vllm/40033/e1, {rows} rows of 32768 ({'up to' if rows == 2**16 else '64 rows past'} element 2^31): {said}", flush=True)
+
+
+def one_nvfp4(rows, k=2**15, experts=64):
+    shape = (experts, rows // experts)
+    packed = torch.full((*shape, k // 2), 0x22, dtype=torch.uint8, device=DEV)  # every value is 1.0
+    packed[-1, -1] = 0x77  # and 6.0 in the last row
+    scales = torch.ones(*shape, k // 16, device=DEV).to(torch.float8_e4m3fn)
+    args = dict(tensor_fp4=packed, tensor_sf=scales, global_scale=torch.ones(experts, device=DEV), dtype=torch.bfloat16, block_size=16)
+    out = load("vllm-project_vllm/40033/e1").optimized_impl(**args).view(rows, k)
+    want = torch.ones(rows, dtype=torch.bfloat16, device=DEV)
+    want[-1] = 6
+    print(f"{sum(int((out[i : i + 1024] != want[i : i + 1024, None]).any(1).sum()) for i in range(0, rows, 1024))}/{rows} rows wrong")
+
+
 if __name__ == "__main__":
+    if sys.argv[2:3] == ["--nvfp4"]:
+        sys.exit(one_nvfp4(int(sys.argv[3])))
     if sys.argv[2:3] == ["--ragged"]:
         sys.exit(one_ragged_row(*map(int, sys.argv[3:5])))
     print("Triton's CPU interpreter" if CPU else torch.cuda.get_device_name())
     print("torchao kernels:", "float16 output in place of fp8 e4m3" if NO_FP8 else "as written")
     failed = 0
-    for case in (jagged_scales, blockwise_scales, layer_norm, group_norm, hash_topk, multimodal_rope, cross_entropy, ragged_offsets):
+    for case in (
+        jagged_scales,
+        blockwise_scales,
+        layer_norm,
+        group_norm,
+        hash_topk,
+        multimodal_rope,
+        cross_entropy,
+        ragged_offsets,
+        nvfp4_offsets,
+    ):
         torch.manual_seed(0)  # per check, so that adding one leaves the others' numbers alone
         print(f"{case.__name__}: {case.__doc__}", flush=True)
         try:

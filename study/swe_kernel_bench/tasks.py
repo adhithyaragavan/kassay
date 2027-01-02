@@ -1,12 +1,12 @@
-"""61 SWE-kernel-bench tasks as kassay problems: the task's own PyTorch source is the reference, gold is the candidate.
+"""All 71 SWE-kernel-bench tasks with a PyTorch source, as kassay problems: the task's own PyTorch source is the reference, gold is the candidate.
 
 The first nine are here and 16 more in more_tasks.py. newer_tasks.py (Triton) and newer_cuda.py have 36 that are marked for newer
-GPUs and compile for a T4 all the same. Where the source can't be a reference (it needs a CUDA op, rounds to fp32,
+GPUs and compile for a T4 all the same, and paid_tasks.py the ones that don't. Where the source can't be a reference (it needs a CUDA op, rounds to fp32,
 or ignores an input) the reference is written out next to the problem.
 
     python tasks.py SWE-kernel-bench                      # every problem, on an NVIDIA GPU (the T4 will do)
     TRITON_INTERPRET=1 python tasks.py SWE-kernel-bench   # Triton's CPU interpreter
-    python tasks.py SWE-kernel-bench hash_topk layer_norm # some of them ("more", "newer", "newer_cuda": a whole file)
+    python tasks.py SWE-kernel-bench hash_topk layer_norm # some of them ("more", "newer", "newer_cuda", "paid": a whole file)
 
 The CUDA C++ ones need nvcc: `source cuda_home.sh` first.
 
@@ -33,6 +33,7 @@ sys.path.insert(0, str(HERE))
 from more_tasks import CUDA, MORE  # noqa: E402
 from newer_cuda import NEWER_CUDA, SM80  # noqa: E402
 from newer_tasks import BF16_ONLY, NEWER  # noqa: E402
+from paid_tasks import CUTE, FP8_CAST, PAID, SLOW  # noqa: E402
 
 I32, U8 = torch.int32, torch.uint8
 SMALL = (1, 2, 3, 7, 17, 64, 129)
@@ -141,7 +142,14 @@ PROBLEMS = {
 }
 
 
-PROBLEMS = {k: (*v, None, None) for k, v in PROBLEMS.items()} | MORE | CUDA | NEWER | NEWER_CUDA
+PROBLEMS = {k: (*v, None, None) for k, v in PROBLEMS.items()} | MORE | CUDA | NEWER | NEWER_CUDA | PAID
+
+
+def _plain(out):
+    """fp8 as fp32, which holds every fp8 value: kassay has no tolerance for fp8."""
+    if isinstance(out, (tuple, list)):
+        return tuple(_plain(x) for x in out)
+    return out.float() if torch.is_tensor(out) and out.dtype in (torch.float8_e4m3fn, torch.float8_e5m2) else out
 
 
 def _call(name, fn):
@@ -154,7 +162,7 @@ def _call(name, fn):
         if adapt:
             args = adapt(args)
         try:
-            return fn(**args, **kwargs)
+            return _plain(fn(**args, **kwargs))
         except Exception as e:  # kassay keeps the start of a message; a compiler's error comes later in it
             (Path(tempfile.gettempdir()) / f"kassay-swe-{name}.txt").write_text(str(e))
             raise
@@ -193,7 +201,9 @@ class _TorchWithSMs:
     """torch, as the kernel's own module sees it in the interpreter: a GPU with a T4's 40 SMs."""
 
     cuda = types.SimpleNamespace(
-        get_device_properties=lambda *_: types.SimpleNamespace(multi_processor_count=40), device=lambda *_: contextlib.nullcontext()
+        get_device_properties=lambda *_: types.SimpleNamespace(multi_processor_count=40),
+        device=lambda *_: contextlib.nullcontext(),
+        is_available=lambda: False,
     )
 
     @staticmethod
@@ -234,14 +244,19 @@ def main():
             "dyt+": "its tanh is libdevice's: GPU only",
             **dict.fromkeys([*CUDA, *NEWER_CUDA], "CUDA C++: GPU only"),
             **dict.fromkeys(BF16_ONLY, NO_BF16),
+            **dict.fromkeys(CUTE, "CuTe: GPU only"),
+            **dict.fromkeys(FP8_CAST, "Triton's interpreter truncates when it casts to fp8, and gets bf16 wrong: GPU only"),
+            **dict.fromkeys(SLOW, "thousands of programs, too slow in the interpreter"),
         }
     elif torch.cuda.get_device_capability() < (8, 0):
         skip = {
             "int8int2": "Triton can't compile an int8 dot for this GPU (sm80 and later only)",
             **dict.fromkeys(SM80, "it uses cp.async: sm80 and later only"),
+            **dict.fromkeys(PAID, "fp8: sm89 and later only"),
         }
     names = sys.argv[2:] or list(PROBLEMS)
     sets = {"more": [*MORE, *CUDA], "newer": [*NEWER], "newer_cuda": [*NEWER_CUDA]}
+    sets["paid"] = ["int8int2", *SM80, *PAID]
     names = [n for name in names for n in sets.get(name, [name])]
     print("Triton's CPU interpreter" if interpret else torch.cuda.get_device_name(), flush=True)
     failed = 0
