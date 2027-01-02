@@ -38,6 +38,7 @@ benchmark's list of accepted limitations (its release notes name `vllm/26132/e0`
 | 6 | `flashinfer-ai_flashinfer/1025/e0`, `e1` | the row's offset, `(row_start + i) * dim`, is int32 when the row pointers are, so it wraps past 2^31 elements. `e1`, on the T4 and in the interpreter: right just below, a crash at 2^31, right again there with int64 pointers. `e0` has the same line and wasn't run that large | int32 pointers, as in the workloads, and a tensor over 2^31 elements (4 GB in fp16); the largest workload has 1.6 billion. FlashInfer's own benchmark goes that large, with int64 pointers | not on main any more |
 | 7 | `linkedin_Liger-Kernel/384/e0` | multimodal RoPE reads `cos` and `sin` as `(3, 1, seq, dim)` whatever their batch size is. With 2 sequences that have positions of their own, 3,126 of 3,584 values are wrong; the PyTorch source has 0 | a batch dimension above 1 in `cos`/`sin`. The task's own docstring says 1, so this is a limit of the first version more than a mistake | fixed on main, which documents `(3, bsz, seq, dim)` |
 | 8 | `NVIDIA_TransformerEngine/1456/e0` | cross entropy steps from row to row by `stride(-2)`. With `(seq, batch, vocab)` logits seen as `(batch, seq, vocab)`: the loss is wrong (7.25 for 7.32), so are 5,000 of 10,000 gradients, and 5,000 values are written outside the buffer | logits seen through a transpose; the workloads' are contiguous | known: [TE#2734](https://github.com/NVIDIA/TransformerEngine/issues/2734), fixed in #2746 |
+| 9 | `vllm-project_vllm/40033/e1` | NVFP4 dequantize computes `row * blocks * 16` in int32, so it wraps past 2^31 output elements. On an L4: 65,536 rows of 32,768 (up to 2^31) right, 64 rows more crash with an illegal address | over 2^31 elements (4 GB of bf16); the largest workload has about 0.8 billion | fixed on main, which takes the row index as int64 |
 
 On the current workloads gold is right, so today's grades aren't affected by these. What follows is that a submission with any of the
 mistakes above passes, and that adding an odd row count, a width of 768 or shifted inputs would mark correct submissions wrong. For `2668`, `2827/e0` and `1112/e0`
@@ -73,7 +74,6 @@ From the source only, except where it says otherwise.
 
 **Higher**
 
-- `vllm-project_vllm/40033/e1` NVFP4 dequantize (sm90+): the output offset looks like int32, so it would wrap past 2^31 elements. The largest workload has about 0.4 billion. `leads.py` checks it on a GPU with fp8 (`nvfp4_offsets`); not run yet.
 - `NVIDIA_TransformerEngine/1456/e0` cross entropy (sm80+), besides lead 8: in bf16 the gradient is rounded before `1/n` is subtracted, so confident predictions lose precision. Workloads use `torch.rand` logits, which are never confident. Fixed upstream in TE#3193.
 - `linkedin_Liger-Kernel/384/e0` multimodal RoPE (sm80+), besides lead 7: writes into its inputs when they are already contiguous. The task clones them first, which hides it.
 - `pytorch_ao/1455/e1` fp8 scale (sm90+): makes room for `numel // 512` block maxima and launches one more when it doesn't divide. One write past the end in the interpreter; the answer was still right.
@@ -125,27 +125,37 @@ the size), `NVIDIA_TensorRT-LLM/7126/e0` (seems to miss the maximum over the blo
   own source in the kernel's place, and passes, so a failure on the T4 is about the kernel. `expand` is the exception: its source rounds
   to fp16 before it adds up, which the kernel doesn't do.
 
-**10 tasks a T4 can't run, plus `int8int2`. Not on a GPU yet.** `paid_tasks.py` has 31 problems for nine of them (`awq_marlin4` and `awq_marlin8`
-in `newer_cuda.py` are the tenth, `vllm-project_vllm/6612/e1`):
+**10 tasks a T4 can't run, plus `int8int2`, on an L4** (26b97e9, 2027-01-02, Triton 3.6.0, torch 2.14.1; $0.22 with the trial). `paid_tasks.py` has 31 problems for nine
+of them; the tenth is `awq_marlin4` and `awq_marlin8` in `newer_cuda.py`.
 
-| Problems | Task | On a CPU so far |
+| Problems | Task | Verdict on the L4 |
 |---|---|---|
-| `nvfp4_linear`, `nvfp4_linear16` | TensorRT-LLM 14775/e1 | pass in the interpreter |
-| `nvfp4`, `nvfp4_experts`, `nvfp4_2048`, `nvfp4_4096` | vLLM 40033/e1 | pass; the last two on 2 draws without kassay, as they are slow there |
-| `round_trip`, `round_trip_small`, `round_trip+` | vLLM 40033/e0 | pass with a corrected cast (below) |
+| `int8int2`; `awq_marlin4`, `awq_marlin8` | Liger 195/e0; vLLM 6612/e1 | pass |
+| `nvfp4_linear`, `nvfp4_linear16` | TensorRT-LLM 14775/e1 | pass |
+| `round_trip`, `round_trip_small`, `round_trip+` | vLLM 40033/e0 | pass |
 | `k_cache`, `k_cache2`, `k_cache+` | sglang 25418/e0 | pass |
-| `fp8_quantize`, `fp8_quantize+` (every finite bf16 value) | sglang 25460/e0 | right on 2 draws with a corrected cast. Past 448 the kernel saturates, as it says; the task's source gives NaN, so the reference clamps |
-| `block_fp8`, `block_fp8_64`, `block_fp8+` | vLLM 11523/e0 | pass |
-| `scaled_mm`, `scaled_mm_fp8`, `scaled_mm_fp8_scalar`, `scaled_mm+`, `scaled_mm_bf16` | vLLM 9857/e0 | pass, except `scaled_mm_bf16`, which needs a GPU |
-| `jagged`, `jagged_pow2`, `jagged+` (200 rows) | torchao 2064/e0 | pass with a corrected cast, except `jagged+`: lead 1, which is a race on a GPU |
-| `kv_c4`, `kv_c4_fp8`, `kv_c4+`, `kv_c128`, `kv_c128_fp8`, `kv_c128+` | vLLM 43827/e2 | the kernel is CuTe and needs a GPU |
+| `fp8_quantize`, `fp8_quantize+` (every finite bf16 value) | sglang 25460/e0 | pass. Past 448 the kernel saturates, as it says; the task's source gives NaN, so the reference clamps. Its path for sm90 (programmatic dependent launch) isn't covered |
+| `kv_c4`, `kv_c4_fp8`, `kv_c4+`, `kv_c128`, `kv_c128_fp8`, `kv_c128+` | vLLM 43827/e2 (CuTe) | pass |
+| `scaled_mm`, `scaled_mm+`, `scaled_mm_bf16` | vLLM 9857/e0 | pass |
+| `scaled_mm_fp8`, `scaled_mm_fp8_scalar`; `block_fp8`, `block_fp8_64`, `block_fp8+` | vLLM 9857/e0; 11523/e0 | **no verdict yet**: failed, but the check was wrong (below) |
+| `jagged`, `jagged_pow2`, `jagged+` (200 rows) | torchao 2064/e0 | **no verdict yet**, the same. `jagged+` also gave different outputs in 3 identical runs, which fits lead 1's race and is not shown to be it |
+| `nvfp4`, `nvfp4_experts`, `nvfp4_2048`, `nvfp4_4096` | vLLM 40033/e1 | **no verdict yet**: the reference didn't run, because the source keeps its table on the GPU and kassay's float64 run is on the CPU |
 
-Triton's interpreter truncates when it casts to fp8 and gets bf16 addition wrong, which one-line kernels show too, so `tasks.py` skips those
-problems there; "a corrected cast" is the interpreter with torch's cast put in. The Triton kernels compile for sm_89. With IBM's PyTorch source in the kernel's
-place every problem passes, except `kv_c4+` and `kv_c128+`: the source ignores the request index and stores rows the kernel is told to skip.
-An L4 is sm89, so the path `25460/e0` has for sm90 (programmatic dependent launch) isn't covered.
+Two false alarms of ours, both from asking for more than the task does; `paid_tasks.py` says how each is judged now:
+
+- `jagged` was off by one fp8 code. On sm89 Triton 3.6 casts fp32 to fp8 in two steps, `cvt.rz` to fp16 and `cvt.rn` to fp8, so a value just past a tie gets the
+  neighbouring code. Known: [vLLM#69199](https://github.com/vllm-project/vllm/issues/69199), which says Triton 3.9 changes it.
+- The fp8 products were off by up to 8e-4, and we asked for fp32. They use the GPU's fp8 matrix unit, and the tasks return fp16 or bf16. That the unit causes it is our reading:
+  a bare `tl.dot` hasn't been measured.
+
+The corrected problems were tried on a CPU only: they pass with IBM's source in the kernel's place, and those run in the interpreter with the same two-step cast pass too, except `jagged+`,
+which is lead 1. With IBM's source in the kernel's place `kv_c4+` and `kv_c128+` fail: it ignores the request index and stores rows the kernel is told to skip.
+Triton's interpreter truncates when it casts to fp8 and gets bf16 addition wrong, so `tasks.py` skips those problems there.
+
+`leads.py` on the same L4 gives the T4's picture for leads 1 to 6, now with real fp8 output for the torchao ones, and shows leads 7 (3,130 of 3,584 wrong), 8 (loss 7.37 for 7.60,
+5,000 writes outside the buffer) and 9 on a GPU for the first time.
 
 ## Order to run them in
 
 1. `notebooks/swe_kernel_bench_t4.ipynb` on a free T4: `leads.py` for leads 7 and 8, `gather`, then the 36.
-2. `modal_run.py` on a rented L4: `leads.py` again (with fp8, and the 2^31-element check for vLLM 40033/e1), then the 10 above.
+2. `modal_run.py --names "..."` on a rented L4 for the 12 problems above without a verdict.

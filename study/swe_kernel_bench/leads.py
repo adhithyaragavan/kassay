@@ -115,6 +115,17 @@ def jagged_scales():
             by_row = (x if dim == 0 else x.t()).double()
             want = torch.cat([FP8_MAX / by_row[:, a:b].abs().amax(1) for a, b in ((0, 128), (128, 256))])
             report(f"{task}, {rows} rows, blocks of {next(iter(config.values()))}", scales, want, 1e-6, 0, stray_writes())
+    # more groups, so that there is something after each one to write over; which write lands last can change from run to run
+    mod = load("pytorch_ao/2064/e0")
+    pin(mod._triton_fp8_row_major_jagged_rowwise_scales, BLOCK_SIZE_ROWS=128)
+    x = torch.randn(200, 4096, device=DEV)
+    want = (FP8_MAX / x.double().view(200, 16, 256).abs().amax(-1)).t().flatten()
+    ends, wrong = torch.arange(256, 4097, 256, dtype=torch.int32, device=DEV), []
+    for _ in range(3 if CPU else 50):
+        with guard_allocations():  # the last group writes past the end
+            scales = mod.optimized_impl(hp_tensor=x, offsets=ends)[1].double()
+        wrong.append(int((~torch.isclose(scales, want, rtol=1e-6, atol=0)).sum()))
+    print(f"  {cases[0][0]}, 200 rows, 16 groups: {max(wrong)}/3200 wrong at worst, in {sum(w > 0 for w in wrong)} of {len(wrong)} runs")
 
 
 def blockwise_scales():

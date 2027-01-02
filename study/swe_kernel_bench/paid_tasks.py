@@ -1,7 +1,12 @@
 """The tasks a T4 can't compile, in the form of more_tasks.py: fp8 in Triton, and one kernel in NVIDIA's CuTe. They need sm89 (an L4).
 
-An fp8 output is compared as fp32 (tasks.py converts it). Where the answer is a code, a product computed in a higher precision can
-round to another code, so there the reference works in the task's own precision.
+An fp8 output is compared as fp32 (tasks.py converts it). Two things are judged less strictly than fp32, both after a run on an L4 on
+2027-01-02 that failed correct kernels:
+
+- `jagged`: on sm89 Triton 3.6 casts fp32 to fp8 in two steps (cvt.rz to fp16, then cvt.rn to fp8), so a value just past a tie gets the
+  neighbouring code (known: vLLM#69199). The reference rounds to fp8 in fp32 only and not in fp64, so what one rounding costs is allowed.
+- `block_fp8` and `scaled_mm_fp8`: the kernels use the GPU's fp8 matrix unit (mma ... f32.e4m3.e4m3.f32), and were off by up to 8e-4 where
+  fp32 is off by 2e-7. The tasks return fp16 or bf16, so the output here is fp16, with kassay's own tolerance for it.
 """
 
 import torch
@@ -37,6 +42,15 @@ def nvfp4(seed, batch=(), rows=70, blocks=70):
 
 def nvfp4_args(a):
     return dict(a, tensor_sf=a["tensor_sf"].view(FP8))
+
+
+def nvfp4_reference(tensor_fp4, tensor_sf, global_scale, dtype):
+    """Written out because the source keeps its table on the GPU, where kassay's float64 run on the CPU can't read it."""
+    wide = global_scale.dtype
+    table = torch.tensor([0, 0.5, 1, 1.5, 2, 3, 4, 6, 0, -0.5, -1, -1.5, -2, -3, -4, -6], dtype=wide, device=tensor_fp4.device)
+    values = table[torch.stack([tensor_fp4 & 15, tensor_fp4 >> 4], -1).flatten(-2).long()]
+    scale = tensor_sf.float().to(wide) * (global_scale[:, None, None] if tensor_fp4.ndim == 3 else global_scale)
+    return (values * scale.repeat_interleave(16, -1)).to(dtype)
 
 
 # vLLM 40033/e0: to NVFP4 and back
@@ -101,9 +115,13 @@ def block_fp8(seed, m=83, n=300, k=400, group=128, one_sign=False):
     return [
         _codes(g, m, k, **code),
         _codes(g, n, k, **code),
-        torch.rand(m, tiles, generator=g),
-        torch.rand(-(-n // group), tiles, generator=g),
+        0.02 * torch.rand(m, tiles, generator=g),
+        0.02 * torch.rand(-(-n // group), tiles, generator=g),
     ]
+
+
+def _rounded(out, dtype):  # not in the float64 run, so that kassay sees what rounding costs
+    return out if out.dtype == torch.float64 else out.to(dtype)
 
 
 def block_fp8_args(a):
@@ -114,7 +132,7 @@ def block_fp8_reference(A, B, As, Bs, block_size, output_dtype):
     k, n = A.shape[1], B.shape[0]
     a = A.float().to(As.dtype) * As.repeat_interleave(block_size[1], 1)[:, :k]
     b = B.float().to(Bs.dtype) * Bs.repeat_interleave(block_size[1], 1)[:, :k].repeat_interleave(block_size[0], 0)[:n]
-    return a @ b.t()
+    return _rounded(a @ b.t(), output_dtype)
 
 
 # vLLM 9857: int8 x int8 or fp8 x fp8, a scale per row and per column
@@ -124,7 +142,7 @@ def scaled_mm(seed, fp8=False, low=-32, high=32, m=33, n=203, k=100, per_row=Tru
     g, _ = _gen(seed)
     x = lambda *s: _codes(g, *s) if fp8 else torch.randint(low, high, s, generator=g, dtype=torch.int8)  # noqa: E731
     u = lambda *s: 0.01 + 0.25 * torch.rand(*s, generator=g)  # noqa: E731
-    return [x(m, k), x(k, n), u(m if per_row else 1, 1), u(n if per_column else 1, 1), torch.randn(n, generator=g)]
+    return [x(m, k), x(k, n), (0.1 if fp8 else 1) * u(m if per_row else 1, 1), u(n if per_column else 1, 1), torch.randn(n, generator=g)]
 
 
 def scaled_mm_args(a):
@@ -134,7 +152,7 @@ def scaled_mm_args(a):
 
 def scaled_mm_reference(a, b, scale_a, scale_b, out_dtype, bias):
     wide = lambda t: t.float().to(scale_a.dtype)  # noqa: E731
-    return scale_a * (wide(a) @ wide(b)) * scale_b.t() + bias
+    return _rounded(scale_a * (wide(a) @ wide(b)) * scale_b.t() + bias, out_dtype)
 
 
 # vLLM 43827/e2: compress, RMSNorm, rotary embedding, store
@@ -196,9 +214,21 @@ def kv_store_reference(
 # torchao 2064: fp8 with a scale for each row of each group of columns (lead 1)
 
 
-def jagged(seed, rows=256, groups=(100, 1, 411, 256)):
+def jagged(seed, rows=256, groups=(100, 37, 375, 256)):
     g, _ = _gen(seed)
     return [torch.randn(rows, sum(groups), generator=g), torch.tensor(groups).cumsum(0).to(I32)]
+
+
+def jagged_reference(hp_tensor, offsets, round_scales_to_power_of_2):
+    out, scales, start = torch.empty_like(hp_tensor), [], 0
+    for end in offsets.tolist():
+        part = hp_tensor[:, start:end]
+        scale = (448 / part.abs().amax(1).double()).float()
+        scale = torch.exp2(torch.floor(torch.log2(scale))) if round_scales_to_power_of_2 else scale
+        out[:, start:end] = (part * scale[:, None]).clamp(-448, 448)
+        scales.append(scale)
+        start = end
+    return _rounded(out, FP8), torch.cat(scales)
 
 
 def kv(stage, fp8):
@@ -223,8 +253,8 @@ LINEAR, NVFP4 = "NVIDIA_TensorRT-LLM/14775/e1", ("vllm-project_vllm/40033/e1", "
 TRIP, CACHE = ("vllm-project_vllm/40033/e0", "x global_scale"), ("sgl-project_sglang/25418/e0", "quant_k_cache page_table_1_flattened")
 BLOCK, MM = ("vllm-project_vllm/11523/e0", "A B As Bs"), ("vllm-project_vllm/9857/e0", "a b scale_a scale_b bias")
 QUANT, JAGGED = ("sgl-project_sglang/25460/e0", "x"), ("pytorch_ao/2064/e0", "hp_tensor offsets")
-W32, W16 = {"out_dtype": torch.float32}, {"out_dtype": torch.bfloat16}
-B128, B64 = {"block_size": [128, 128], "output_dtype": torch.float32}, {"block_size": [64, 64], "output_dtype": torch.float32}
+W32, W16, HALF = {"out_dtype": torch.float32}, {"out_dtype": torch.bfloat16}, {"out_dtype": torch.float16}
+B128, B64 = {"block_size": [128, 128], "output_dtype": torch.float16}, {"block_size": [64, 64], "output_dtype": torch.float16}
 POW2, EXACT = {"round_scales_to_power_of_2": True}, {"round_scales_to_power_of_2": False}
 
 
@@ -233,8 +263,13 @@ def trip(**k):
 
 
 def mm(out=W32, **k):
-    own = scaled_mm_reference if out is W32 else None
-    return (*MM, lambda s: scaled_mm(s, **k), out, F32 if own else BF16, mm16_args if own is None else scaled_mm_args, own)
+    adapt = {torch.float32: scaled_mm_args, torch.float16: mm_half_args, torch.bfloat16: mm16_args}[out["out_dtype"]]
+    own = None if out is W16 else scaled_mm_reference
+    return (*MM, lambda s: scaled_mm(s, **k), out, BF16 if out is W16 else F32, adapt, own)
+
+
+def mm_half_args(a):
+    return dict(scaled_mm_args(a), bias=a["bias"].half() if a["bias"].dtype == torch.float32 else a["bias"])
 
 
 def mm16_args(a):  # the scales stay fp32, the bias has the output's type
@@ -242,16 +277,16 @@ def mm16_args(a):  # the scales stay fp32, the bias has the output's type
 
 
 def jag(kwargs, **k):
-    return (*JAGGED, lambda s: jagged(s, **k), kwargs, F32, lambda a: dict(a, hp_tensor=a["hp_tensor"].float()), None)
+    return (*JAGGED, lambda s: jagged(s, **k), kwargs, F32, None, jagged_reference)
 
 
 PAID = {
     "nvfp4_linear": (LINEAR, "packed_weight weight_scale weight_scale_2", nvfp4_linear, {"target_dtype": torch.bfloat16}, F32, None, None),
     "nvfp4_linear16": (LINEAR, "packed_weight weight_scale weight_scale_2", nvfp4_linear, {"target_dtype": torch.float16}, F32, None, None),
-    "nvfp4": (*NVFP4, nvfp4, {"dtype": torch.bfloat16}, F32, nvfp4_args, None),
-    "nvfp4_experts": (*NVFP4, lambda s: nvfp4(s, (5,)), {"dtype": torch.float32}, F32, nvfp4_args, None),
-    "nvfp4_2048": (*NVFP4, lambda s: nvfp4(s, (3,), 700, 5), {"dtype": torch.bfloat16}, F32, nvfp4_args, None),  # each has a path of its own
-    "nvfp4_4096": (*NVFP4, lambda s: nvfp4(s, (5,), 830, 5), {"dtype": torch.bfloat16}, F32, nvfp4_args, None),
+    "nvfp4": (*NVFP4, nvfp4, {"dtype": torch.bfloat16}, F32, nvfp4_args, nvfp4_reference),
+    "nvfp4_experts": (*NVFP4, lambda s: nvfp4(s, (5,)), {"dtype": torch.float32}, F32, nvfp4_args, nvfp4_reference),
+    "nvfp4_2048": (*NVFP4, lambda s: nvfp4(s, (3,), 700, 5), {"dtype": torch.bfloat16}, F32, nvfp4_args, nvfp4_reference),  # each has a path of its own
+    "nvfp4_4096": (*NVFP4, lambda s: nvfp4(s, (5,), 830, 5), {"dtype": torch.bfloat16}, F32, nvfp4_args, nvfp4_reference),
     "round_trip": trip(),
     "round_trip_small": trip(scale=0.001),
     "round_trip+": trip(scale=4.0, spread=6.0),  # blocks of very different sizes, some all 0, scales past fp8's largest
@@ -265,8 +300,8 @@ PAID = {
     "block_fp8+": (*BLOCK, lambda s: block_fp8(s, one_sign=True), B128, F32, block_fp8_args, block_fp8_reference),  # all large, one sign
     "scaled_mm": mm(),
     "scaled_mm_bf16": mm(W16, per_row=False),
-    "scaled_mm_fp8": mm(fp8=True),
-    "scaled_mm_fp8_scalar": mm(fp8=True, per_row=False, per_column=False),
+    "scaled_mm_fp8": mm(HALF, fp8=True),
+    "scaled_mm_fp8_scalar": mm(HALF, fp8=True, per_row=False, per_column=False),
     "scaled_mm+": mm(low=-128, high=128, k=1000),  # any int8 value
     "kv_c4": _kv("fused_c4"),
     "kv_c4_fp8": _kv("fused_c4", True),
