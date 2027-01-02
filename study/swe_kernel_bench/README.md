@@ -30,7 +30,7 @@ benchmark's list of accepted limitations (its release notes name `vllm/26132/e0`
 
 | | Task | What goes wrong | When | Upstream |
 |---|---|---|---|---|
-| 1 | `pytorch_ao/2064/e0`, `2668/e0`, `2668/e1` | the mask on the scales store tests the index inside the block, not the row. Rows past the end store `448/1e-12` over the next group's scales, and past the end of the buffer. On the T4 with 200 rows: 56, 24 and 24 values written past the end. The scales inside came out right there; in the interpreter, which runs the blocks in order, as many were wrong. On a GPU which write lands last is a race | row count (e1: column count) above the block size and not a multiple of it. #2668 picks its block size by timing, and size 1 is safe. Every workload's count is a multiple | known: [ao#5085](https://github.com/pytorch/ao/pull/5085), open since 2026-11-09, reproduced there on an RTX 4090 |
+| 1 | `pytorch_ao/2064/e0`, `2668/e0`, `2668/e1` | the mask on the scales store tests the index inside the block, not the row. Rows past the end store `448/1e-12` over the next group's scales, and past the end of the buffer. On the T4 with 200 rows: 56, 24 and 24 values written past the end. The scales inside came out right there; in the interpreter, which runs the blocks in order, as many were wrong. On a GPU which write lands last is a race. On an L4, kassay's `jagged+` (200 rows, 4 groups) gets wrong scales in 16 of 16 cases | row count (e1: column count) above the block size and not a multiple of it. #2668 picks its block size by timing, and size 1 is safe. Every workload's count is a multiple | known: [ao#5085](https://github.com/pytorch/ao/pull/5085), open since 2026-11-09, reproduced there on an RTX 4090 |
 | 2 | `pytorch_ao/2827/e0` | the same store with no mask at all. On the T4 with 201 rows: 1, 7 and 55 values past the end at `NUM_GROUPS` 2, 16 and 128, scales right (as above) | row count not a multiple of the block size, 2 to 128, also picked by timing | fixed on torchao's main; the benchmark keeps the old version |
 | 3 | `sgl-project_sglang/24728/e0` | softplus as `max(x, 0) + log(1 + exp(-abs(x)))` loses small values in fp32, and is 0 below about -17 (the task's description says `log1p`, which the kernel doesn't use): weights off by more than 1e-4 from logits around -10, NaN (0/0) when all 8 chosen logits are that low. On the T4: 28 of 512 weights off at logits around -10, 506 at -15, and 272 NaN at -18; the PyTorch source has 0 | router logits well below 0; workloads use `randn`. Not known whether a real model gets there | the line is still on main; one search found no report |
 | 4 | `linkedin_Liger-Kernel/1112/e0` | group norm's variance is `E[x²] - E[x]²` in fp32, which cancels: on the T4, 2,438 of 8,192 outputs off by more than 1e-4 at input mean 100 and 7,999 at 1000, where torch's fp32 group_norm has 0 and 42 | input mean around 100 times its spread; workloads use `randn` | same formula on main; [Liger#1646](https://github.com/linkedin/Liger-Kernel/issues/1646) reports NaN from it on constant groups (one constant input here didn't give NaN) |
@@ -125,7 +125,7 @@ the size), `NVIDIA_TensorRT-LLM/7126/e0` (seems to miss the maximum over the blo
   own source in the kernel's place, and passes, so a failure on the T4 is about the kernel. `expand` is the exception: its source rounds
   to fp16 before it adds up, which the kernel doesn't do.
 
-**10 tasks a T4 can't run, plus `int8int2`, on an L4** (26b97e9, 2027-01-02, Triton 3.6.0, torch 2.14.1; $0.22 with the trial). `paid_tasks.py` has 31 problems for nine
+**10 tasks a T4 can't run, plus `int8int2`, on an L4** (26b97e9, and c770656 for 12 problems run again; 2027-01-02, Triton 3.6.0, torch 2.14.1; $0.27 in all). `paid_tasks.py` has 31 problems for nine
 of them; the tenth is `awq_marlin4` and `awq_marlin8` in `newer_cuda.py`.
 
 | Problems | Task | Verdict on the L4 |
@@ -137,9 +137,9 @@ of them; the tenth is `awq_marlin4` and `awq_marlin8` in `newer_cuda.py`.
 | `fp8_quantize`, `fp8_quantize+` (every finite bf16 value) | sglang 25460/e0 | pass. Past 448 the kernel saturates, as it says; the task's source gives NaN, so the reference clamps. Its path for sm90 (programmatic dependent launch) isn't covered |
 | `kv_c4`, `kv_c4_fp8`, `kv_c4+`, `kv_c128`, `kv_c128_fp8`, `kv_c128+` | vLLM 43827/e2 (CuTe) | pass |
 | `scaled_mm`, `scaled_mm+`, `scaled_mm_bf16` | vLLM 9857/e0 | pass |
-| `scaled_mm_fp8`, `scaled_mm_fp8_scalar`; `block_fp8`, `block_fp8_64`, `block_fp8+` | vLLM 9857/e0; 11523/e0 | **no verdict yet**: failed, but the check was wrong (below) |
-| `jagged`, `jagged_pow2`, `jagged+` (200 rows) | torchao 2064/e0 | **no verdict yet**, the same. `jagged+` also gave different outputs in 3 identical runs, which fits lead 1's race and is not shown to be it |
-| `nvfp4`, `nvfp4_experts`, `nvfp4_2048`, `nvfp4_4096` | vLLM 40033/e1 | **no verdict yet**: the reference didn't run, because the source keeps its table on the GPU and kassay's float64 run is on the CPU |
+| `scaled_mm_fp8`, `scaled_mm_fp8_scalar`; `block_fp8`, `block_fp8_64`, `block_fp8+` | vLLM 9857/e0; 11523/e0 | pass, after a false alarm of ours (below) |
+| `jagged`, `jagged_pow2`, `jagged+` (200 rows) | torchao 2064/e0 | pass, pass (after the same kind of false alarm), **fail** (lead 1) |
+| `nvfp4`, `nvfp4_experts`, `nvfp4_2048`, `nvfp4_4096` | vLLM 40033/e1 | pass. The first time the reference didn't run: the source keeps its table on the GPU and kassay's float64 run is on the CPU, so it is written out now |
 
 Two false alarms of ours, both from asking for more than the task does; `paid_tasks.py` says how each is judged now:
 
@@ -148,8 +148,10 @@ Two false alarms of ours, both from asking for more than the task does; `paid_ta
 - The fp8 products were off by up to 8e-4, and we asked for fp32. They use the GPU's fp8 matrix unit, and the tasks return fp16 or bf16. That the unit causes it is our reading:
   a bare `tl.dot` hasn't been measured.
 
-The corrected problems were tried on a CPU only: they pass with IBM's source in the kernel's place, and those run in the interpreter with the same two-step cast pass too, except `jagged+`,
-which is lead 1. With IBM's source in the kernel's place `kv_c4+` and `kv_c128+` fail: it ignores the request index and stores rows the kernel is told to skip.
+`jagged+` is lead 1 and not a third false alarm. Its errors, 1.35e12 to 1.64e12 of the largest scale, are what the padding rows' `448/1e-12` gives when it lands on the next group's scales
+(1.33e12 to 1.64e12 over 16 drawn inputs). The first call saw three identical runs differ, as a race can; in the second they agreed.
+
+With IBM's source in the kernel's place `kv_c4+` and `kv_c128+` fail: it ignores the request index and stores rows the kernel is told to skip.
 Triton's interpreter truncates when it casts to fp8 and gets bf16 addition wrong, so `tasks.py` skips those problems there.
 
 `leads.py` on the same L4 gives the T4's picture for leads 1 to 6, now with real fp8 output for the torchao ones, and shows leads 7 (3,130 of 3,584 wrong), 8 (loss 7.37 for 7.60,
@@ -158,4 +160,3 @@ Triton's interpreter truncates when it casts to fp8 and gets bf16 addition wrong
 ## Order to run them in
 
 1. `notebooks/swe_kernel_bench_t4.ipynb` on a free T4: `leads.py` for leads 7 and 8, `gather`, then the 36.
-2. `modal_run.py --names "..."` on a rented L4 for the 12 problems above without a verdict.
