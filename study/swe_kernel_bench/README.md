@@ -9,8 +9,8 @@ submissions, so there is nothing of that kind to judge yet. What can be judged:
 1. the gold kernels, against a high-precision reference;
 2. the grading inputs: would a kernel that is wrong in a known way still pass?
 
-Read at commit `e6b2c74` on 2026-12-31. The leads below come from `leads.py`, which doesn't use kassay. **Leads 1 to 6 ran on a T4**
-(torch 2.11.0, Triton 3.6.0); leads 7 and 8 have only run in Triton's CPU interpreter. Triton has no fp8 e4m3 on a T4, so there the torchao
+Read at commit `e6b2c74` on 2026-12-31. The leads below come from `leads.py`, which doesn't use kassay. **Leads 1 to 8 ran on a T4**
+(torch 2.11.0, Triton 3.6.0) and all nine on an L4. Triton has no fp8 e4m3 on a T4, so there the torchao
 kernels store float16 instead, which doesn't change how the scales are stored.
 
 ## Which ones kassay can judge
@@ -30,14 +30,14 @@ benchmark's list of accepted limitations (its release notes name `vllm/26132/e0`
 
 | | Task | What goes wrong | When | Upstream |
 |---|---|---|---|---|
-| 1 | `pytorch_ao/2064/e0`, `2668/e0`, `2668/e1` | the mask on the scales store tests the index inside the block, not the row. Rows past the end store `448/1e-12` over the next group's scales, and past the end of the buffer. On the T4 with 200 rows: 56, 24 and 24 values written past the end. The scales inside came out right there; in the interpreter, which runs the blocks in order, as many were wrong. On a GPU which write lands last is a race. On an L4, kassay's `jagged+` (200 rows, 4 groups) gets wrong scales in 16 of 16 cases | row count (e1: column count) above the block size and not a multiple of it. #2668 picks its block size by timing, and size 1 is safe. Every workload's count is a multiple | known: [ao#5085](https://github.com/pytorch/ao/pull/5085), open since 2026-11-09, reproduced there on an RTX 4090 |
+| 1 | `pytorch_ao/2064/e0`, `2668/e0`, `2668/e1` | the mask on the scales store tests the index inside the block, not the row. Rows past the end store `448/1e-12` over the next group's scales, and past the end of the buffer. On the T4 with 200 rows: 56, 24 and 24 values written past the end. The scales inside came out right there; in the interpreter, which runs the blocks in order, as many were wrong. On a GPU which write lands last is a race. With 16 groups on the T4, scales are wrong in 50 of 50 runs (up to 56 of 3,200). On an L4, kassay's `jagged+` (200 rows, 4 groups) gets wrong scales in 16 of 16 cases | row count (e1: column count) above the block size and not a multiple of it. #2668 picks its block size by timing, and size 1 is safe. Every workload's count is a multiple | known: [ao#5085](https://github.com/pytorch/ao/pull/5085), open since 2026-11-09, reproduced there on an RTX 4090 |
 | 2 | `pytorch_ao/2827/e0` | the same store with no mask at all. On the T4 with 201 rows: 1, 7 and 55 values past the end at `NUM_GROUPS` 2, 16 and 128, scales right (as above) | row count not a multiple of the block size, 2 to 128, also picked by timing | fixed on torchao's main; the benchmark keeps the old version |
 | 3 | `sgl-project_sglang/24728/e0` | softplus as `max(x, 0) + log(1 + exp(-abs(x)))` loses small values in fp32, and is 0 below about -17 (the task's description says `log1p`, which the kernel doesn't use): weights off by more than 1e-4 from logits around -10, NaN (0/0) when all 8 chosen logits are that low. On the T4: 28 of 512 weights off at logits around -10, 506 at -15, and 272 NaN at -18; the PyTorch source has 0 | router logits well below 0; workloads use `randn`. Not known whether a real model gets there | the line is still on main; one search found no report |
 | 4 | `linkedin_Liger-Kernel/1112/e0` | group norm's variance is `E[x²] - E[x]²` in fp32, which cancels: on the T4, 2,438 of 8,192 outputs off by more than 1e-4 at input mean 100 and 7,999 at 1000, where torch's fp32 group_norm has 0 and 42 | input mean around 100 times its spread; workloads use `randn` | same formula on main; [Liger#1646](https://github.com/linkedin/Liger-Kernel/issues/1646) reports NaN from it on constant groups (one constant input here didn't give NaN) |
 | 5 | `linkedin_Liger-Kernel/169/e0` | layer norm's variance sums `(0 - mean)²` over the padding of its power-of-two block. At width 768 (BERT, GPT-2) and input mean 1, 12,284 of 12,288 outputs are off by more than 1e-4 on the T4 (by up to 14% in the interpreter); at mean 0, 2,297, depending on how far each row's own mean is from 0. torch's fp32 has 0 | width not a power of two; every workload's is one | fixed in [Liger#582](https://github.com/linkedin/Liger-Kernel/pull/582) (2025-02); the benchmark keeps the first version |
 | 6 | `flashinfer-ai_flashinfer/1025/e0`, `e1` | the row's offset, `(row_start + i) * dim`, is int32 when the row pointers are, so it wraps past 2^31 elements. `e1`, on the T4 and in the interpreter: right just below, a crash at 2^31, right again there with int64 pointers. `e0` has the same line and wasn't run that large | int32 pointers, as in the workloads, and a tensor over 2^31 elements (4 GB in fp16); the largest workload has 1.6 billion. FlashInfer's own benchmark goes that large, with int64 pointers | not on main any more |
-| 7 | `linkedin_Liger-Kernel/384/e0` | multimodal RoPE reads `cos` and `sin` as `(3, 1, seq, dim)` whatever their batch size is. With 2 sequences that have positions of their own, 3,126 of 3,584 values are wrong; the PyTorch source has 0 | a batch dimension above 1 in `cos`/`sin`. The task's own docstring says 1, so this is a limit of the first version more than a mistake | fixed on main, which documents `(3, bsz, seq, dim)` |
-| 8 | `NVIDIA_TransformerEngine/1456/e0` | cross entropy steps from row to row by `stride(-2)`. With `(seq, batch, vocab)` logits seen as `(batch, seq, vocab)`: the loss is wrong (7.25 for 7.32), so are 5,000 of 10,000 gradients, and 5,000 values are written outside the buffer | logits seen through a transpose; the workloads' are contiguous | known: [TE#2734](https://github.com/NVIDIA/TransformerEngine/issues/2734), fixed in #2746 |
+| 7 | `linkedin_Liger-Kernel/384/e0` | multimodal RoPE reads `cos` and `sin` as `(3, 1, seq, dim)` whatever their batch size is. With 2 sequences that have positions of their own, 3,130 of 3,584 values are wrong on the T4; the PyTorch source has 0 | a batch dimension above 1 in `cos`/`sin`. The task's own docstring says 1, so this is a limit of the first version more than a mistake | fixed on main, which documents `(3, bsz, seq, dim)` |
+| 8 | `NVIDIA_TransformerEngine/1456/e0` | cross entropy steps from row to row by `stride(-2)`. With `(seq, batch, vocab)` logits seen as `(batch, seq, vocab)`: on the T4 the loss is wrong (7.37 for 7.60), so are 5,000 of 10,000 gradients, and 5,000 values are written outside the buffer | logits seen through a transpose; the workloads' are contiguous | known: [TE#2734](https://github.com/NVIDIA/TransformerEngine/issues/2734), fixed in #2746 |
 | 9 | `vllm-project_vllm/40033/e1` | NVFP4 dequantize computes `row * blocks * 16` in int32, so it wraps past 2^31 output elements. On an L4: 65,536 rows of 32,768 (up to 2^31) right, 64 rows more crash with an illegal address | over 2^31 elements (4 GB of bf16); the largest workload has about 0.4 billion | fixed on main, which takes the row index as int64 |
 
 On the current workloads gold is right, so today's grades aren't affected by these. What follows is that a submission with any of the
@@ -112,15 +112,15 @@ the size), `NVIDIA_TensorRT-LLM/7126/e0` (seems to miss the maximum over the blo
 | `advance`, `advance+` (12,000 rows) | vLLM 6338/e0 | pass, fail as expected: it launches one block of 256 rows per SM, so on a T4 rows past 10,240 are skipped. No real batch is that large, and vLLM has removed the kernel |
 | `paged_decode`, `scatter`, `context`, `pad`, `pack`, `mla_append`, `sample_prob`, each also with `+` | TensorRT-LLM 12642/e0 and e1, sglang 26818/e0, FlashInfer 1025/e0 and e1, 888/e0, 207/e3 | pass |
 | `mx_swizzle`, `embedding`, `awq`, `dyt+`, `uniform_decode`, `greedy`, `recover`, `recover_ngram`, `penalties`, `future_ids`, `rope`, `rmsnorm_bwd`, `one_query` | torchao 2894/e0, Liger 135/e0 and 618/e0, vLLM 7386/e1, 39458/e0, 14930/e1 and e2, 29703/e0, 3/e0, sglang 20976/e0, FlashInfer 585/e0, TransformerEngine 45/e1 | pass |
-| `gather`, `gather+` | vLLM 23791/e1 | **no verdict yet**: it didn't build. A stand-in header of ours lacked a type that torch 2.11 wants. Fixed, and it now compiles against torch 2.11's headers |
+| `gather`, `gather+` | vLLM 23791/e1 | pass (c770656). It didn't build at first: a stand-in header of ours lacked a type that torch 2.11 wants |
 | `int8int2` | Liger 195/e0 | **doesn't run on a T4**, though the task says sm75+: Triton 3.6 and 3.9 can't compile an int8 `tl.dot` before sm80. All 15 of its configs compile for sm80, and it passes in the interpreter. Not a wrong kernel, so `tasks.py` skips it there |
 
-**36 tasks marked sm80+ or sm90+ that compile for a T4. Not on a GPU yet.**
+**36 tasks marked sm80+ or sm90+ that compile for a T4, on a T4** (c770656, 2027-01-02, Triton 3.6.0, torch 2.11.0). All pass, except two on `+` inputs, as predicted: `mrope+` and `relu2+`.
 
-- 12 in Triton (`newer_tasks.py`). In the interpreter (Triton 3.6) 8 pass everything and 2 fail on `+` inputs only: `mrope+` is lead 7, and
-  `relu2+` gives a NaN gradient (0 times infinity) where the input is negative and the gradient coming in is already infinite, where torch
-  gives 0: not a lead. On a GPU it should also turn NaN inputs into 0, which the interpreter doesn't show ([known](../../findings/liger-relu_squared-nan.md)). The other 2, `moe_lora` and `pack_ids`,
-  need a GPU: the interpreter truncates when it casts to bf16 and gets a bf16 `tl.dot` wrong, which one-line kernels show too.
+- 12 in Triton (`newer_tasks.py`). `mrope+` is lead 7. `relu2+` turns NaN inputs into 0 in 3 of 71 cases
+  ([known](../../findings/liger-relu_squared-nan.md)), not a lead. In the interpreter it also gives a NaN gradient (0 times infinity) where
+  the input is negative and the gradient coming in is already infinite; torch gives 0. `moe_lora` and `pack_ids` can't be judged there:
+  the interpreter truncates when it casts to bf16 and gets a bf16 `tl.dot` wrong, which one-line kernels show too.
 - 24 in CUDA C++ (`newer_cuda.py`). They build for sm_75 against torch 2.11's headers. Each problem was also run on a CPU with the task's
   own source in the kernel's place, and passes, so a failure on the T4 is about the kernel. `expand` is the exception: its source rounds
   to fp16 before it adds up, which the kernel doesn't do.
@@ -157,6 +157,7 @@ Triton's interpreter truncates when it casts to fp8 and gets bf16 addition wrong
 `leads.py` on the same L4 gives the T4's picture for leads 1 to 6, now with real fp8 output for the torchao ones, and shows leads 7 (3,130 of 3,584 wrong), 8 (loss 7.37 for 7.60,
 5,000 writes outside the buffer) and 9 on a GPU for the first time.
 
-## Order to run them in
+## Running it
 
-1. `notebooks/swe_kernel_bench_t4.ipynb` on a free T4: `leads.py` for leads 7 and 8, `gather`, then the 36.
+`notebooks/swe_kernel_bench_t4.ipynb` on a free T4 for the leads, `gather` and the 36; `modal_run.py` on a rented L4 for the last 10 tasks. All 71 tasks with a PyTorch source
+have now run on a GPU.
